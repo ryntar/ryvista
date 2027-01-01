@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -117,6 +117,23 @@ impl Alert {
         self.request().map(drop)
     }
 
+    /// What happens between two checks that is not seen. Nothing when they follow each other closely enough.
+    pub fn gap(&self) -> Option<String> {
+        (self.every_ms > self.last_ms).then(|| {
+            let (every, last) = (length(self.every_ms), length(self.last_ms));
+            format!("it is checked every {every} and looks at the last {last}: what happens in between is not seen")
+        })
+    }
+
+    /// A number of it as people read it. One that is close to the limit has as many digits as it takes to see the difference.
+    fn number(&self, v: f64) -> String {
+        let text = plain(v);
+        if v != self.limit && text == plain(self.limit) {
+            return v.to_string();
+        }
+        text
+    }
+
     /// The path and the body of what is asked.
     fn request(&self) -> Result<(String, Value), String> {
         let chart = self.chart(now())?;
@@ -143,14 +160,14 @@ impl Alert {
         let (what, last) = (self.metric.words(), length(self.last_ms));
         match value {
             Some(1.0) if matches!(self.metric, Metric::Count {}) => format!("1 document in the last {last}"),
-            Some(v) => format!("{} {what} in the last {last}", plain(v)),
+            Some(v) => format!("{} {what} in the last {last}", self.number(v)),
             None => format!("nothing to measure in the last {last}"),
         }
     }
 }
 
 pub fn named(name: &str) -> Result<(), String> {
-    if name.trim().is_empty() || name.len() > 100 || name.contains(char::is_control) {
+    if name.trim().is_empty() || name.chars().count() > 100 || name.contains(char::is_control) {
         return Err("Give it a name of up to 100 letters".into());
     }
     Ok(())
@@ -164,7 +181,7 @@ struct Kept {
     targets: Vec<Target>,
 }
 
-#[derive(Serialize, Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 enum State_ {
     /// Not checked yet.
@@ -186,7 +203,7 @@ enum Found {
 }
 
 /// A value of the field that is over the limit.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Group {
     name: String,
     value: f64,
@@ -221,13 +238,71 @@ struct Status {
     looked: Option<Instant>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Entry {
     at: i64,
     text: String,
 }
 
+/// What has to be known of an alert after a restart: else people would be told twice that it rings, and never that it is over.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct Memory {
+    alert: Alert,
+    state: State_,
+    since: i64,
+    failed: u32,
+    told: bool,
+    empty: bool,
+    groups: Vec<Group>,
+    log: VecDeque<Entry>,
+}
+
+impl Memory {
+    /// `waiting`: what it had to tell last has not arrived yet, and is told again.
+    fn of(alert: &Alert, s: &Status, waiting: bool) -> Self {
+        let told = if waiting { s.state != State_::Ringing } else { s.told };
+        Self {
+            alert: alert.clone(),
+            state: s.state,
+            since: s.since,
+            failed: s.failed.min(FAILED),
+            told,
+            empty: s.empty && told,
+            groups: if told { s.groups.clone() } else { Vec::new() },
+            log: s.log.clone(),
+        }
+    }
+
+    fn status(self) -> Status {
+        Status {
+            state: self.state,
+            since: self.since,
+            failed: self.failed,
+            told: self.told,
+            empty: self.empty,
+            groups: self.groups,
+            log: self.log,
+            ..Default::default()
+        }
+    }
+}
+
 impl Status {
+    /// What is worth keeping has changed when this has.
+    fn mark(&self) -> (State_, i64, u32, bool, bool, Option<i64>, usize) {
+        let last = self.log.front().map(|e| e.at);
+        let failed = self.failed.min(FAILED);
+        (
+            self.state,
+            self.since,
+            failed,
+            self.told,
+            self.empty,
+            last,
+            self.log.len(),
+        )
+    }
+
     fn note(&mut self, text: String) {
         self.log.push_front(Entry { at: now(), text });
         self.log.truncate(LOG);
@@ -397,7 +472,7 @@ fn listed(a: &Alert, groups: &[(String, f64)]) -> String {
         } else {
             short(name, NAME)
         };
-        format!("{name}: {}", if i == 0 { a.said(Some(*v)) } else { plain(*v) })
+        format!("{name}: {}", if i == 0 { a.said(Some(*v)) } else { a.number(*v) })
     };
     some(groups.iter().enumerate().map(one).collect(), NAME + 120)
 }
@@ -448,6 +523,11 @@ pub type Tell = Box<dyn Fn(&Notice) + Send + Sync>;
 pub struct Alerts {
     /// The file they are kept in, where they can be changed.
     path: Option<PathBuf>,
+    /// The file with what people were told, and whether there is something new for it.
+    memory: Option<PathBuf>,
+    dirty: AtomicBool,
+    /// What people have to know about files that could not be read.
+    pub lost: Option<String>,
     /// The address of the page, for a link in a message.
     pub url: Option<String>,
     kept: Mutex<Kept>,
@@ -462,22 +542,64 @@ pub struct Alerts {
 
 impl Alerts {
     /// Those of the config file.
-    pub fn fixed(alerts: Vec<Alert>, targets: Vec<Target>, url: Option<String>) -> Self {
-        let kept = Mutex::new(Kept { alerts, targets });
-        Self {
-            kept,
-            url,
-            ..Default::default()
+    pub fn fixed(
+        alerts: Vec<Alert>,
+        targets: Vec<Target>,
+        url: Option<String>,
+        memory: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        for (a, gap) in alerts.iter().filter_map(|a| Some((a, a.gap()?))) {
+            eprintln!("ryvista: the alert {:?}: {gap}", a.name);
         }
+        Self::of(Kept { alerts, targets }, url, memory)
+    }
+
+    fn of(kept: Kept, url: Option<String>, memory: Option<PathBuf>) -> Result<Self, String> {
+        let known: Vec<Memory> = match &memory {
+            Some(path) if !kept.alerts.is_empty() => keep::read(path)?.0,
+            _ => Vec::new(),
+        };
+        // (one that was changed in the meantime begins anew)
+        let known = known.into_iter().filter(|m| kept.alerts.contains(&m.alert));
+        let now = known.map(|m| (m.alert.name.clone(), Watch::new(m.status()))).collect();
+        Ok(Self {
+            kept: Mutex::new(kept),
+            now: Mutex::new(now),
+            url,
+            memory,
+            ..Default::default()
+        })
+    }
+
+    /// Writes down what people were told, when something is new.
+    pub fn save(&self) -> Result<(), String> {
+        let Some(path) = &self.memory else { return Ok(()) };
+        if !self.dirty.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let waiting = self.letters.waiting();
+        let all: Vec<Memory> = {
+            let (kept, now) = (self.kept.lock().unwrap(), self.now.lock().unwrap());
+            let one = |a: &Alert| Some(Memory::of(a, &now.get(&a.name)?.status, waiting.contains(&a.name)));
+            kept.alerts.iter().filter_map(one).collect()
+        };
+        keep::write(path, &all).inspect_err(|_| self.dirty.store(true, Ordering::Relaxed))
+    }
+
+    /// There is something new to write down.
+    pub fn new_to_keep(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+        self.changed.notify_one();
     }
 
     /// Those people change in the window of the desktop program.
     pub fn read(path: PathBuf) -> Result<Self, String> {
-        let kept = Mutex::new(keep::read(&path)?);
+        let (kept, lost) = keep::read(&path)?;
+        let all = Self::of(kept, None, Some(path.with_file_name("alerts-told.json")))?;
         Ok(Self {
             path: Some(path),
-            kept,
-            ..Default::default()
+            lost,
+            ..all
         })
     }
 
@@ -500,11 +622,10 @@ impl Alerts {
         let mut kept = self.kept.lock().unwrap();
         let mut next = kept.clone();
         f(&mut next)?;
-        // (it has the passwords of targets in it)
-        keep::write(path, &next, true)?;
+        keep::write(path, &next)?;
         *kept = next;
         drop(kept);
-        self.changed.notify_one();
+        self.new_to_keep();
         Ok(())
     }
 
@@ -571,6 +692,7 @@ impl Alerts {
         if let Some(w) = self.now.lock().unwrap().get_mut(alert) {
             w.status.note(text);
         }
+        self.new_to_keep();
     }
 
     /// The alerts that are to be checked now, with a number for each check, and how long it is until the next one. One that
@@ -614,6 +736,13 @@ pub async fn run(app: Arc<App>) {
     // (a database that does not answer holds up only its own alerts)
     let mut places = HashMap::<String, Arc<Semaphore>>::new();
     loop {
+        app.sessions.clean();
+        let saved = app.clone();
+        // (a disk may be far away, and slow)
+        let saved = tokio::task::spawn_blocking(move || saved.alerts.save()).await;
+        if let Ok(Err(e)) = saved {
+            eprintln!("ryvista: {e}");
+        }
         let (due, wait) = app.alerts.due();
         for (a, turn) in due {
             let place = places.entry(a.db.clone());
@@ -678,7 +807,12 @@ async fn one(app: &Arc<App>, a: &Alert, turn: u64) {
                 }
                 w.status.warning = warning;
             }
-            w.status.take(a, found)
+            let before = w.status.mark();
+            let notice = w.status.take(a, found);
+            if w.status.mark() != before || notice.is_some() {
+                app.alerts.dirty.store(true, Ordering::Relaxed);
+            }
+            notice
         }
         _ => None,
     };
@@ -750,18 +884,18 @@ pub fn now() -> i64 {
     since.as_millis() as i64
 }
 
-/// A number with two places behind the point at most.
+/// A number with two places behind the point, and a small one with its first three digits.
 fn plain(v: f64) -> String {
-    let text = if v != 0.0 && v.abs() < 0.01 {
-        format!("{v:e}")
-    } else {
-        format!("{v:.2}")
+    let places = match v.abs() {
+        0.0 | 0.01.. => 2,
+        small => 2 - small.log10().floor() as i32,
     };
-    match text.split_once('.') {
-        Some((whole, rest)) if rest.bytes().all(|b| b == b'0') => whole.into(),
-        Some(_) if !text.contains('e') => text.trim_end_matches('0').into(),
-        _ => text,
+    if places > 9 {
+        return format!("{v:.2e}");
     }
+    let text = format!("{v:.*}", places as usize);
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0" } else { text }.into()
 }
 
 fn length(ms: i64) -> String {
@@ -830,21 +964,21 @@ pub async fn put(State(app): Shared, Body(p): Body<Put<Alert>>) -> Reply {
     let old = p.old.as_deref();
     app.alerts.change(|k| place(&mut k.alerts, |a| &a.name, old, p.new))?;
     let mut now = app.alerts.now.lock().unwrap();
-    // (what was found belongs to the alert as it was; what happened stays)
-    let log = now
-        .remove(old.unwrap_or(&name))
-        .map(|w| w.status.log)
-        .unwrap_or_default();
+    // (what was found belongs to the alert as it was. What happened stays, and who was told that it rings hears when it is over)
+    let was = now.remove(old.unwrap_or(&name)).map(|w| w.status).unwrap_or_default();
     if let Some(old) = old {
         app.alerts.letters.alert_renamed(old, &name);
     }
     let status = Status {
-        log,
+        log: was.log,
+        told: was.told,
+        empty: was.empty,
+        groups: if was.told { was.groups } else { Vec::new() },
         ..Default::default()
     };
     now.insert(name, Watch::new(status));
     drop(now);
-    app.alerts.changed.notify_one();
+    app.alerts.new_to_keep();
     Ok(Json(json!({})))
 }
 
@@ -855,6 +989,7 @@ pub async fn remove(State(app): Shared, Body(n): Body<Named>) -> Reply {
     })?;
     app.alerts.now.lock().unwrap().remove(&n.name);
     app.alerts.letters.alert_removed(&n.name);
+    app.alerts.new_to_keep();
     Ok(Json(json!({})))
 }
 
@@ -1103,11 +1238,50 @@ mod tests {
     }
 
     #[test]
+    fn checks_that_leave_something_out() {
+        let mut a = alert(true, 1.0);
+        assert_eq!(a.gap(), None);
+        a.every_ms = 3_600_000;
+        let gap = a.gap().unwrap();
+        assert!(gap.contains("every hour") && gap.contains("last 5 minutes"), "{gap}");
+    }
+
+    #[test]
+    fn what_was_told_is_known_after_a_restart() {
+        let a = alert(true, 100.0);
+        let again = |s: &Status, waiting: bool| {
+            let text = serde_json::to_string(&Memory::of(&a, s, waiting)).unwrap();
+            serde_json::from_str::<Memory>(&text).unwrap().status()
+        };
+        let take = |s: &mut Status, v: f64| s.take(&a, Ok(Found::One(Some(v)))).map(|n| n.title);
+        let mut s = Status::default();
+        assert!(take(&mut s, 132.0).is_some());
+        // it rings on, and people know
+        let mut same = again(&s, false);
+        assert_eq!((take(&mut same, 140.0), same.since, same.log.len()), (None, s.since, 1));
+        assert_eq!(take(&mut again(&s, false), 3.0).unwrap(), "Over: Errors");
+        // the message was still on its way: it goes out again
+        assert_eq!(take(&mut again(&s, true), 140.0).unwrap(), "Errors");
+        assert!(take(&mut s, 3.0).is_some());
+        assert_eq!(take(&mut again(&s, false), 3.0), None);
+        assert_eq!(take(&mut again(&s, true), 3.0).unwrap(), "Over: Errors");
+    }
+
+    #[test]
     fn numbers_in_words() {
         assert_eq!(
             [100.0, 0.5, 12.345, 0.0, 0.001].map(plain),
-            ["100", "0.5", "12.35", "0", "1e-3"]
+            ["100", "0.5", "12.35", "0", "0.001"]
         );
+        assert_eq!(
+            [1.0 / 300.0, -0.00001234, 1e-12, -0.0, 1e15].map(plain),
+            ["0.00333", "-0.0000123", "1.00e-12", "0", "1000000000000000"]
+        );
+        // what is over the limit does not look as if it was the limit
+        let a = alert(true, 100.0);
+        assert_eq!(a.said(Some(100.004)), "100.004 documents in the last 5 minutes");
+        assert_eq!(a.said(Some(100.0)), "100 documents in the last 5 minutes");
+        assert!(named(&"б".repeat(100)).is_ok() && named(&"б".repeat(101)).is_err());
         assert_eq!(
             [60_000, 300_000, 86_400_000, 90_000].map(length),
             ["minute", "5 minutes", "day", "90 seconds"]

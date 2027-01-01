@@ -1,6 +1,7 @@
 //! Which files are followed, and how far each of them was read: also when it gets another name, is copied and emptied, or is
 //! written anew.
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -337,7 +338,7 @@ pub fn packed(name: &str) -> bool {
 }
 
 /// Whether a name fits a pattern with * and ?.
-fn wild(pattern: &str, name: &str) -> bool {
+pub fn wild(pattern: &str, name: &str) -> bool {
     let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
     let (mut i, mut j, mut star) = (0, 0, None);
     while j < n.len() {
@@ -354,6 +355,20 @@ fn wild(pattern: &str, name: &str) -> bool {
         }
     }
     p[i..].iter().all(|c| *c == '*')
+}
+
+/// Where the line begins that is the last one of so many bytes. In a file without lines it is their end.
+fn last_line(file: &mut File, len: u64) -> io::Result<u64> {
+    const FAR: u64 = 64 << 10;
+    let from = len.saturating_sub(FAR);
+    let mut bytes = vec![0; (len - from) as usize];
+    file.seek(SeekFrom::Start(from))?;
+    file.read_exact(&mut bytes)?;
+    Ok(match bytes.iter().rposition(|b| *b == b'\n') {
+        Some(at) => from + at as u64 + 1,
+        None if from == 0 => 0,
+        None => len,
+    })
 }
 
 fn mark_of(file: &mut File, offset: u64) -> io::Result<u64> {
@@ -388,14 +403,15 @@ impl Place {
         }
     }
 
-    /// From here on only what comes.
+    /// From here on only what comes. A line that is not finished yet belongs to that.
     fn at_end(&mut self) {
         self.skip = false;
         self.again();
-        self.offset = self.len;
-        self.mark = File::open(&self.path)
-            .and_then(|mut f| mark_of(&mut f, self.len))
-            .unwrap_or(0);
+        let found = File::open(&self.path).and_then(|mut f| {
+            let at = last_line(&mut f, self.len)?;
+            Ok((at, mark_of(&mut f, at)?))
+        });
+        (self.offset, self.mark) = found.unwrap_or((self.len, 0));
     }
 
     /// Goes over zeros the file begins with, when something comes after them. False when nothing does so far.
@@ -622,9 +638,15 @@ impl Places {
         }
         let mut taken = vec![false; files.len()];
         let mut lost: Vec<usize> = Vec::new();
+        // (there may be thousands of them: each finds its own without a look at all the others)
+        let (mut names, mut ids) = (HashMap::new(), HashMap::<&str, Vec<usize>>::new());
+        for (n, f) in files.iter().enumerate() {
+            names.entry(f.path.as_path()).or_insert(n);
+            ids.entry(f.id.as_str()).or_default().push(n);
+        }
         for (i, t) in self.files.iter_mut().enumerate() {
-            let by_name = files.iter().position(|f| f.path == t.path);
-            let others = (0..files.len()).filter(|n| files[*n].id == t.id);
+            let by_name = names.get(t.path.as_path()).copied();
+            let others = ids.get(t.id.as_str()).into_iter().flatten().copied();
             let found = by_name.into_iter().filter(|n| files[*n].id == t.id).chain(others);
             match found.into_iter().find(|n| !taken[*n] && t.goes_on_in(&files[*n])) {
                 Some(n) => {
@@ -640,8 +662,9 @@ impl Places {
             self.search = Some(now + SOUGHT);
         }
         if self.search.is_some_and(|until| now < until) && !self.files.is_empty() {
+            let known: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
             for f in p.list(|name| !packed(name))?.0 {
-                if !files.iter().any(|x| x.path == f.path) {
+                if !known.contains(&f.path) {
                     files.push(f);
                     taken.push(false);
                 }
@@ -713,6 +736,17 @@ impl Places {
         }
         self.started = true;
         self.files.retain(|t| !t.gone || now - t.seen < REMEMBERED);
+        // (where files come and go all day, those that were gone the longest are forgotten first)
+        let mut gone: Vec<i64> = self.files.iter().filter(|t| t.gone).map(|t| t.seen).collect();
+        if gone.len() > MOST {
+            gone.sort_unstable_by(|a, b| b.cmp(a));
+            let (oldest, mut room) = (gone[MOST - 1], MOST);
+            self.files.retain(|t| {
+                let stays = !t.gone || t.seen >= oldest && room > 0;
+                room -= usize::from(t.gone && stays);
+                stays
+            });
+        }
         Ok(Look { came, more, links })
     }
 
@@ -1033,6 +1067,40 @@ mod tests {
         assert_eq!(take(&mut t, &p), [20, 30]);
         t.files.iter_mut().for_each(Place::again);
         assert_eq!(take(&mut t, &p).len(), 22);
+    }
+
+    #[test]
+    fn a_line_that_is_not_finished_belongs_to_what_comes() {
+        for before in [lines(0, 20), String::new()] {
+            let (f, mut t) = (Folder::new(), Places::default());
+            f.add("a.log", &(before + "2027-01-01T10:00:00Z INFO line 2"));
+            let p = f.pattern("*.log");
+            assert_eq!(take_new(&mut t, &p), [0; 0]);
+            f.add("a.log", &format!("0 x\n{}", lines(21, 22)));
+            assert_eq!(take_new(&mut t, &p), [20, 21]);
+        }
+    }
+
+    fn take_new(t: &mut Places, p: &Pattern) -> Vec<usize> {
+        t.look(p, false, 1).unwrap();
+        take(t, p)
+    }
+
+    #[test]
+    fn files_that_are_gone_are_not_remembered_without_end() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        f.add("a.log", &lines(0, 1));
+        let p = f.pattern("*.log");
+        t.look(&p, true, 1).unwrap();
+        for n in 0..3 * MOST {
+            let mut gone = t.files[0].clone();
+            (gone.gone, gone.seen) = (true, n as i64);
+            (gone.id, gone.path) = (format!("x{n}"), f.0.join(format!("x{n}.log")));
+            t.files.push(gone);
+        }
+        t.look(&p, true, 3 * MOST as i64).unwrap();
+        let gone: Vec<i64> = t.files.iter().filter(|t| t.gone).map(|t| t.seen).collect();
+        assert_eq!((gone.len(), gone[0], t.there().count()), (MOST, 2 * MOST as i64, 1));
     }
 
     #[test]

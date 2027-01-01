@@ -72,9 +72,15 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         console: c.console,
         links: c.links.clone(),
         sessions: Default::default(),
+        cookie: Default::default(),
         guesses: Default::default(),
         formulas: tokio::sync::Semaphore::new(2),
-        alerts: Alerts::fixed(c.alerts.clone(), c.targets.clone(), c.url.clone()),
+        alerts: Alerts::fixed(
+            c.alerts.clone(),
+            c.targets.clone(),
+            c.url.clone(),
+            c.state.as_ref().map(|p| p.with_extension("alerts")),
+        )?,
         follows: Follows::fixed(c.follows.clone(), c.state.clone())?,
     })
 }
@@ -94,6 +100,7 @@ pub fn desktop(own: Own, alerts: Alerts, follows: Follows) -> App {
         console: true,
         links: Vec::new(),
         sessions: Default::default(),
+        cookie: Default::default(),
         guesses: Default::default(),
         formulas: tokio::sync::Semaphore::new(2),
         alerts,
@@ -108,6 +115,7 @@ pub async fn serve(
     app: Arc<App>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    app.served_at(listener.local_addr()?.port());
     let (watch, follow, kept) = (app.clone(), app.clone(), app.clone());
     tokio::select! {
         () = connections::run(listener, server::router(app), stop) => {}
@@ -115,10 +123,18 @@ pub async fn serve(
         _ = follow::run(follow) => unreachable!("files are followed for ever"),
     }
     kept.close();
-    if let Err(e) = kept.follows.save() {
+    for e in [kept.follows.save(), kept.alerts.save()]
+        .into_iter()
+        .filter_map(Result::err)
+    {
         eprintln!("ryvista: {e}");
     }
     Ok(())
+}
+
+/// Shows a text and nothing else, for a program that cannot start.
+pub async fn say(listener: tokio::net::TcpListener, text: String) -> std::io::Result<()> {
+    axum::serve(listener, axum::Router::new().fallback(async move || text)).await
 }
 
 /// Opens an address in the browser of the system.

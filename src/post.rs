@@ -1,11 +1,12 @@
 //! What someone is told stays here until it arrived. What happens to one alert arrives in its order, and when more happened
 //! before the first could be delivered, it is one message with the time of each.
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use chrono::{Local, TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 
 use crate::{
     alerts::{Notice, now},
@@ -84,6 +85,11 @@ impl Letters {
         none
     }
 
+    /// The alerts that have something to tell which has not arrived.
+    pub fn waiting(&self) -> HashSet<String> {
+        self.0.lock().unwrap().1.iter().map(|l| l.alert.clone()).collect()
+    }
+
     pub fn target_renamed(&self, old: &str, new: &str) {
         for l in self.0.lock().unwrap().1.iter_mut().filter(|l| l.target == old) {
             l.target = new.into();
@@ -103,8 +109,9 @@ impl Letters {
 }
 
 fn clock(at: i64) -> String {
-    let t = Local.timestamp_millis_opt(at).earliest().unwrap_or_default();
-    t.format("%Y-%m-%d %H:%M:%S %:z").to_string()
+    let t = Timestamp::from_millisecond(at).unwrap_or_default();
+    let t = t.to_zoned_datetime(TimeZone::system());
+    t.strftime("%Y-%m-%d %H:%M:%S %:z").to_string()
 }
 
 /// All that happened as one message. The newest says what it is called.
@@ -146,7 +153,9 @@ async fn deliver(app: Arc<App>, id: u64) {
                 if tries >= SAID {
                     app.alerts.note(&alert, format!("{target} was told at last"));
                 }
-                if letters.arrived(id) {
+                let all = letters.arrived(id);
+                app.alerts.new_to_keep();
+                if all {
                     return;
                 }
                 tries = 0;

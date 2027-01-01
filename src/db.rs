@@ -19,7 +19,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{config::Database, ssh};
+use crate::{config::Database, query::SECONDS, ssh};
 
 /// The longest answer passed on to a page.
 pub const ANSWER: usize = 32 << 20;
@@ -47,6 +47,8 @@ pub struct Db {
     working: bool,
     /// Things in it may be changed, and not only read.
     pub manage: bool,
+    /// So long it has to begin with its answer.
+    within: Option<Duration>,
 }
 
 enum Way {
@@ -191,6 +193,18 @@ pub fn api_key(key: &str) -> Result<HeaderValue, String> {
     ))
 }
 
+/// Whose login this is, for the log: the name of the user, or the number of the key.
+pub fn who(auth: Option<&HeaderValue>) -> String {
+    let Some(text) = auth.and_then(|a| a.to_str().ok()) else {
+        return "someone who did not sign in".into();
+    };
+    let (kind, code) = text.split_once(' ').unwrap_or_default();
+    let code = BASE64.decode(code).unwrap_or_default();
+    let code = String::from_utf8_lossy(&code);
+    let name: String = code.split(':').next().unwrap_or_default().chars().take(100).collect();
+    format!("{} {name:?}", if kind == "Basic" { "user" } else { "key" })
+}
+
 fn secret(text: String) -> Result<HeaderValue, String> {
     let mut v = HeaderValue::from_str(&text).map_err(|_| "This is no API key".to_string())?;
     v.set_sensitive(true);
@@ -237,6 +251,7 @@ impl Db {
             turns: Turns::new().into(),
             working: false,
             manage: d.manage,
+            within: None,
         })
     }
 
@@ -244,6 +259,15 @@ impl Db {
     pub fn at_work(&self) -> Self {
         Self {
             working: true,
+            ..self.clone()
+        }
+    }
+
+    /// The same database, for requests that have no limit of their own in it: a little more than a search may take. When it is
+    /// over, the connection is closed, and the database stops the search.
+    pub fn brief(&self) -> Self {
+        Self {
+            within: Some(Duration::from_secs(SECONDS + 2)),
             ..self.clone()
         }
     }
@@ -289,9 +313,14 @@ impl Db {
         if let Some(body) = body {
             r = r.header(header::CONTENT_TYPE, "application/json").body(body);
         }
-        let e = match r.send().await {
-            Ok(answer) => return Ok((answer, turn)),
-            Err(e) => e,
+        let sent = timeout(self.within.unwrap_or(Duration::MAX), r.send()).await;
+        let e = match sent {
+            Ok(Ok(answer)) => return Ok((answer, turn)),
+            Ok(Err(e)) => e,
+            Err(_) => {
+                let text = format!("This took longer than {SECONDS} seconds, and was given up");
+                return Err(Error::new(StatusCode::GATEWAY_TIMEOUT, text));
+            }
         };
         let mut text = if e.is_timeout() {
             "it took too long".into()
@@ -479,7 +508,7 @@ async fn small(answer: reqwest::Response) -> Result<Vec<u8>, Error> {
     upto(answer, SMALL).await
 }
 
-async fn upto(answer: reqwest::Response, most: usize) -> Result<Vec<u8>, Error> {
+pub async fn upto(answer: reqwest::Response, most: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     let mut stream = answer.bytes_stream();
     while let Some(piece) = stream.next().await {
@@ -556,6 +585,8 @@ mod tests {
         assert_eq!(api_key("id:key\n").unwrap(), "ApiKey aWQ6a2V5");
         assert_eq!(api_key("aWQ6a2V5").unwrap(), "ApiKey aWQ6a2V5");
         assert!(api_key("a\nb").is_err());
+        assert_eq!(who(api_key("id:key").ok().as_ref()), "key \"id\"");
+        assert_eq!(who(basic("a\nb", "pw").ok().as_ref()), "user \"a\\nb\"");
     }
 
     #[tokio::test]

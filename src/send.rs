@@ -11,12 +11,14 @@ use serde_json::{Value, json};
 
 use crate::{
     alerts::{Notice, named},
-    db::why,
+    db::{upto, why},
     lines::moment,
 };
 
 const TELEGRAM: &str = "https://api.telegram.org";
 const WAIT: Duration = Duration::from_secs(20);
+/// The longest answer that is read, when a message was not taken.
+const SAID: usize = 64 << 10;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Target {
@@ -132,6 +134,7 @@ impl Target {
             Way::Mail {
                 server,
                 security,
+                user,
                 password,
                 from,
                 to,
@@ -142,6 +145,9 @@ impl Target {
                     return Err("Write the name of the mail server, for example smtp.example.com".into());
                 }
                 let here = matches!(server.as_str(), "localhost" | "127.0.0.1" | "::1");
+                if !user.is_empty() && password.is_empty() {
+                    return Err(format!("Write the password of {user} at {server}"));
+                }
                 if *security == Security::None && !password.is_empty() && !here {
                     return Err("Without encryption everyone on the way could read the password".into());
                 }
@@ -293,8 +299,8 @@ async fn post(url: &str, body: &Value) -> Result<(), String> {
         return Ok(());
     }
     // (Telegram says what is wrong)
-    let text = answer.text().await.unwrap_or_default();
-    let said = serde_json::from_str::<Value>(&text)
+    let text = upto(answer, SAID).await.unwrap_or_default();
+    let said = serde_json::from_slice::<Value>(&text)
         .ok()
         .and_then(|v| v["description"].as_str().map(String::from));
     Err(said.map_or(format!("it answered {status}"), |s| s.chars().take(300).collect()))
@@ -334,6 +340,7 @@ mod tests {
         let mut new = target(elsewhere);
         new.keep(&mail);
         assert!(matches!(&new.way, Way::Mail { password, .. } if password.is_empty()));
+        assert!(new.check().unwrap_err().contains("password of u at other"));
     }
 
     #[test]

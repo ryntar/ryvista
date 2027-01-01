@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::{
     db::{Db, Error},
     load::Kind,
+    places::wild,
     query,
 };
 
@@ -290,7 +291,9 @@ impl Action {
                     return Err("Write a beginning for the new names, for example restored-".into());
                 }
                 let body = json!({"indices": indices, "include_global_state": false, "include_aliases": false,
-                                  "rename_pattern": "^(.+)$", "rename_replacement": format!("{before}$1")});
+                                  "rename_pattern": "^(.+)$", "rename_replacement": format!("{before}$1"),
+                                  // (its policy counts from the day the index was made, and would delete it at once)
+                                  "ignore_index_settings": ["index.lifecycle.name", "index.lifecycle.rollover_alias"]});
                 let path = format!("/_snapshot/{}/{}/_restore", part(repository)?, part(snapshot)?);
                 (Method::POST, path, Some(body))
             }
@@ -350,7 +353,8 @@ impl Action {
         })
     }
 
-    pub async fn run(&self, db: &Db, auth: Option<&axum::http::HeaderValue>) -> Result<Value, Error> {
+    /// `who`: the one who wants it, for the log.
+    pub async fn run(&self, db: &Db, auth: Option<&axum::http::HeaderValue>, who: &str) -> Result<Value, Error> {
         let (method, path, mut body) = self.request()?;
         if let Some(at) = self.taken()? {
             match db.read(auth, Method::GET, &at, None).await {
@@ -372,8 +376,8 @@ impl Action {
         if let Action::Restore {
             repository,
             snapshot,
+            indices,
             before,
-            ..
         } = self
         {
             // the database itself refuses to write over an open index, but not over a closed one
@@ -386,16 +390,30 @@ impl Action {
             let at = format!("/_cat/indices/{before}*?format=json&h=index&expand_wildcards=closed,hidden");
             let closed = db.read(auth, Method::GET, &at, None).await?;
             let names = of["snapshots"][0]["indices"].as_array().into_iter().flatten();
-            let taken = names.filter_map(|n| Some(format!("{before}{}", n.as_str()?)));
+            let names = names.filter_map(|n| n.as_str()).filter(|n| chosen(indices, n));
+            let taken = names.map(|n| format!("{before}{n}"));
             let there = |name: &String| closed.as_array().is_some_and(|c| c.iter().any(|i| i["index"] == *name));
             if let Some(name) = taken.into_iter().find(there) {
                 let text = format!("There is a closed index {name} already: choose another beginning for the names");
                 return Err(Error::new(StatusCode::CONFLICT, text));
             }
         }
-        println!("{}: {method} {}", db.name, path.split('?').next().unwrap_or_default());
+        let to = path.split('?').next().unwrap_or_default();
+        println!("{}: {who}: {method} {to}", db.name);
         db.read(auth, method, &path, body).await
     }
+}
+
+/// Whether a list as `logs-*,-logs-old` has this name in it. The last part that fits decides.
+fn chosen(list: &str, name: &str) -> bool {
+    let parts = list.split(',').map(str::trim).filter(|p| !p.is_empty());
+    parts.fold(None, |now, p| match p.strip_prefix('-') {
+        Some(not) if wild(not, name) => Some(false),
+        // (a list that only leaves out something begins with all)
+        Some(_) => now.or(Some(true)),
+        None if p == "_all" || wild(p, name) => Some(true),
+        None => now.or(Some(false)),
+    }) == Some(true)
 }
 
 /// What there is, for the page to show before something is changed.
@@ -458,6 +476,22 @@ mod tests {
     }
 
     #[test]
+    fn what_a_list_of_indices_means() {
+        for (list, name, is) in [
+            ("a", "a", true),
+            ("a", "b", false),
+            ("a, b*", "b1", true),
+            ("*,-b*", "b1", false),
+            ("*,-b*", "a", true),
+            ("-b*", "a", true),
+            ("b*,-b1", "b2", true),
+            ("_all", "x", true),
+        ] {
+            assert_eq!(chosen(list, name), is, "{list} {name}");
+        }
+    }
+
+    #[test]
     fn a_restore_never_overwrites() {
         let restore = |before: &str| {
             request(json!({"do": "restore", "repository": "r", "snapshot": "s", "indices": "logs-*", "before": before}))
@@ -465,7 +499,9 @@ mod tests {
         for bad in ["", "-x", "_x", "A", "a/b", "$1"] {
             assert!(restore(bad).is_err(), "{bad}");
         }
-        assert_eq!(restore("old-").unwrap().2.unwrap()["rename_replacement"], "old-$1");
+        let body = restore("old-").unwrap().2.unwrap();
+        assert_eq!(body["rename_replacement"], "old-$1");
+        assert_eq!(body["ignore_index_settings"][0], "index.lifecycle.name");
     }
 
     #[test]

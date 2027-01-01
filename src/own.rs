@@ -10,13 +10,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{self, Database},
+    config::{self, Database, Link},
     keep,
 };
 
+/// The file with the saved searches, beside the one with the databases.
+const VIEWS: &str = "views.json";
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Kept {
-    /// Where the page is served. The browser inside keeps saved views under the address, so it has to stay the same.
+    /// Where the page is served. The browser inside keeps how someone likes the page under the address, so it stays the same.
     port: u16,
     #[serde(default)]
     databases: Vec<Database>,
@@ -29,16 +32,23 @@ pub struct Own {
     /// What the window has to show before it gets anything: other programs on this computer do not know it.
     pub key: String,
     kept: Mutex<Kept>,
+    /// Searches and dashboards people gave a name. None: the page has not given any yet.
+    views: Mutex<Option<Vec<Link>>>,
+    /// What people have to know about files that could not be read.
+    pub lost: Vec<String>,
 }
 
 impl Own {
     pub fn read(path: PathBuf, downloads: PathBuf) -> Result<Self, String> {
-        let kept = keep::read(&path)?;
+        let (kept, lost) = keep::read(&path)?;
+        let (views, more) = keep::read(&path.with_file_name(VIEWS))?;
         let own = Self {
             path,
             downloads,
             key: crate::random(),
             kept: Mutex::new(kept),
+            views: Mutex::new(views),
+            lost: lost.into_iter().chain(more).collect(),
         };
         if own.port() == 0 {
             // (below the ports systems give to programs that do not care which one they get)
@@ -53,6 +63,20 @@ impl Own {
 
     pub fn port(&self) -> u16 {
         self.kept.lock().unwrap().port
+    }
+
+    pub fn views(&self) -> Option<Vec<Link>> {
+        self.views.lock().unwrap().clone()
+    }
+
+    pub fn put_views(&self, all: Vec<Link>) -> Result<(), String> {
+        if all.iter().any(|v| v.name.trim().is_empty() || !v.view.starts_with('#')) {
+            return Err("What is saved needs a name and an address".into());
+        }
+        let mut views = self.views.lock().unwrap();
+        keep::write(&self.path.with_file_name(VIEWS), &all)?;
+        *views = Some(all);
+        Ok(())
     }
 
     pub fn databases(&self) -> Vec<Database> {
@@ -109,7 +133,7 @@ impl Own {
         let mut kept = self.kept.lock().unwrap();
         let mut next = kept.clone();
         f(&mut next)?;
-        keep::write(&self.path, &next, false)?;
+        keep::write(&self.path, &next)?;
         *kept = next;
         Ok(())
     }

@@ -107,14 +107,16 @@ impl<'a> Read<'a> {
 
     /// Everything up to the bracket that closes this one, which is eaten too.
     fn inside(&mut self) -> Result<&'a str, String> {
-        let (mut deep, mut quote) = (0, None);
+        // (a ' begins a text only behind a =, as in kql='…'. Else it belongs to a word: it's)
+        let (mut deep, mut quote, mut before) = (0, None, ' ');
         let mut letters = self.rest.char_indices();
         while let Some((at, c)) = letters.next() {
             match (c, quote) {
                 ('\\', _) => drop(letters.next()),
                 (c, Some(q)) if c == q => quote = None,
                 (_, Some(_)) => {}
-                ('"' | '\'', None) => quote = Some(c),
+                ('"', None) => quote = Some(c),
+                ('\'', None) if before == '=' => quote = Some(c),
                 ('(', None) => deep += 1,
                 (')', None) if deep == 0 => {
                     let found = &self.rest[..at];
@@ -123,6 +125,9 @@ impl<'a> Read<'a> {
                 }
                 (')', None) => deep -= 1,
                 _ => {}
+            }
+            if !c.is_whitespace() {
+                before = c;
             }
         }
         Err("A bracket is not closed".into())
@@ -408,6 +413,17 @@ mod tests {
             json!([99.0])
         );
         assert!(q("count(status >= 500 and a: b)")[0].1["filter"]["bool"].is_object());
+    }
+
+    #[test]
+    fn a_word_may_have_an_apostrophe() {
+        for text in [
+            "count(k: it's) / count()",
+            "count(k: it's and m: \"(\")",
+            "count(kql='a: (b) ) c')",
+        ] {
+            assert!(Formula::read(text).is_ok(), "{text}");
+        }
     }
 
     #[test]

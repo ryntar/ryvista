@@ -164,11 +164,11 @@ impl Watch {
             last_ms: milliseconds(&self.last)?,
             every_ms: milliseconds(&self.every)?,
             send: self.send,
-            view: self
-                .view
-                .split_once('#')
-                .map(|(_, v)| format!("#{v}"))
-                .unwrap_or_default(),
+            view: match self.view.split_once('#') {
+                Some((_, v)) => format!("#{v}"),
+                None if self.view.trim().is_empty() => String::new(),
+                None => return Err("view: copy the whole address of the page, with its # part".into()),
+            },
         };
         alert.check()?;
         Ok(alert)
@@ -306,6 +306,19 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         }
     }
     let mut databases = file.database;
+    if given.is_empty() && !databases.is_empty() {
+        // (said, and not left out in silence: someone counts on it)
+        let flags = [
+            (manage, "--manage", "manage = true"),
+            (ca.is_some(), "--ca-cert", "ca_cert"),
+            (ssh.is_some(), "--ssh", "ssh"),
+        ];
+        if let Some((_, flag, key)) = flags.into_iter().find(|f| f.0) {
+            return Err(format!(
+                "{flag} is for databases given on the command line. For those of the config file write {key} in their [[database]]"
+            ));
+        }
+    }
     if given.is_empty() && databases.is_empty() {
         given.push("http://localhost:9200".into());
     }
@@ -343,15 +356,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let listen = listen
         .parse()
         .map_err(|_| format!("{listen:?} is no address to listen on, write 127.0.0.1:5602"))?;
-    let url = url.or(file.url).map(|u| u.trim_end_matches('/').to_string());
-    if let Some(u) = &url {
-        let parsed = reqwest::Url::parse(u).map_err(|e| format!("--url {u}: {e}"))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.path() != "/" {
-            return Err(format!(
-                "--url {u}: write it as https://logs.example.com, without a path"
-            ));
-        }
-    }
+    let url = url.or(file.url).map(|u| origin(&u)).transpose()?;
     for l in &mut file.link {
         // (the whole address may be copied from the browser)
         match l.view.split_once('#') {
@@ -371,6 +376,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             .and_then(|n| n.as_str())
             .unwrap_or("without a name")
             .to_string();
+        if targets.iter().any(|t: &Target| t.name == name) {
+            return Err(format!("send {name}: there are two with this name"));
+        }
         targets.push(target(t).map_err(|e| format!("send {name}: {e}"))?);
     }
     let mut alerts: Vec<Alert> = Vec::new();
@@ -425,9 +433,23 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     }))
 }
 
+/// The address people open, as scheme, host and port and nothing else: links in messages are made with it.
+fn origin(text: &str) -> Result<String, String> {
+    let u = reqwest::Url::parse(text).map_err(|e| format!("--url {text}: {e}"))?;
+    let user = !u.username().is_empty() || u.password().is_some();
+    if user || u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
+        // (not repeated: there may be a password in it)
+        return Err("--url: write it as https://logs.example.com, without a path, a user or anything behind it".into());
+    }
+    match u.scheme() {
+        "http" | "https" => Ok(u.origin().ascii_serialization()),
+        _ => Err(format!("--url {text}: write it as https://logs.example.com")),
+    }
+}
+
 pub(crate) fn check(d: &mut Database) -> Result<(), String> {
     let name = &d.name;
-    if name.is_empty() || name.len() > 100 || name.contains(char::is_control) {
+    if name.is_empty() || name.chars().count() > 100 || name.contains(char::is_control) {
         return Err(format!("{name:?} cannot be the name of a database"));
     }
     let url = reqwest::Url::parse(&d.url).map_err(|e| format!("address of {name}: {e}"))?;
@@ -520,6 +542,8 @@ mod tests {
             format!("{team}{errors}more_than = 1"),
             format!("{db}[[send]]\nname = 'x'\nkind = 'telegram'\nchat = '1'\ntoken = '1:a'"),
             format!("{db}{}chanel = 'x'\n{errors}more_than = 1", team),
+            format!("{db}{team}{team}{errors}more_than = 1"),
+            format!("{db}{team}{errors}more_than = 1\nview = 'https://logs.example/'"),
         ] {
             assert!(file(&bad).is_err(), "{bad}");
         }
@@ -571,6 +595,34 @@ mod tests {
     }
 
     #[test]
+    fn flags_that_would_do_nothing_are_told() {
+        let c = std::env::temp_dir().join(format!("ryvista-flags-{}.toml", std::process::id()));
+        fs::write(&c, "[[database]]\nname = 'a'\nurl = 'http://a:1'\n").unwrap();
+        let c = c.to_str().unwrap();
+        for more in [&["--manage"][..], &["--ca-cert", "/x"], &["--ssh", "u@h"]] {
+            let e = run(&[&["--config", c], more].concat()).unwrap_err();
+            assert!(e.contains(more[0]) && e.contains("[[database]]"), "{e}");
+        }
+        let both = run(&["--config", c, "--manage", "b=http://b:1"]).unwrap();
+        let manage: Vec<_> = both.databases.iter().map(|d| (d.name.as_str(), d.manage)).collect();
+        assert_eq!(manage, [("a", false), ("b", true)]);
+        fs::remove_file(c).unwrap();
+    }
+
+    #[test]
+    fn the_address_people_open() {
+        for (given, kept) in [
+            ("https://Logs.example/", "https://logs.example"),
+            ("https://a:443", "https://a"),
+            ("http://a:81/", "http://a:81"),
+        ] {
+            assert_eq!(run(&["--url", given]).unwrap().url.as_deref(), Some(kept));
+        }
+        let long = format!("{}=http://a", "б".repeat(100));
+        assert!(run(&[&long]).is_ok() && run(&[&format!("б{long}")]).is_err());
+    }
+
+    #[test]
     fn refused() {
         for (args, part) in [
             (&["http://u:p@a:1"][..], "password"),
@@ -580,6 +632,10 @@ mod tests {
             (&["--no-browser=1"], "takes no value"),
             (&["--nonsense"], "unknown option"),
             (&["--url", "https://a/b"], "without a path"),
+            (&["--url", "https://a/?b"], "without a path"),
+            (&["--url", "https://a/#b"], "without a path"),
+            (&["--url", "https://u:p@a"], "a user"),
+            (&["--url", "ftp://a/"], "https://"),
             (&["--listen", "here"], "no address"),
             (&["--ssh=-oProxyCommand=x", "http://a"], "no server for ssh"),
         ] {

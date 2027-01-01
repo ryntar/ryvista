@@ -20,6 +20,7 @@ const BARS: i64 = 1_000;
 const NUMBERS: usize = 50_000;
 /// How long the database may work on one search.
 pub const TIMEOUT: &str = "20s";
+pub const SECONDS: u64 = 20;
 pub const KEEP: &str = "2m";
 /// The longest text someone writes to ask for documents, and the most stars in it.
 const TEXT: usize = 10_000;
@@ -104,11 +105,13 @@ pub enum Filter {
         field: String,
         values: Vec<Value>,
     },
-    /// From `from` up to and with `to`.
+    /// From `from` up to and with `to`, or up to and without it.
     Between {
         field: String,
         from: Option<Value>,
         to: Option<Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        below: bool,
     },
     /// A part of a map. It does not reach over the line where east becomes west.
     Within {
@@ -376,8 +379,8 @@ impl Scope {
                     let any: Vec<Value> = values.iter().map(|v| whole(field, v)).collect();
                     must.push(json!({"bool": {"should": any, "minimum_should_match": 1}}));
                 }
-                Filter::Between { field, from, to } => {
-                    let ends = [("gte", from), ("lte", to)];
+                Filter::Between { field, from, to, below } => {
+                    let ends = [("gte", from), (if *below { "lt" } else { "lte" }, to)];
                     let ends = ends
                         .iter()
                         .filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.clone())));
@@ -460,10 +463,13 @@ fn zoned(v: &mut Value, zone: &str) {
 fn like(field: &str, pattern: &str, words: bool) -> Value {
     if !words {
         // (only the first line is in the pattern, without the spaces around it, and its words with one space between them.
-        // So it is the whole value, or what stands before the end of the line)
-        let text = pattern.replace('\\', "\\\\").replace('?', "\\?").replace(' ', " *");
-        let all = ["{}", "{} ", "{}\n*", "{}\r\n*", " *{}"].map(|form| {
-            let text = kql::starred(&form.replace("{}", &text), false).0;
+        // So it is the whole value, or what stands before the end of the line. Between two words there may be several spaces or
+        // a tab: something in any case)
+        const APART: &str = "\u{e000}";
+        let text = pattern.replace('\\', "\\\\").replace('?', "\\?").replace(' ', APART);
+        let all = ["{}", "{} ", "{}\t", "{}\n*", "{}\r\n*", " *{}", "\t*{}"].map(|form| {
+            let text = form.replace("{}", &text).replace(&format!("{APART}*"), "?*");
+            let text = kql::starred(&text.replace(APART, "?*"), false).0;
             json!({"wildcard": one(field, json!({"value": text}))})
         });
         return json!({"bool": {"should": all, "minimum_should_match": 1}});
@@ -597,7 +603,8 @@ impl Spread {
             "size": 0,
             "query": {"bool": {"filter": [self.scope.query(), {"range": one(&self.field, json!({"gte": from, "lte": to}))}]}},
             "timeout": TIMEOUT,
-            "aggs": {"spread": {"histogram": {"field": self.field, "interval": by, "min_doc_count": 1}}},
+            // (a document with several values may have others outside)
+            "aggs": {"spread": {"histogram": {"field": self.field, "interval": by, "min_doc_count": 1, "hard_bounds": {"min": from, "max": to}}}},
         }))
     }
 }
@@ -893,7 +900,9 @@ impl Finish {
             at[name] = json!({"value": formula.value(name, at, docs)});
         }
         for within in ["split", "time", "and", "grid"] {
-            for b in at[within]["buckets"].as_array_mut().into_iter().flatten() {
+            // (what is not there is not made by looking for it)
+            let inside = at.get_mut(within).and_then(|w| w.get_mut("buckets"));
+            for b in inside.and_then(Value::as_array_mut).into_iter().flatten() {
                 self.part(b, b["doc_count"].as_f64().unwrap_or(0.0));
             }
         }
@@ -1307,8 +1316,19 @@ mod tests {
         let q = s(json!({"op": "unlike", "field": "m", "pattern": "a? b\\* c", "words": false})).query();
         assert_eq!(
             q["bool"]["must_not"][0]["bool"]["should"][0],
-            json!({"wildcard": {"m": {"value": "a\\? *b\\\\* *c"}}})
+            json!({"wildcard": {"m": {"value": "a\\??*b\\\\*?*c"}}})
         );
+        // (beside the words there may be spaces and tabs, and a star takes those around it with it)
+        let q = s(json!({"op": "like", "field": "m", "pattern": "a * b *", "words": false})).query();
+        let forms = &q["bool"]["filter"][1]["bool"]["should"];
+        let forms: Vec<_> = forms
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| &f["wildcard"]["m"]["value"])
+            .collect();
+        assert_eq!(forms[0], "a?*?*b?*");
+        assert_eq!(forms[6], "\t*a?*?*b?*");
         let q = s(json!({"op": "like", "field": "m", "pattern": "* - *", "words": true})).query();
         assert_eq!(
             q["bool"]["filter"][1]["bool"]["filter"],
@@ -1359,6 +1379,7 @@ mod tests {
         let done = chart.last().unwrap().unwrap()(answer);
         let x = &done["aggregations"]["split"]["buckets"][0];
         assert_eq!(x["m"]["value"], 25.0);
+        assert!(x.get("grid").is_none() && x.get("and").is_none(), "{x}");
         assert_eq!(
             (
                 &x["time"]["buckets"][0]["m"]["value"],

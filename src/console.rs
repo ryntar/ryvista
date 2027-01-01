@@ -3,7 +3,7 @@
 use axum::http::Method;
 use serde_json::Value;
 
-use crate::query::TIMEOUT;
+use crate::query::{SECONDS, TIMEOUT};
 
 /// Read with GET, and everything below it.
 const GET: [&str; 21] = [
@@ -114,6 +114,15 @@ pub fn check(method: &str, path: &str, body: Option<&Value>) -> Result<(Method, 
     if has("scroll") {
         return Err("A scroll stays open in the database. Use search_after in the body instead".into());
     }
+    // (a search of people may take as long as one of the page, and not longer)
+    let asked = params.split('&').find_map(|p| p.strip_prefix("timeout="));
+    let inside = body.map(|b| &b["timeout"]).filter(|t| !t.is_null());
+    let inside = inside.map(|t| t.as_str().map_or(t.to_string(), String::from));
+    if let Some(t) = asked.into_iter().chain(inside.as_deref()).find(|t| !short(t)) {
+        return Err(format!(
+            "timeout {t}: a request can take {SECONDS} seconds at most, write {TIMEOUT} or less"
+        ));
+    }
     let mut add = None;
     match start.map(|n| parts[n]) {
         // (without a limit one search could keep the database busy for hours)
@@ -132,6 +141,24 @@ pub fn check(method: &str, path: &str, body: Option<&Value>) -> Result<(Method, 
     }
     let mark = if params.is_empty() { "" } else { "?" };
     Ok((method, format!("/{path}{mark}{params}")))
+}
+
+/// Whether a time as the database writes it is no longer than a search may take.
+fn short(time: &str) -> bool {
+    let units = [
+        ("nanos", 1e-9),
+        ("micros", 1e-6),
+        ("ms", 1e-3),
+        ("s", 1.0),
+        ("m", 60.0),
+        ("h", 3600.0),
+        ("d", 86400.0),
+    ];
+    let found = units.iter().find_map(|(u, s)| {
+        let n: u64 = time.strip_suffix(u)?.parse().ok()?;
+        Some(n as f64 * s)
+    });
+    found.is_some_and(|s| s <= SECONDS as f64)
 }
 
 #[cfg(test)]
@@ -160,6 +187,24 @@ mod tests {
         }
         let body = json!({"timeout": "5s"});
         assert_eq!(check("POST", "a/_search", Some(&body)).unwrap().1, "/a/_search");
+    }
+
+    #[test]
+    fn nobody_takes_longer_than_the_page_may() {
+        for (path, time) in [
+            ("a/_search?timeout=1h", "5s"),
+            ("a/_search?size=1&timeout=-1", "5s"),
+            ("a/_search?timeout=21s", "5s"),
+            ("a/_search?timeout=", "5s"),
+            ("a/_search", "-1"),
+            ("a/_search", "1m"),
+            ("a/_search?timeout=1s", "0.5d"),
+        ] {
+            let body = json!({"timeout": time});
+            let e = check("POST", path, Some(&body)).unwrap_err();
+            assert!(e.contains("20 seconds"), "{e}");
+        }
+        assert!(check("POST", "a/_search?timeout=20000ms", Some(&json!({"timeout": "20s"}))).is_ok());
     }
 
     #[test]

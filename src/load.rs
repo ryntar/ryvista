@@ -101,7 +101,8 @@ impl Kind {
 
 impl Piece {
     /// How many were written, how many were not, and why.
-    pub async fn run(self, db: &Db, auth: Option<&HeaderValue>) -> Result<Value, Error> {
+    /// `who`: the one who sends them, for the log.
+    pub async fn run(self, db: &Db, auth: Option<&HeaderValue>, who: &str) -> Result<Value, Error> {
         let index = own_index(&self.index)?;
         let (mut failed, mut reasons) = (0, Vec::<String>::new());
         let count = self.docs.count;
@@ -124,6 +125,9 @@ impl Piece {
                 }
             }
         }
+        if count > failed {
+            println!("{}: {who}: {} documents into {index}", db.name, count - failed);
+        }
         let mut out = json!({"written": count - failed, "failed": failed, "reasons": reasons});
         if self.last {
             // (the documents are written by now, whatever comes of this. Who may write may often not do this, and the
@@ -145,10 +149,20 @@ pub fn why_not(error: &Value) -> String {
     if let Some(cause) = error["caused_by"]["reason"].as_str() {
         text = format!("{text}: {cause}");
     }
+    told(&text)
+}
+
+/// The same without the value it is about, for those who may not read the document.
+pub fn why_not_only(error: &Value) -> String {
+    let text = error["reason"].as_str().unwrap_or("no reason given");
+    told(text.split(" Preview of field's value").next().unwrap_or_default())
+}
+
+fn told(text: &str) -> String {
     // (each has the place in its own document in front)
     let text = text
         .split_once("] failed to parse")
-        .map_or(text.clone(), |(_, t)| format!("failed to parse{t}"));
+        .map_or(text.to_string(), |(_, t)| format!("failed to parse{t}"));
     text.chars().take(300).collect()
 }
 

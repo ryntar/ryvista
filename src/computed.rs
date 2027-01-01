@@ -143,7 +143,8 @@ const HELPERS: &[(&str, &str)] = &[
     ),
     (
         "words",
-        "String words(double n) { return Double.isNaN(n) ? null : n == Math.floor(n) && Math.abs(n) < 1.0E15 ? String.valueOf((long) n) : String.valueOf(n); }",
+        // (`v`: the value as the document has it. A whole number may have more digits than a double keeps)
+        "String words(double n, def v) { if (v != null && !(v instanceof Double) && !(v instanceof Float)) return String.valueOf(v); return Double.isNaN(n) ? null : n == Math.floor(n) && Math.abs(n) < 1.0E15 ? String.valueOf((long) n) : String.valueOf(n); }",
     ),
 ];
 
@@ -392,7 +393,7 @@ impl<'a> Writer<'a> {
             }
             ("text", [Number]) => {
                 self.helper("words");
-                word(format!("words({})", a(0)))
+                word(in_words(a(0)))
             }
             ("text", [Word]) => word(a(0).into()),
             ("join", [_, _, ..]) => {
@@ -403,7 +404,7 @@ impl<'a> Writer<'a> {
                         Word => code.clone(),
                         Number => {
                             self.helper("words");
-                            format!("words({code})")
+                            in_words(code)
                         }
                         _ => {
                             return Err(format!(
@@ -448,6 +449,12 @@ impl<'a> Writer<'a> {
             _ => Err(format!("There is no function {name}. There are {FUNCTIONS}")),
         }
     }
+}
+
+/// A number as a text. That of a field is taken as the document has it.
+fn in_words(code: &str) -> String {
+    let field = code.strip_prefix('f').filter(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    format!("words({code}, {})", field.map_or("null".into(), |n| format!("v{n}")))
 }
 
 fn first(t: &str) -> String {
@@ -518,12 +525,15 @@ fn read(i: usize, f: &Used) -> Result<String, String> {
         From::Date => "def",
     };
     let take = match from {
-        From::Number => format!("def v{i} = doc[{at}].value; f{i} = ((Number) v{i}).doubleValue();"),
+        From::Number => format!("v{i} = doc[{at}].value; f{i} = ((Number) v{i}).doubleValue();"),
         From::Word => format!("f{i} = String.valueOf(doc[{at}].value);"),
         From::Date => format!("f{i} = doc[{at}].value;"),
         From::Text => format!("f{i} = s{i}.toString();"),
     };
-    let (before, there) = if from == From::Text {
+    let (before, there) = if from == From::Number {
+        let there = format!("doc.containsKey({at}) && doc[{at}].size() > 0");
+        (format!("def v{i} = null; "), there)
+    } else if from == From::Text {
         // (a name with points is a way through objects, or is written so in the document)
         let mut find = format!("def o{i} = params['_source']; def s{i} = o{i} == null ? null : o{i}[{at}]; ");
         if name.contains('.') {
@@ -597,7 +607,9 @@ mod tests {
         assert_eq!(kind, "double");
         assert!(s.contains("double r = ((f0 / 1000.0) + (f1 * (-2.0)));"), "{s}");
         assert!(
-            s.starts_with("double f0 = Double.NaN; if (doc.containsKey('ms') && doc['ms'].size() > 0) {"),
+            s.starts_with(
+                "def v0 = null; double f0 = Double.NaN; if (doc.containsKey('ms') && doc['ms'].size() > 0) {"
+            ),
             "{s}"
         );
         assert_eq!(of("if(ms >= 500, \"bad\", lower(host))").unwrap().0, "keyword");

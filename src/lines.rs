@@ -1,9 +1,13 @@
 //! The lines of a log as documents. The page does the same with a file that is loaded (web/src/load.ts), and both are
 //! checked with web/src/lines.json.
-use std::net::IpAddr;
+use std::{collections::BTreeMap, net::IpAddr};
 
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
-use serde_json::{Map, Value, json};
+use jiff::{
+    SignedDuration, Timestamp, ZonedDateTime,
+    civil::{Date, DateTime, Time},
+    tz::TimeZone,
+};
+use serde_json::{Map, Value, json, value::RawValue};
 
 /// A document that grows longer than this is cut: a file without an end to it must not become one.
 const LONGEST: usize = 100_000;
@@ -34,6 +38,62 @@ pub struct Record {
     pub at: String,
     /// The line of a document that was JSON, for a database that does not take it as it is.
     pub raw: Option<String>,
+}
+
+impl Record {
+    /// The document as it is sent, with `from` in it. A number with more digits than a program can count with stays as it was
+    /// written.
+    pub fn text(&self, from: &Value) -> Vec<u8> {
+        const MANY: usize = 16;
+        let long = |t: &str| {
+            let mut runs = t.as_bytes().chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit());
+            runs.any(|run| run.len() >= MANY && run[0].is_ascii_digit())
+        };
+        let whole = self.raw.as_ref().filter(|t| long(t));
+        let whole = whole.map(|t| with_long_numbers_as_text(t));
+        if let Some(mut all) = whole.and_then(|t| serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(&t).ok()) {
+            let raw = |v: &Value| serde_json::value::to_raw_value(v).expect("plain data");
+            all.insert("@timestamp".into(), raw(&self.doc["@timestamp"]));
+            all.insert("ryvista".into(), raw(from));
+            return serde_json::to_vec(&all).expect("plain data");
+        }
+        let mut doc = self.doc.clone();
+        doc.insert("ryvista".into(), from.clone());
+        serde_json::to_vec(&doc).expect("plain data")
+    }
+}
+
+/// Elasticsearch refuses a whole document for a number longer than its longest type in a field it does not know yet, and as a
+/// text every digit stays and can be found. `t` is JSON that was read already.
+fn with_long_numbers_as_text(t: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(t.len() + 16), t);
+    while let Some(c) = rest.chars().next() {
+        let len = match c {
+            '"' => {
+                let mut escaped = false;
+                let end = rest[1..].find(|c| {
+                    let ends = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    ends
+                });
+                end.map_or(rest.len(), |e| e + 2)
+            }
+            '-' | '0'..='9' => {
+                let more = |c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E');
+                rest.find(more).unwrap_or(rest.len())
+            }
+            _ => c.len_utf8(),
+        };
+        let (part, after) = rest.split_at(len);
+        let whole = part.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit());
+        if c != '"' && whole && part.len() >= 19 && part.parse::<i64>().is_err() {
+            out.extend(["\"", part, "\""]);
+        } else {
+            out.push_str(part);
+        }
+        rest = after;
+    }
+    out
 }
 
 /// How a piece of a file ends.
@@ -141,7 +201,7 @@ impl Lines {
         if let Some(at) = stamp {
             self.at = Some((at, written.into()));
         }
-        let ms = |t: &str| DateTime::parse_from_rfc3339(t).map_or(0, |t| t.timestamp_millis());
+        let ms = |t: &str| t.parse::<Timestamp>().map_or(0, |t| t.as_millisecond());
         match &self.at {
             Some((at, then)) if then == written || ms(written) - ms(then) <= TOGETHER => at.clone(),
             _ => written.into(),
@@ -328,9 +388,9 @@ impl Cursor<'_> {
         self.eat("-/").then_some(())?;
         let mo = self.number(least, 2)?;
         self.eat("-/").then_some(())?;
-        let day = NaiveDate::from_ymd_opt(y as i32, mo, self.number(least, 2)?)?;
+        let day = day_of(y, mo, self.number(least, 2)?)?;
         if short && self.0.is_empty() {
-            return Some(text_of(day.and_hms_opt(0, 0, 0)?, ""));
+            return Some(text_of(utc(day.to_datetime(Time::midnight()))?, ""));
         }
         self.eat("T ").then_some(())?;
         let h = self.number(least, 2)?;
@@ -352,11 +412,15 @@ impl Cursor<'_> {
                 }
             }
         }
-        let naive = clock(day, h, mi, s)? + TimeDelta::milliseconds(thousandths(&part));
+        let at = clock(day, h, mi, s)?;
+        let at = at.checked_add(SignedDuration::from_millis(thousandths(&part))).ok()?;
         let rest = part.get(3..).unwrap_or_default();
         Some(match self.zone() {
-            Some(minutes) => text_of(naive - TimeDelta::minutes(minutes), rest),
-            None => text_of(here(naive), rest),
+            Some(minutes) => {
+                let at = utc(at)?.checked_sub(SignedDuration::from_mins(minutes));
+                text_of(at.ok()?, rest)
+            }
+            None => text_of(here(at)?, rest),
         })
     }
 
@@ -402,7 +466,7 @@ impl Cursor<'_> {
     }
 
     /// "Jan  2 10:11:12". These have no year: it is the last one in which this is not in the future.
-    fn syslog(&mut self, now: DateTime<Local>) -> Option<String> {
+    fn syslog(&mut self, now: &ZonedDateTime) -> Option<String> {
         let mo = self.month()?;
         self.eat(" ").then_some(())?;
         let d = if self.eat(" ") {
@@ -416,11 +480,11 @@ impl Cursor<'_> {
         let mi = self.number(2, 2)?;
         self.eat(":").then_some(())?;
         let s = self.number(2, 2)?;
-        let tomorrow = now.naive_local().checked_add_days(Days::new(1))?;
+        let tomorrow = now.datetime().tomorrow().ok()?;
         // (the 29th of February is not in each of them)
         (0..8).find_map(|ago| {
-            let at = clock(NaiveDate::from_ymd_opt(now.year() - ago, mo, d)?, h, mi, s)?;
-            (at <= tomorrow).then(|| text_of(here(at), ""))
+            let at = clock(day_of((now.year() - ago) as u32, mo, d)?, h, mi, s)?;
+            (at <= tomorrow).then(|| here(at).map(|t| text_of(t, "")))?
         })
     }
 
@@ -443,14 +507,19 @@ impl Cursor<'_> {
             13 => whole.parse().ok()?,
             _ => return None,
         };
-        Some(text_of(DateTime::from_timestamp_millis(ms)?.naive_utc(), ""))
+        Some(text_of(Timestamp::from_millisecond(ms).ok()?, ""))
     }
 }
 
-fn clock(day: NaiveDate, h: u32, mi: u32, s: u32) -> Option<NaiveDateTime> {
+fn day_of(y: u32, mo: u32, d: u32) -> Option<Date> {
+    Date::new(y as i16, mo as i8, d as i8).ok()
+}
+
+fn clock(day: Date, h: u32, mi: u32, s: u32) -> Option<DateTime> {
+    let at = Time::new(h as i8, mi as i8, s.min(59) as i8, 0).ok()?;
     // (a second that was put in)
-    let at = day.and_hms_opt(h, mi, s.min(59))?;
-    (s < 61).then(|| at + TimeDelta::seconds(i64::from(s.saturating_sub(59))))
+    let more = SignedDuration::from_secs(i64::from(s.saturating_sub(59)));
+    (s < 61).then(|| day.to_datetime(at).checked_add(more).ok())?
 }
 
 fn thousandths(part: &str) -> i64 {
@@ -458,24 +527,36 @@ fn thousandths(part: &str) -> i64 {
 }
 
 /// A time of this computer in the one of Greenwich.
-fn here(at: NaiveDateTime) -> NaiveDateTime {
-    let found = Local.from_local_datetime(&at).earliest();
-    // (an hour that was left out when the clocks were changed)
-    found
-        .or_else(|| Local.from_local_datetime(&(at + TimeDelta::hours(1))).earliest())
-        .map_or(at, |t| t.naive_utc())
+fn here(at: DateTime) -> Option<Timestamp> {
+    in_zone(at, &TimeZone::system())
 }
 
-fn text_of(utc: NaiveDateTime, rest: &str) -> String {
-    format!("{}{rest}Z", utc.format("%Y-%m-%dT%H:%M:%S%.3f"))
+fn in_zone(at: DateTime, zone: &TimeZone) -> Option<Timestamp> {
+    // (an hour that is there twice is the first one, and one that was left out when the clocks were changed is the next)
+    zone.to_ambiguous_timestamp(at).compatible().ok()
+}
+
+fn utc(at: DateTime) -> Option<Timestamp> {
+    TimeZone::UTC.to_timestamp(at).ok()
+}
+
+fn text_of(at: Timestamp, rest: &str) -> String {
+    let t = TimeZone::UTC.to_datetime(at);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}{rest}Z",
+        t.year(),
+        t.month(),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.millisecond()
+    )
 }
 
 /// A moment as documents have it.
 pub fn moment(ms: i64) -> String {
-    text_of(
-        Utc.timestamp_millis_opt(ms).earliest().unwrap_or_default().naive_utc(),
-        "",
-    )
+    text_of(Timestamp::from_millisecond(ms).unwrap_or_default(), "")
 }
 
 /// The time at the beginning of a line.
@@ -485,7 +566,7 @@ fn stamp_of(line: &str) -> Option<String> {
     let line = line.strip_prefix(['[', '(', '"']).unwrap_or(line);
     let first = line.bytes().next()?;
     if first.is_ascii_uppercase() {
-        return Cursor(line).syslog(Local::now());
+        return Cursor(line).syslog(&ZonedDateTime::now());
     }
     if !first.is_ascii_digit() {
         return None;
@@ -505,7 +586,7 @@ pub fn date_of(text: &str) -> Option<String> {
     };
     whole(&|c| c.iso(true))
         .or_else(|| whole(&|c| c.epoch()))
-        .or_else(|| whole(&|c| c.syslog(Local::now())))
+        .or_else(|| whole(&|c| c.syslog(&ZonedDateTime::now())))
         .or_else(|| {
             // 02/Jan/2027:10:11:12 +0600
             whole(&|c| {
@@ -513,14 +594,15 @@ pub fn date_of(text: &str) -> Option<String> {
                 c.eat("/").then_some(())?;
                 let mo = c.month()?;
                 c.eat("/").then_some(())?;
-                let day = NaiveDate::from_ymd_opt(c.number(4, 4)? as i32, mo, d)?;
+                let day = day_of(c.number(4, 4)?, mo, d)?;
                 c.eat(":").then_some(())?;
                 let h = c.number(2, 2)?;
                 c.eat(":").then_some(())?;
                 let mi = c.number(2, 2)?;
                 c.eat(":").then_some(())?;
                 let at = clock(day, h, mi, c.number(2, 2)?)?;
-                Some(text_of(at - TimeDelta::minutes(c.zone()?), ""))
+                let at = utc(at)?.checked_sub(SignedDuration::from_mins(c.zone()?));
+                Some(text_of(at.ok()?, ""))
             })
         })
 }
@@ -636,11 +718,40 @@ mod tests {
 
     #[test]
     fn times_without_a_year() {
-        let now = Local.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap();
-        let of = |s: &str| Cursor(s).syslog(now).unwrap();
+        let now = Date::constant(2027, 1, 1).at(12, 0, 0, 0);
+        let now = now.to_zoned_datetime(TimeZone::system()).unwrap();
+        let of = |s: &str| Cursor(s).syslog(&now).unwrap();
         assert_eq!(of("Dec 31 10:00:00")[..4], *"2026");
         assert_eq!(of("Jan  1 11:00:00")[..4], *"2027");
         assert_eq!(of("Feb 29 11:00:00")[..4], *"2024");
+    }
+
+    #[test]
+    fn a_long_number_stays_as_it_is_written() {
+        let line = r#"{"id":123456789012345678901234567890,"in":{"big":[-18446744073709551617,9007199254740993,0.12345678901234567]},"t\\\\":"é\\\" 99999999999999999999","ts":"2027-01-01T10:00:00Z"}"#;
+        let got = docs(line).remove(0).text(&json!({"file": "a"}));
+        let got = String::from_utf8(got).unwrap();
+        for part in [
+            "\"id\":\"123456789012345678901234567890\"",
+            "{\"big\":[\"-18446744073709551617\",9007199254740993,0.12345678901234567]}",
+            " 99999999999999999999\"",
+            "\"@timestamp\":\"2027-01-01T10:00:00.000Z\"",
+            "\"ryvista\":{\"file\":\"a\"}",
+        ] {
+            assert!(got.contains(part), "{got}");
+        }
+    }
+
+    #[test]
+    fn hours_when_the_clocks_are_changed() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        for (here, there) in [
+            ("2027-03-14T01:30:00", "2027-03-14T06:30:00Z"),
+            ("2027-03-14T02:30:00", "2027-03-14T07:30:00Z"),
+            ("2027-11-07T01:30:00", "2027-11-07T05:30:00Z"),
+        ] {
+            assert_eq!(in_zone(here.parse().unwrap(), &zone), there.parse().ok(), "{here}");
+        }
     }
 
     #[test]

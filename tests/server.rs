@@ -64,6 +64,13 @@ fn bulk(db: &Database, body: &str) -> Response {
     axum::Json(json!({"errors": errors, "items": items})).into_response()
 }
 
+/// Removes the folder of a program that still runs, and may be writing into it.
+fn remove(folder: &std::path::Path) {
+    while let Err(e) = std::fs::remove_dir_all(folder) {
+        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+    }
+}
+
 const READER: &str = "Basic cmVhZGVyOnNlY3JldA==";
 
 async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
@@ -119,6 +126,10 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
             axum::Json(json!({"hits": {"total": {"value": *db.count.lock().unwrap()}}})).into_response()
         }
         "/silent/_search" => std::future::pending().await,
+        "/_search" if body.contains("refused") => StatusCode::BAD_REQUEST.into_response(),
+        "/_snapshot/r/s" => axum::Json(json!({"snapshots": [{"indices": ["a", "b"]}]})).into_response(),
+        "/_cat/indices/r-*" => axum::Json(json!([{"index": "r-b"}])).into_response(),
+        "/old/_delete_by_query" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         "/nothing-*/_field_caps" => axum::Json(json!({"indices": [], "fields": {}})).into_response(),
         "/counted/_field_caps" => axum::Json(json!({"indices": ["counted"], "fields": {"t": {}}})).into_response(),
         "/late" if *db.busy.lock().unwrap() > 0 => {
@@ -288,12 +299,81 @@ async fn the_console_shows_errors_and_can_be_left_out() {
 async fn index_names_do_not_lead_elsewhere() {
     let db = Database::default();
     let (url, c) = start(&db, &[]).await.unwrap();
-    for index in ["_all", "", "a,_cluster", "..", "../_cluster"] {
-        let (status, _) = ask(&c, &format!("{url}/api/db/db/fields"), "", json!({"index": index})).await;
-        let asked = db.asked.lock().unwrap().clone();
+    let fields = format!("{url}/api/db/db/fields");
+    for index in ["_all", "", "a,_cluster", ".."] {
+        let (status, said) = ask(&c, &fields, "", json!({"index": index})).await;
+        assert!(status == 400 && said["error"].is_string(), "{index}: {status} {said}");
+        assert!(db.asked.lock().unwrap().is_empty(), "{index}");
+    }
+    assert_eq!(ask(&c, &fields, "", json!({"index": "../_cluster"})).await.0, 200);
+    let asked = db.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, "GET /..%2F_cluster/_field_caps");
+}
+
+#[tokio::test]
+async fn every_error_says_what_is_wrong() {
+    let (url, c) = start(&Database::default(), &[]).await.unwrap();
+    for (path, status) in [
+        ("api/login", 405),
+        ("foo", 404),
+        ("api/foo", 404),
+        ("api/db/%ff/info", 400),
+        ("api/db/none/info", 404),
+    ] {
+        let r = c.get(format!("{url}/{path}")).send().await.unwrap();
+        assert_eq!(
+            (r.status().as_u16(), &r.headers()["content-type"]),
+            (status, &"application/json".parse().unwrap())
+        );
+        let said: Value = r.json().await.unwrap();
+        assert!(said["error"].as_str().is_some_and(|e| e.len() > 5), "{path}: {said}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_that_fails_leaves_nothing_open() {
+    let db = Database::default();
+    let (url, c) = start(&db, &[]).await.unwrap();
+    let search = async |scope: Value| {
+        db.asked.lock().unwrap().clear();
+        let body = json!({"scope": scope, "size": 1});
+        let (status, _) = ask(&c, &format!("{url}/api/db/db/search"), "", body).await;
+        for _ in 0..40 {
+            if db.asked.lock().unwrap().iter().any(|a| a.0 == "DELETE /_pit") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked: Vec<String> = db.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+        (status.as_u16(), asked)
+    };
+    let wrong = json!({"name": "x", "formula": "nothing(", "from": []});
+    // (what this program sees itself does not reach the database)
+    assert_eq!(search(json!({"index": "a", "computed": [wrong]})).await, (400, vec![]));
+    let (open, close) = ("POST /a/_pit", "DELETE /_pit");
+    assert_eq!(
+        search(json!({"index": "a", "query": "refused"})).await,
+        (400, [open, "POST /_search", close].map(String::from).to_vec())
+    );
+    let good = search(json!({"index": "a", "query": "x"})).await;
+    assert_eq!(good, (200, [open, "POST /_search"].map(String::from).to_vec()));
+}
+
+#[tokio::test]
+async fn a_restore_looks_only_at_what_is_restored() {
+    let db = Database::default();
+    let (url, c) = start(&db, &["--manage"]).await.unwrap();
+    let restore = async |indices: &str| {
+        let what = json!({"do": "restore", "repository": "r", "snapshot": "s", "indices": indices, "before": "r-"});
+        ask(&c, &format!("{url}/api/db/db/manage"), "", what).await
+    };
+    assert_eq!(restore("a").await.0, StatusCode::OK);
+    for both in ["b", "*", "a,b"] {
+        let (status, said) = restore(both).await;
         assert!(
-            status == 400 || asked.iter().all(|a| a.0 == "GET /..%2F_cluster/_field_caps"),
-            "{index}: {asked:?}"
+            status == 409 && said["error"].as_str().unwrap().contains("r-b"),
+            "{said}"
         );
     }
 }
@@ -580,7 +660,10 @@ async fn signing_in_and_out() {
     let r = c
         .post(&login)
         .header("x-ryvista", "1")
-        .header("cookie", "ryvista=planted")
+        .header(
+            "cookie",
+            format!("__Host-ryvista-{}=planted", url.rsplit_once(':').unwrap().1),
+        )
         .json(&right)
         .send()
         .await
@@ -590,6 +673,12 @@ async fn signing_in_and_out() {
         assert!(set.contains(part), "{set}");
     }
     let cookie = set.split(';').next().unwrap();
+    // (the session ends when nobody uses it, and not twelve hours after the sign-in; and beside it another Ryvista may run)
+    let port = url.rsplit_once(':').unwrap().1;
+    assert!(
+        !set.contains("Max-Age") && cookie.starts_with(&format!("__Host-ryvista-{port}=")),
+        "{set}"
+    );
     assert!(
         cookie.len() > 60 && !set.contains("planted") && !set.contains("secret"),
         "{set}"
@@ -842,7 +931,10 @@ async fn the_desktop_window_keeps_its_own_list() {
             .is_empty()
     );
     assert!(folder.join("desktop.broken").exists());
-    std::fs::remove_dir_all(folder).unwrap();
+    // what was saved stays, and people hear of the file
+    let own = ryvista::own::Own::read(file.clone(), folder.join("files")).unwrap();
+    assert!(own.views().is_none() && own.lost.is_empty());
+    remove(&folder);
 
     // the program for the browser has no such list
     let (url, c) = start(&Database::default(), &[]).await.unwrap();
@@ -1033,7 +1125,7 @@ async fn alerts_ring_and_tell_everyone() {
     assert_eq!(list().await["alerts"][0]["alert"]["send"], json!(["bot", "hook"]));
     assert_eq!(post("alerts/remove", json!({"name": "Errors"})).await.0, StatusCode::OK);
     assert_eq!(list().await["alerts"].as_array().unwrap().len(), 1);
-    std::fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 /// Alerts of a config file, all in one database, and a web address that hears of them.
@@ -1277,7 +1369,7 @@ async fn an_alert_waits_for_the_sign_in() {
         .await
         .unwrap();
     assert_eq!(told.as_deref(), Some("Errors"));
-    std::fs::remove_dir_all(folder).unwrap();
+    remove(&folder);
 }
 
 #[tokio::test]
@@ -1470,14 +1562,25 @@ async fn log_files_are_followed() {
         &json!({"on": true, "db": "two", "path": path, "index": "a", "from_start": true}),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let now = &status(&url, &cookie).await["follows"][0];
-    assert_eq!(now["status"]["error"], "Sign in to two first");
+    for n in 0.. {
+        let said = status(&url, &cookie).await["follows"][0]["status"]["error"].clone();
+        if said == "Sign in to two first" {
+            break;
+        }
+        assert!(n < 300, "{said}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let sign_in = json!({"db": "two", "user": "reader", "password": "secret"});
     assert_eq!(post("login", &sign_in).await.0, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    assert_eq!(guarded.kept.lock().unwrap().len(), 5);
-    std::fs::remove_dir_all(&folder).unwrap();
+    for n in 0.. {
+        let there = guarded.kept.lock().unwrap().len();
+        if there == 5 {
+            break;
+        }
+        assert!(n < 300, "{there}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    remove(&folder);
 }
 
 /// A page of a server shows no files of it, and sets nothing.
@@ -1616,7 +1719,7 @@ async fn a_database_behind_a_server() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!ours("-0"));
     assert!(ends().len() >= 3 && ends().iter().all(|f| !f.exists()), "{:?}", ends());
-    std::fs::remove_dir_all(&folder).unwrap();
+    remove(&folder);
 }
 
 /// The program of the window with a folder of its own, and a database it may change.
@@ -1789,6 +1892,85 @@ async fn a_broken_file_of_places_is_told_and_nothing_is_there_twice() {
     w.until(4).await;
     assert_eq!(w.get("follow").await["follows"][0]["lost"], true);
     assert!(w.folder.join("places.broken").is_file());
+
+    // what people saved is there after a start, on whatever port the page is then
+    assert_eq!(w.get("state").await["saved"], json!(null));
+    let saved = json!([{"name": "Errors", "view": "#db=one&q=level:error"}]);
+    assert_eq!(w.post("saved", saved.clone()).await.0, StatusCode::OK);
+    assert_eq!(w.post("saved", json!([{"name": "x", "view": "http://a"}])).await.0, 400);
+    w.task.take().unwrap().abort();
+    std::fs::write(w.folder.join("alerts.json"), "{broken").unwrap();
+    w.begin().await;
+    let state = w.get("state").await;
+    assert_eq!(state["saved"], saved);
+    let lost = state["lost"].to_string();
+    assert!(lost.contains("alerts.json") && lost.contains("alerts.broken"), "{lost}");
+}
+
+/// So many messages have come to a web address of the database, and no more.
+async fn messages(w: &Window, n: usize) -> Vec<Value> {
+    let all = || -> Vec<Value> {
+        let all = w.db.asked.lock().unwrap();
+        let all = all.iter().filter(|a| a.0 == "POST /late");
+        all.map(|a| serde_json::from_str(&a.1).unwrap()).collect()
+    };
+    for _ in 0..200 {
+        if all().len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(all().len(), n);
+    all()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_ring_again_and_says_when_it_is_over() {
+    let mut w = Window::new("restart").await;
+    *w.db.count.lock().unwrap() = 9;
+    let url = w.get("state").await["own"][0]["url"].as_str().unwrap().to_string();
+    let target = json!({"new": {"name": "web", "kind": "web", "url": format!("{url}/late")}});
+    assert_eq!(w.post("targets", target).await.0, StatusCode::OK);
+    let mut alert = json!({"name": "Many", "on": true, "db": "one", "index": "counted", "time_field": "t",
+        "metric": {"op": "count"}, "last_ms": 60_000, "every_ms": 600_000, "above": true, "limit": 5, "send": ["web"]});
+    assert_eq!(w.post("alerts", json!({"new": alert})).await.0, StatusCode::OK);
+    assert_eq!(messages(&w, 1).await[0]["title"], "Many");
+    w.begin().await;
+    messages(&w, 1).await;
+    let now = &w.get("alerts").await["alerts"][0]["status"];
+    assert_eq!(
+        (&now["state"], now["log"].as_array().unwrap().len()),
+        (&json!("ringing"), 1)
+    );
+    // the same when the alert was changed in between
+    alert["limit"] = json!(6);
+    *w.db.count.lock().unwrap() = 1;
+    let put = json!({"old": "Many", "new": alert});
+    assert_eq!(w.post("alerts", put).await.0, StatusCode::OK);
+    assert_eq!(messages(&w, 2).await[1]["title"], "Over: Many");
+    w.begin().await;
+    messages(&w, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_deleted_keeps_no_new_line_away() {
+    let w = Window::new("clean").await;
+    w.add("a.log", &numbered(0, 3));
+    let mut f = w.follow("a.log", "old");
+    f["keep_days"] = json!(30);
+    w.post("follow", f).await;
+    w.until(3).await;
+    w.add("a.log", "{\"n\": \"SECRET\"}\n");
+    w.until(4).await;
+    let said = w.get("follow").await;
+    let status = &said["follows"][0]["status"];
+    assert!(status["error"].as_str().unwrap().contains("not deleted"), "{said}");
+    assert!(
+        status["reasons"][0].is_string() && !said.to_string().contains("SECRET"),
+        "{said}"
+    );
+    assert_eq!(said["follows"][0]["size"], said["follows"][0]["files"][0]["size"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1810,7 +1992,7 @@ async fn a_database_that_takes_little_at_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_these_files_wrote_is_too_old() {
     let w = Window::new("old").await;
-    let today = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let today = jiff::Timestamp::now();
     w.add("a.log", &format!("{today} INFO a\n"));
     let mut f = w.follow("a.log", "there");
     f["keep_days"] = json!(1);

@@ -2,7 +2,8 @@
 use std::{
     collections::HashMap,
     io::Write,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -15,7 +16,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -33,7 +34,6 @@ use crate::{
     query::{self, Chart, Docs, Drawn, Esql, Histogram, Places, Scope, Search, Spread, Values},
 };
 
-const COOKIE: &str = "ryvista";
 /// The cookie of the desktop window.
 const WINDOW: &str = "ryvista-window";
 /// A session ends after this time without a request.
@@ -66,6 +66,9 @@ pub struct App {
     pub console: bool,
     pub links: Vec<Link>,
     pub sessions: Sessions,
+    /// What the cookie of a session is called. Browsers give a cookie to each port of a computer, so the port is in it: two
+    /// of these programs beside each other would sign people out of the other one.
+    pub cookie: OnceLock<String>,
     /// Who tries to sign in.
     pub guesses: Guesses,
     /// Answers with formulas that are taken apart at the same time.
@@ -103,13 +106,10 @@ impl Sessions {
             .filter(|s| s.used.elapsed() <= IDLE)
             .map_or_else(HashMap::new, |s| s.logins);
         logins.insert(db.to_string(), auth);
-        if all.len() >= SESSIONS {
-            all.retain(|_, s| s.used.elapsed() <= IDLE);
-            if all.len() >= SESSIONS
-                && let Some(oldest) = all.iter().min_by_key(|(_, s)| s.used).map(|(id, _)| id.clone())
-            {
-                all.remove(&oldest);
-            }
+        if all.len() >= SESSIONS
+            && let Some(oldest) = all.iter().min_by_key(|(_, s)| s.used).map(|(id, _)| id.clone())
+        {
+            all.remove(&oldest);
         }
         let id = crate::random();
         all.insert(
@@ -120,6 +120,11 @@ impl Sessions {
             },
         );
         id
+    }
+
+    /// Forgets those nobody uses any longer: there are passwords in them.
+    pub fn clean(&self) {
+        self.0.lock().unwrap().retain(|_, s| s.used.elapsed() <= IDLE);
     }
 
     /// Someone's login for a database. Alerts of the desktop program use it, which has one person only: a login of the
@@ -254,6 +259,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/targets/remove", post(alerts::remove_target))
         .route("/targets/try", post(alerts::try_target))
         .route("/file/{name}", post(save_file).layer(DefaultBodyLimit::disable()))
+        .route("/saved", post(put_views))
         .route_layer(middleware::from_fn_with_state(app.clone(), window));
     let door = Router::new()
         .route("/login", post(login))
@@ -286,8 +292,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/docs", post(docs))
         .route("/db/{db}/drawn", post(drawn))
         .route("/db/{db}/computed", post(computed))
-        .route("/db/{db}/close", post(close))
-        .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "There is nothing here") });
+        .route("/db/{db}/close", post(close));
     Router::new()
         .route(
             "/",
@@ -378,7 +383,7 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     if request.method() == Method::POST && !h.contains_key("x-ryvista") {
         return Error::new(StatusCode::FORBIDDEN, "This request did not come from the page").into_response();
     }
-    let mut response = next.run(request).await;
+    let mut response = in_our_form(next.run(request).await).await;
     let h = response.headers_mut();
     for (name, value) in [
         (
@@ -394,6 +399,28 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     response
+}
+
+/// Every error says in JSON what is wrong, also where it was not ours: a wrong method, an address nobody knows.
+async fn in_our_form(response: Response) -> Response {
+    let status = response.status();
+    let kind = response.headers().get(header::CONTENT_TYPE);
+    if !status.is_client_error() && !status.is_server_error() || kind.is_some_and(|k| k == "application/json") {
+        return response;
+    }
+    let (head, body) = response.into_parts();
+    let said = axum::body::to_bytes(body, 4 << 10).await.unwrap_or_default();
+    let text = match status {
+        StatusCode::NOT_FOUND => "There is nothing here".into(),
+        StatusCode::METHOD_NOT_ALLOWED => "This address takes another kind of request".into(),
+        _ if said.is_empty() => status.to_string(),
+        _ => String::from_utf8_lossy(&said).into_owned(),
+    };
+    let mut out = Error::new(status, text).into_response();
+    if let Some(allow) = head.headers.get(header::ALLOW) {
+        out.headers_mut().insert(header::ALLOW, allow.clone());
+    }
+    out
 }
 
 /// Whether a proxy has sent this, or a page with another address: then people of other computers stand behind it. Not every
@@ -525,10 +552,6 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
-fn session(headers: &HeaderMap) -> Option<&str> {
-    cookie(headers, COOKIE)
-}
-
 impl App {
     /// Connects to the databases of the list as it is now. One that cannot be (its certificate file is gone) is left out.
     pub fn reopen(&self) {
@@ -551,7 +574,24 @@ impl App {
     }
 
     fn login(&self, name: &str, headers: &HeaderMap) -> Option<HeaderValue> {
-        session(headers).and_then(|id| self.sessions.get(id, name))
+        self.session(headers).and_then(|id| self.sessions.get(id, name))
+    }
+
+    fn session<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        cookie(headers, self.cookie.get()?)
+    }
+
+    /// Gives the cookie its name, when it is known where the page is served.
+    pub fn served_at(&self, port: u16) {
+        // (with this beginning a browser takes it only from this very host, and only by HTTPS)
+        let host = if self.secure { "__Host-" } else { "" };
+        self.cookie.get_or_init(|| format!("{host}ryvista-{port}"));
+    }
+
+    /// What people have to know about the files of this program.
+    fn lost(&self) -> Vec<&String> {
+        let own = self.own.iter().flat_map(|o| &o.lost);
+        own.chain(&self.alerts.lost).chain(&self.follows.lost).collect()
     }
 
     /// The database and the login for a request that reads from it.
@@ -568,6 +608,19 @@ impl App {
         self.db(name).map(|db| db.at_work())
     }
 
+    /// The links of the config file that lead into this database. One that names none leads into the first.
+    fn links_of(&self, name: &str) -> Vec<&Link> {
+        let first = self.databases.read().unwrap().first().map(|d| d.name.clone());
+        let of = |l: &&Link| {
+            let to = reqwest::Url::parse(&format!("http://x/?{}", l.view.trim_start_matches('#')));
+            let to = to
+                .ok()
+                .and_then(|u| u.query_pairs().find(|p| p.0 == "db").map(|p| p.1.into_owned()));
+            to.or_else(|| first.clone()).as_deref() == Some(name)
+        };
+        self.links.iter().filter(of).collect()
+    }
+
     /// Whether the page may be opened under this name.
     fn known(&self, host: &str) -> bool {
         let Some(hosts) = &self.hosts else { return true };
@@ -582,18 +635,22 @@ impl App {
         db.manage && (signed_in || self.local)
     }
 
-    fn cookie(&self, id: &str, age: u64) -> HeaderValue {
+    /// (It ends with the browser, and the session after twelve hours without a request: no one who works is signed out)
+    fn cookie_of(&self, id: &str) -> HeaderValue {
         let secure = if self.secure { "; Secure" } else { "" };
-        let text = format!("{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}");
+        let name = self.cookie.get().map_or("ryvista", String::as_str);
+        let text = format!("{name}={id}; Path=/; HttpOnly; SameSite=Strict{secure}");
         HeaderValue::from_str(&text).expect("plain text")
     }
 }
 
 async fn state(State(app): Shared) -> Json<Value> {
     let names: Vec<String> = app.databases.read().unwrap().iter().map(|d| d.name.clone()).collect();
+    let own = app.own.as_ref();
     Json(
         json!({"version": env!("CARGO_PKG_VERSION"), "databases": names, "rows": query::ROWS, "ids": query::IDS,
-                "console": app.console, "links": app.links, "alerts": app.alerts.any(), "follows": app.follows.any(), "own": app.own.as_ref().map(Own::databases)}),
+                "console": app.console, "alerts": app.alerts.any(), "follows": app.follows.any(),
+                "own": own.map(Own::databases), "saved": own.and_then(Own::views), "lost": app.lost()}),
     )
 }
 
@@ -602,6 +659,8 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
     let (db, auth) = (app.db(&name)?, app.login(&name, &headers));
     let signed_in = auth.is_some();
     let changes = app.changes(&db, signed_in);
+    // (only to those who may look into it: their names may say what is looked for)
+    let links = app.links_of(&name);
     match db.read(auth.as_ref(), Method::GET, "/", None).await {
         Ok(_) if !signed_in && !app.open => Err(closed()),
         Ok(v) => {
@@ -612,7 +671,7 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
             };
             let version = &v["version"]["number"];
             Ok(Json(
-                json!({"state": "ready", "signed_in": signed_in, "product": product, "version": version, "manage": changes}),
+                json!({"state": "ready", "signed_in": signed_in, "product": product, "version": version, "manage": changes, "links": links}),
             ))
         }
         Err(e) if e.status == StatusCode::UNAUTHORIZED && db.fixed.is_none() => Ok(Json(json!({"state": "sign_in"}))),
@@ -622,7 +681,7 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
         )),
         // (a user may read indices without being allowed to ask for the version)
         Err(e) if e.status == StatusCode::FORBIDDEN => Ok(Json(
-            json!({"state": "ready", "signed_in": signed_in, "manage": changes}),
+            json!({"state": "ready", "signed_in": signed_in, "manage": changes, "links": links}),
         )),
         Err(e) => Err(e),
     }
@@ -691,10 +750,10 @@ async fn login(State(app): Shared, headers: HeaderMap, Body(l): Body<Login>) -> 
     if !app.open && db.read(None, Method::GET, "/", None).await.is_ok() {
         return Err(closed());
     }
-    let id = app.sessions.add(session(&headers), &l.db, auth);
+    let id = app.sessions.add(app.session(&headers), &l.db, auth);
     app.alerts.signed_in(&l.db);
     app.follows.signed_in(&l.db);
-    Ok(([(header::SET_COOKIE, app.cookie(&id, IDLE.as_secs()))], Json(json!({}))).into_response())
+    Ok(([(header::SET_COOKIE, app.cookie_of(&id))], Json(json!({}))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -703,7 +762,7 @@ struct Logout {
 }
 
 async fn logout(State(app): Shared, headers: HeaderMap, Body(l): Body<Logout>) -> Json<Value> {
-    if let Some(id) = session(&headers) {
+    if let Some(id) = app.session(&headers) {
         app.sessions.remove(id, &l.db);
     }
     Json(json!({}))
@@ -797,6 +856,12 @@ async fn remove_database(State(app): Shared, Body(r): Body<Gone>) -> Result<Json
     Ok(Json(json!({})))
 }
 
+/// Keeps the searches and dashboards people gave a name.
+async fn put_views(State(app): Shared, Body(all): Body<Vec<Link>>) -> Result<Json<Value>, Error> {
+    own(&app)?.put_views(all)?;
+    Ok(Json(json!({})))
+}
+
 /// Keeps a file the page has made. A window has no downloads of its own.
 async fn save_file(State(app): Shared, Path(name): Path<String>, request: Request) -> Result<Json<Value>, Error> {
     let failed = |e: std::io::Error| Error::new(StatusCode::BAD_REQUEST, format!("The file was not saved: {e}"));
@@ -835,19 +900,62 @@ const HITS: &str =
 
 async fn search(Reader { db, auth }: Reader, Body(r): Body<Search>) -> Answer {
     let index = query::index_path(&r.scope.index)?;
-    let opened;
-    let pit = match &r.cursor {
-        Some(c) => &c.pit,
-        None => {
-            let path = format!("/{index}/_pit?keep_alive={}", query::KEEP);
-            let v = db.read(auth.as_ref(), Method::POST, &path, None).await?;
-            opened = v["id"].as_str().unwrap_or_default().to_string();
-            &opened
-        }
-    };
     let path = format!("/_search?filter_path=pit_id,{HITS},hits.hits._source,hits.hits.fields");
-    let body = r.scope.dressed(r.body(pit))?;
-    db.pass(auth.as_ref(), Method::POST, &path, Some(body)).await
+    // (first of all: what is wrong with the question is said before anything is opened for it)
+    let mut body = r.scope.dressed(r.body(""))?;
+    if let Some(c) = &r.cursor {
+        body["pit"]["id"] = c.pit.as_str().into();
+        return db.pass(auth.as_ref(), Method::POST, &path, Some(body)).await;
+    }
+    let open = Pit::open(
+        db.clone(),
+        auth.clone(),
+        format!("/{index}/_pit?keep_alive={}", query::KEEP),
+    );
+    // (a task of its own, which goes on when the page is gone: else nobody would know what to close)
+    let mut pit = tokio::spawn(open).await.expect("it does not panic")?;
+    body["pit"]["id"] = pit.id.as_str().into();
+    let answer = db.pass(auth.as_ref(), Method::POST, &path, Some(body)).await?;
+    // it belongs to the page when the page has all of the answer
+    let (head, body) = answer.into_parts();
+    let end = stream::poll_fn(move |_| {
+        pit.id.clear();
+        Poll::Ready(None)
+    });
+    let body = axum::body::Body::from_stream(body.into_data_stream().chain(end));
+    Ok(Response::from_parts(head, body))
+}
+
+/// A point in time that was opened for a search. It is closed when nothing came of that, and not only after the two minutes the
+/// database would wait.
+struct Pit {
+    db: Arc<Db>,
+    auth: Option<HeaderValue>,
+    /// Empty when there is nothing to close.
+    id: String,
+}
+
+impl Pit {
+    async fn open(db: Arc<Db>, auth: Option<HeaderValue>, path: String) -> Result<Self, Error> {
+        let v = db.read(auth.as_ref(), Method::POST, &path, None).await?;
+        let id = v["id"].as_str().unwrap_or_default().to_string();
+        Ok(Self { db, auth, id })
+    }
+}
+
+impl Drop for Pit {
+    fn drop(&mut self) {
+        let (db, auth, id) = (self.db.clone(), self.auth.take(), std::mem::take(&mut self.id));
+        if !id.is_empty()
+            && let Ok(now) = tokio::runtime::Handle::try_current()
+        {
+            now.spawn(async move {
+                let _ = db
+                    .read(auth.as_ref(), Method::DELETE, "/_pit", Some(json!({"id": id})))
+                    .await;
+            });
+        }
+    }
 }
 
 async fn histogram(Reader { db, auth }: Reader, Body(r): Body<Histogram>) -> Answer {
@@ -916,13 +1024,13 @@ struct Ask {
 
 /// The one way to change something in a database.
 async fn manage(Editor(Reader { db, auth }): Editor, Body(action): Body<Action>) -> Result<Json<Value>, Error> {
-    action.run(&db, auth.as_ref()).await.map(Json)
+    action.run(&db, auth.as_ref(), &db::who(auth.as_ref())).await.map(Json)
 }
 
 async fn load(State(app): Shared, Editor(Reader { db, auth }): Editor, request: Request) -> Result<Json<Value>, Error> {
     // (documents are not taken apart here, so there may be as many as fit)
     let piece: Piece = read(&bytes(request, &app).await?)?;
-    piece.run(&db, auth.as_ref()).await.map(Json)
+    piece.run(&db, auth.as_ref(), &db::who(auth.as_ref())).await.map(Json)
 }
 
 async fn managed(Editor(r): Editor, Path((_, what)): Path<(String, String)>) -> Answer {
@@ -945,7 +1053,9 @@ async fn esql(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<Esq
         return Err(Error::new(StatusCode::FORBIDDEN, "ES|QL is switched off here"));
     }
     let path = "/_query?filter_path=error,columns,values,is_partial,took";
-    db.pass(auth.as_ref(), Method::POST, path, Some(r.body()?)).await
+    db.brief()
+        .pass(auth.as_ref(), Method::POST, path, Some(r.body()?))
+        .await
 }
 
 /// A request people wrote themselves. What the database answers is shown as it is, also when it is an error.
@@ -954,7 +1064,7 @@ async fn ask(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<Ask>
         return Err(Error::new(StatusCode::FORBIDDEN, "The console is switched off here"));
     }
     let (method, path) = console::check(&r.method, &r.path, r.body.as_ref())?;
-    db.show(auth.as_ref(), method, &path, r.body).await
+    db.brief().show(auth.as_ref(), method, &path, r.body).await
 }
 
 async fn ids(Reader { db, auth }: Reader, Body(r): Body<Scope>) -> Answer {

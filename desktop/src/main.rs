@@ -29,18 +29,22 @@ fn main() {
             // as other programs of a Mac do: the window goes, the program stays and watches, and its icon brings it back
             if let WindowEvent::CloseRequested { api, .. } = event
                 && cfg!(target_os = "macos")
-                && let app = window.state::<Arc<server::App>>()
+                && let Some(app) = window.try_state::<Arc<server::App>>()
                 && (app.alerts.watching() || app.follows.running())
             {
                 api.prevent_close();
                 let _ = window.hide();
             }
         })
-        .setup(|app| open(app))
+        .setup(|app| open(app).or_else(|e| explain(app, e.to_string())))
         .build(tauri::generate_context!())
         .expect("the window opens")
         .run(|app, event| match event {
-            tauri::RunEvent::Exit => app.state::<Arc<server::App>>().close(),
+            tauri::RunEvent::Exit => {
+                if let Some(app) = app.try_state::<Arc<server::App>>() {
+                    app.close();
+                }
+            }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => show(app),
             _ => {}
@@ -81,7 +85,7 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     let (key, port) = (own.key.clone(), own.port());
     let listener = block_on(async {
         match TcpListener::bind(("127.0.0.1", port)).await {
-            // (taken: any other one does, only saved views are not seen this time)
+            // (taken: any other one does)
             Err(_) => TcpListener::bind(("127.0.0.1", 0)).await,
             ok => ok,
         }
@@ -138,6 +142,26 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                     _window.eval(script).expect("the script runs");
                 }
             }
+        })
+        .build()?;
+    Ok(())
+}
+
+/// A window that says why there is no Ryvista in it: without a word the program would only not appear.
+fn explain(app: &App, why: String) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("ryvista: {why}");
+    let listener = block_on(TcpListener::bind(("127.0.0.1", 0)))?;
+    let page: Url = format!("http://{}", listener.local_addr()?).parse()?;
+    spawn(ryvista::say(listener, format!("Ryvista cannot start.\n\n{why}")));
+    WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(page))
+        .title("Ryvista cannot start")
+        .inner_size(640.0, 240.0)
+        .on_page_load(|_, load| {
+            #[cfg(feature = "check")]
+            if load.event() == PageLoadEvent::Finished {
+                println!("explained");
+            }
+            let _ = load;
         })
         .build()?;
     Ok(())
