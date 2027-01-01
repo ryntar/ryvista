@@ -137,7 +137,7 @@ comes back under new names, beside what is there.
 
 The desktop program for macOS, Windows and Linux shows the same page in a window and keeps a list of your databases, so there is
 nothing to start and no address to remember. It is small, because it uses the browser the system has anyway (WebKit, WebView2,
-WebKitGTK): the installer for Windows has 2.4 MB, the one for a Mac 2.8 MB. Only the AppImage for Linux, which brings that browser
+WebKitGTK): the installer for Windows has 2.9 MB, the one for a Mac 3.5 MB (7.2 MB for both kinds of processors). Only the AppImage for Linux, which brings that browser
 with it, has 82 MB. Files go to your folder Downloads.
 
 ```bash
