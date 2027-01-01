@@ -328,7 +328,6 @@ label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseli
   header:has(.pages) { flex-wrap: wrap; height: auto; min-height: 52px; } .pages { order: 1; width: 100%; height: 38px; margin: 0; overflow-x: auto; }
 }
 @media (max-width: 860px) {
-  .heat.thin tfoot th:nth-of-type(2n+3) button, .heat.thin tfoot th:last-child:not(:nth-of-type(2)) button { visibility: hidden; }
   .ask { gap: 6px; } .ask .field-button, .ask .primary, .ask .live-button { padding-inline: 10px; }
   .panels { grid-template-columns: repeat(2, minmax(0, 1fr)); } .w2, .w4 { grid-column: span 2; }
   .console { grid-template-columns: minmax(0, 1fr); height: auto; } .console textarea { height: 40vh; } .console pre { min-height: 30vh; }

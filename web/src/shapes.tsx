@@ -99,7 +99,7 @@ export function Rows(p: { panel: Panel; parts: Part[]; text: (n: number | null, 
 }
 
 export const timeColumns = (times: number[], step: number, onPick: (t: number, i: number) => void) => {
-  const every = Math.ceil(times.length / 8)
+  const every = Math.ceil(times.length / (innerWidth > 860 ? 8 : 4))
   const name = names(times, step, every)
   // (near the end there is no room for one)
   return times.map((t, i) => ({ name: times.length - i < every && name.size > 1 ? null : name.get(i) ?? null, title: moment(t, step), onPick: () => onPick(t, i) }))
