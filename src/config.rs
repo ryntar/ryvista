@@ -443,7 +443,8 @@ mod tests {
 
     #[test]
     fn files_that_are_followed() {
-        let log = "[[follow]]\ndatabase = 'a'\npath = '/x/*.log'\nindex = 'logs-x'\n";
+        let root = if cfg!(windows) { "C:/x/" } else { "/x/" };
+        let log = &format!("[[follow]]\ndatabase = 'a'\npath = '{root}*.log'\nindex = 'logs-x'\n");
         let all = |more: &str| {
             file(&format!(
                 "state = '/x/s'\n[[database]]\nname = 'a'\nurl = 'http://a:1'\n{log}{more}"
