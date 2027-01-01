@@ -1,0 +1,443 @@
+//! The page and the short API behind it.
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::{
+    db::{self, Db, Error},
+    query::{self, Docs, Histogram, Scope, Search, Values},
+};
+
+const COOKIE: &str = "ryvista";
+/// A session ends after this time without a request.
+const IDLE: Duration = Duration::from_secs(12 * 3600);
+const SESSIONS: usize = 10_000;
+/// The longest request of a page: the names of 500 documents.
+const REQUEST: usize = 512 << 10;
+
+pub struct App {
+    pub databases: Vec<Db>,
+    /// The hosts the page may be opened under, when it is for this computer only.
+    pub hosts: Option<Vec<String>>,
+    /// The page is reached by HTTPS.
+    pub secure: bool,
+    /// Databases that need no password may be served: to this computer only, or because the owner said so.
+    pub open: bool,
+    pub sessions: Sessions,
+}
+
+/// Who is signed in where. Only in memory: a restart signs everyone out.
+#[derive(Default)]
+pub struct Sessions(Mutex<HashMap<String, Session>>);
+
+struct Session {
+    used: Instant,
+    logins: HashMap<String, HeaderValue>,
+}
+
+impl Sessions {
+    fn get(&self, id: &str, db: &str) -> Option<HeaderValue> {
+        let mut all = self.0.lock().unwrap();
+        let s = all.get_mut(id)?;
+        if s.used.elapsed() > IDLE {
+            all.remove(id);
+            return None;
+        }
+        s.used = Instant::now();
+        s.logins.get(db).cloned()
+    }
+
+    /// Adds a login and gives the session a new name, so that one planted before is worth nothing.
+    fn add(&self, old: Option<&str>, db: &str, auth: HeaderValue) -> String {
+        let mut all = self.0.lock().unwrap();
+        let mut logins = old
+            .and_then(|id| all.remove(id))
+            .filter(|s| s.used.elapsed() <= IDLE)
+            .map_or_else(HashMap::new, |s| s.logins);
+        logins.insert(db.to_string(), auth);
+        if all.len() >= SESSIONS {
+            all.retain(|_, s| s.used.elapsed() <= IDLE);
+            if all.len() >= SESSIONS
+                && let Some(oldest) = all.iter().min_by_key(|(_, s)| s.used).map(|(id, _)| id.clone())
+            {
+                all.remove(&oldest);
+            }
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("the system gives random numbers");
+        let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        all.insert(
+            id.clone(),
+            Session {
+                used: Instant::now(),
+                logins,
+            },
+        );
+        id
+    }
+
+    fn remove(&self, id: &str, db: &str) {
+        let mut all = self.0.lock().unwrap();
+        if let Some(s) = all.get_mut(id) {
+            s.logins.remove(db);
+            if s.logins.is_empty() {
+                all.remove(id);
+            }
+        }
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let api = Router::new()
+        .route("/state", get(state))
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/db/{db}/info", get(info))
+        .route("/db/{db}/indices", get(indices))
+        .route("/db/{db}/fields", post(fields))
+        .route("/db/{db}/search", post(search))
+        .route("/db/{db}/histogram", post(histogram))
+        .route("/db/{db}/values", post(values))
+        .route("/db/{db}/ids", post(ids))
+        .route("/db/{db}/docs", post(docs))
+        .route("/db/{db}/close", post(close))
+        .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "There is nothing here") });
+    Router::new()
+        .route(
+            "/",
+            get(|h: HeaderMap| async move { asset(&h, "text/html; charset=utf-8", INDEX) }),
+        )
+        .route(
+            "/app.js",
+            get(|h: HeaderMap| async move { asset(&h, "text/javascript; charset=utf-8", SCRIPT) }),
+        )
+        .route(
+            "/app.css",
+            get(|h: HeaderMap| async move { asset(&h, "text/css; charset=utf-8", STYLE) }),
+        )
+        .route(
+            "/icon.svg",
+            get(|h: HeaderMap| async move { asset(&h, "image/svg+xml", ICON) }),
+        )
+        .nest("/api", api)
+        .layer(DefaultBodyLimit::max(REQUEST))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+
+static INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+static SCRIPT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
+static STYLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
+static ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"));
+
+fn asset(headers: &HeaderMap, kind: &'static str, data: &'static [u8]) -> Response {
+    // (the length and the checksum gzip puts at the end: enough to tell one version of a file from another)
+    let tag = format!("\"{:x?}\"", &data[data.len() - 8..]).replace([' ', '[', ']', ','], "");
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == tag.as_bytes())
+    {
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+    let head = [
+        (header::CONTENT_TYPE, kind.to_string()),
+        (header::CONTENT_ENCODING, "gzip".into()),
+        (header::CACHE_CONTROL, "no-cache".into()),
+        (header::ETAG, tag),
+    ];
+    (head, data).into_response()
+}
+
+/// Refuses what other pages in the same browser could send, and tells the browser to run nothing but our own files.
+async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let h = request.headers();
+    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if let Some(hosts) = &app.hosts
+        && !hosts.iter().any(|a| a.eq_ignore_ascii_case(without_port(host)))
+    {
+        // (a foreign name that leads to this computer: DNS rebinding)
+        return Error::new(
+            StatusCode::FORBIDDEN,
+            format!("{host:?} is not the address of this page, see --url"),
+        )
+        .into_response();
+    }
+    if request.method() == Method::POST && !h.contains_key("x-ryvista") {
+        return Error::new(StatusCode::FORBIDDEN, "This request did not come from the page").into_response();
+    }
+    let mut response = next.run(request).await;
+    let h = response.headers_mut();
+    for (name, value) in [
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        h.insert(name, HeaderValue::from_static(value));
+    }
+    h.entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
+
+fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+type Answer = Result<Response, Error>;
+type Shared = State<Arc<App>>;
+
+/// The body of a request, with errors in our own form.
+struct Body<T>(T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+    type Rejection = Error;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Error> {
+        let Json(v) = Json::from_request(request, state)
+            .await
+            .map_err(|e| Error::new(e.status(), e.body_text()))?;
+        Ok(Self(v))
+    }
+}
+
+fn session(headers: &HeaderMap) -> Option<&str> {
+    let all = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok());
+    all.flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+impl App {
+    fn db(&self, name: &str) -> Result<&Db, Error> {
+        let found = self.databases.iter().find(|d| d.name == name);
+        found.ok_or_else(|| Error::new(StatusCode::NOT_FOUND, format!("There is no database {name:?} here")))
+    }
+
+    fn login(&self, name: &str, headers: &HeaderMap) -> Option<HeaderValue> {
+        session(headers).and_then(|id| self.sessions.get(id, name))
+    }
+
+    /// The database and the login for a request that reads from it.
+    fn with(&self, name: &str, headers: &HeaderMap) -> Result<(&Db, Option<HeaderValue>), Error> {
+        let (db, auth) = (self.db(name)?, self.login(name, headers));
+        if auth.is_none() && !self.open {
+            return Err(Error::new(StatusCode::UNAUTHORIZED, "Sign in to this database"));
+        }
+        Ok((db, auth))
+    }
+
+    fn cookie(&self, id: &str, age: u64) -> HeaderValue {
+        let secure = if self.secure { "; Secure" } else { "" };
+        let text = format!("{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}");
+        HeaderValue::from_str(&text).expect("plain text")
+    }
+}
+
+async fn state(State(app): Shared) -> Json<Value> {
+    let names: Vec<&str> = app.databases.iter().map(|d| d.name.as_str()).collect();
+    Json(json!({"version": env!("CARGO_PKG_VERSION"), "databases": names, "rows": query::ROWS, "ids": query::IDS}))
+}
+
+/// Whether the database answers, whether one has to sign in, and what it is.
+async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) -> Result<Json<Value>, Error> {
+    let (db, auth) = (app.db(&name)?, app.login(&name, &headers));
+    let signed_in = auth.is_some();
+    match db.read(auth.as_ref(), Method::GET, "/", None).await {
+        Ok(_) if !signed_in && !app.open => Err(closed()),
+        Ok(v) => {
+            let product = if v["version"]["build_type"] == "ryntar" {
+                "Ryntar"
+            } else {
+                "Elasticsearch"
+            };
+            let version = &v["version"]["number"];
+            Ok(Json(
+                json!({"state": "ready", "signed_in": signed_in, "product": product, "version": version}),
+            ))
+        }
+        Err(e) if e.status == StatusCode::UNAUTHORIZED && db.fixed.is_none() => Ok(Json(json!({"state": "sign_in"}))),
+        Err(e) if e.status == StatusCode::UNAUTHORIZED => Err(Error::new(
+            StatusCode::BAD_GATEWAY,
+            "The database refuses the user of the config file",
+        )),
+        // (a user may read indices without being allowed to ask for the version)
+        Err(e) if e.status == StatusCode::FORBIDDEN => Ok(Json(json!({"state": "ready", "signed_in": signed_in}))),
+        Err(e) => Err(e),
+    }
+}
+
+fn closed() -> Error {
+    Error::new(
+        StatusCode::FORBIDDEN,
+        "This database has no users, and Ryvista can be reached from other computers. \
+         If everyone may read it, start Ryvista with --open-to-all",
+    )
+}
+
+#[derive(Deserialize)]
+struct Login {
+    db: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+async fn login(State(app): Shared, headers: HeaderMap, Body(l): Body<Login>) -> Answer {
+    let db = app.db(&l.db)?;
+    if db.fixed.is_some() {
+        return Err(Error::new(
+            StatusCode::BAD_REQUEST,
+            "The user of this database is set in the config file",
+        ));
+    }
+    let auth = if l.api_key.trim().is_empty() {
+        db::basic(&l.user, &l.password)?
+    } else {
+        db::api_key(&l.api_key)?
+    };
+    match db
+        .read(Some(&auth), Method::GET, "/_security/_authenticate", None)
+        .await
+    {
+        Ok(_) => {}
+        Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+            // (slow enough to make guessing hopeless, on top of what the database does)
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return Err(Error::new(StatusCode::FORBIDDEN, "The database does not accept this"));
+        }
+        Err(e) if e.status == StatusCode::BAD_REQUEST => {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "This database has no users to sign in with",
+            ));
+        }
+        Err(e) => return Err(e),
+    }
+    // (a database without users may accept any name)
+    if !app.open && db.read(None, Method::GET, "/", None).await.is_ok() {
+        return Err(closed());
+    }
+    let id = app.sessions.add(session(&headers), &l.db, auth);
+    Ok(([(header::SET_COOKIE, app.cookie(&id, IDLE.as_secs()))], Json(json!({}))).into_response())
+}
+
+#[derive(Deserialize)]
+struct Logout {
+    db: String,
+}
+
+async fn logout(State(app): Shared, headers: HeaderMap, Body(l): Body<Logout>) -> Json<Value> {
+    if let Some(id) = session(&headers) {
+        app.sessions.remove(id, &l.db);
+    }
+    Json(json!({}))
+}
+
+async fn indices(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    db.pass(auth.as_ref(), Method::GET, "/_resolve/index/*", None).await
+}
+
+#[derive(Deserialize)]
+struct Index {
+    index: String,
+}
+
+async fn fields(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Index>) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    let path = format!("/{}/_field_caps?fields=*", query::index_path(&r.index)?);
+    db.pass(auth.as_ref(), Method::GET, &path, None).await
+}
+
+/// The parts of an answer the page needs. (`error`: Ryntar up to 1.5.2 filters errors too.)
+const HITS: &str =
+    "error,timed_out,_shards.failed,_shards.failures.reason.reason,hits.hits._index,hits.hits._id,hits.hits.sort";
+
+async fn search(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Search>) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    let index = query::index_path(&r.scope.index)?;
+    let opened;
+    let pit = match &r.cursor {
+        Some(c) => &c.pit,
+        None => {
+            let path = format!("/{index}/_pit?keep_alive={}", query::KEEP);
+            let v = db.read(auth.as_ref(), Method::POST, &path, None).await?;
+            opened = v["id"].as_str().unwrap_or_default().to_string();
+            &opened
+        }
+    };
+    let path = format!("/_search?filter_path=pit_id,{HITS},hits.hits._source");
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body(pit))).await
+}
+
+async fn histogram(
+    State(app): Shared,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Body(r): Body<Histogram>,
+) -> Answer {
+    let path = counts(&r.scope)?;
+    let (db, auth) = app.with(&name, &headers)?;
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+}
+
+async fn values(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Values>) -> Answer {
+    let path = counts(&r.scope)?;
+    let (db, auth) = app.with(&name, &headers)?;
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body())).await
+}
+
+fn counts(scope: &Scope) -> Result<String, String> {
+    let keep = "error,timed_out,_shards.failed,_shards.failures.reason.reason,hits.total,aggregations";
+    Ok(format!(
+        "/{}/_search?filter_path={keep}",
+        query::index_path(&scope.index)?
+    ))
+}
+
+async fn ids(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Scope>) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    let path = format!("/{}/_search?filter_path={HITS}", query::index_path(&r.index)?);
+    db.pass(auth.as_ref(), Method::POST, &path, Some(query::ids(&r)?)).await
+}
+
+async fn docs(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Docs>) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    let index = query::index_path(&r.index)?;
+    let path = format!("/{index}/_search?filter_path={HITS},hits.hits._source");
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+}
+
+#[derive(Deserialize)]
+struct Close {
+    pit: String,
+}
+
+/// Gives back the point in time of a search the page has left. Without it the database does so after two minutes.
+async fn close(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Close>) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    db.pass(auth.as_ref(), Method::DELETE, "/_pit", Some(json!({"id": r.pit})))
+        .await
+}

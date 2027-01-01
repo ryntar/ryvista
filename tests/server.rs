@@ -1,0 +1,359 @@
+//! The whole program against a stand-in for the database that writes down what it is asked.
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use futures_util::{StreamExt, stream};
+use reqwest::{Client, header};
+use ryvista::config::{Args, parse};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::mpsc};
+
+#[derive(Clone, Default)]
+struct Database {
+    /// Whether it has users: then `reader` with the password `secret` may read.
+    users: bool,
+    asked: Arc<Mutex<Vec<(String, String)>>>,
+    /// Told when a slow search was given up.
+    given_up: Option<mpsc::UnboundedSender<()>>,
+}
+
+const READER: &str = "Basic cmVhZGVyOnNlY3JldA==";
+
+async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    let (path, body) = (uri.path().to_string(), String::from_utf8_lossy(&body).to_string());
+    db.asked.lock().unwrap().push((format!("{m} {path}"), body.clone()));
+    if db.users && headers.get("authorization").is_none_or(|a| a != READER) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": {"reason": "who are you"}})),
+        )
+            .into_response();
+    }
+    match path.as_str() {
+        "/" => axum::Json(json!({"version": {"number": "9.9.9"}})).into_response(),
+        "/_security/_authenticate" if !db.users => StatusCode::BAD_REQUEST.into_response(),
+        "/moved/_field_caps" => (StatusCode::FOUND, [("location", "http://127.0.0.1:1/")]).into_response(),
+        "/long/_search" => {
+            let piece = Bytes::from(vec![b' '; 1 << 20]);
+            Body::from_stream(stream::iter(0..100).map(move |_| Ok::<_, std::io::Error>(piece.clone()))).into_response()
+        }
+        "/slow/_search" => {
+            struct Told(mpsc::UnboundedSender<()>);
+            impl Drop for Told {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _told = Told(db.given_up.clone().unwrap());
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            StatusCode::OK.into_response()
+        }
+        p if p.ends_with("/_pit") && m == Method::POST => axum::Json(json!({"id": "pit-1"})).into_response(),
+        _ => axum::Json(json!({"hits": {"hits": []}})).into_response(),
+    }
+}
+
+async fn start(db: &Database, args: &[&str]) -> Result<(String, Client), String> {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("db=http://{}", upstream.local_addr().unwrap());
+    let router = Router::new().fallback(database).with_state(db.clone());
+    tokio::spawn(async move { axum::serve(upstream, router).await });
+    let args = args.iter().map(|s| s.to_string()).chain([to]);
+    let Args::Run(config) = parse(args)? else {
+        unreachable!()
+    };
+    let app = Arc::new(ryvista::app(&config)?);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
+    Ok((
+        format!("http://{address}"),
+        Client::builder().no_proxy().build().unwrap(),
+    ))
+}
+
+async fn ask(c: &Client, url: &str, cookie: &str, body: Value) -> (StatusCode, Value) {
+    let r = c
+        .post(url)
+        .header("x-ryvista", "1")
+        .header("cookie", cookie)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.json().await.unwrap_or_default())
+}
+
+#[tokio::test]
+async fn only_reading_requests_reach_the_database() {
+    let db = Database::default();
+    let (url, c) = start(&db, &[]).await.unwrap();
+    let scope = json!({"index": "logs-*", "time": {"field": "t", "from": 0, "to": 1000}});
+    let api = format!("{url}/api/db/db");
+    for (path, body) in [
+        ("fields", json!({"index": "logs-*"})),
+        ("search", json!({"scope": scope})),
+        ("search", json!({"scope": scope, "cursor": {"pit": "x", "after": [1]}})),
+        (
+            "histogram",
+            json!({"scope": scope, "interval_ms": 100, "time_zone": "UTC"}),
+        ),
+        ("values", json!({"scope": scope, "field": "host"})),
+        ("ids", scope.clone()),
+        ("docs", json!({"index": "logs-*", "docs": [{"index": "a", "id": "1"}]})),
+        ("close", json!({"pit": "x"})),
+    ] {
+        let (status, body) = ask(&c, &format!("{api}/{path}"), "", body).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    c.get(format!("{api}/indices")).send().await.unwrap();
+    c.get(format!("{api}/info")).send().await.unwrap();
+    let mut asked: Vec<String> = db.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+    asked.sort();
+    asked.dedup();
+    let reading = [
+        "DELETE /_pit",
+        "GET /",
+        "GET /_resolve/index/*",
+        "GET /logs-*/_field_caps",
+        "POST /_search",
+        "POST /logs-*/_pit",
+        "POST /logs-*/_search",
+    ];
+    assert_eq!(asked, reading);
+    // and there is no other way in
+    for (method, path) in [
+        (Method::DELETE, "/api/db/db/logs"),
+        (Method::PUT, "/api/db/db/search"),
+        (Method::POST, "/api/db/db/_bulk"),
+        (Method::POST, "/_bulk"),
+        (Method::GET, "/api/db/other/indices"),
+    ] {
+        let r = c
+            .request(method, format!("{url}{path}"))
+            .header("x-ryvista", "1")
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_client_error(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn index_names_do_not_lead_elsewhere() {
+    let db = Database::default();
+    let (url, c) = start(&db, &[]).await.unwrap();
+    for index in ["_all", "", "a,_cluster", "..", "../_cluster"] {
+        let (status, _) = ask(&c, &format!("{url}/api/db/db/fields"), "", json!({"index": index})).await;
+        let asked = db.asked.lock().unwrap().clone();
+        assert!(
+            status == 400 || asked.iter().all(|a| a.0 == "GET /..%2F_cluster/_field_caps"),
+            "{index}: {asked:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn other_pages_in_the_browser_are_refused() {
+    let (url, c) = start(&Database::default(), &[]).await.unwrap();
+    let body = json!({"index": "a"});
+    let plain = c
+        .post(format!("{url}/api/db/db/fields"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), 403);
+    for (host, status) in [
+        ("evil.example:5602", 403),
+        ("localhost:5602", 200),
+        ("127.0.0.1", 200),
+        ("[::1]:80", 200),
+    ] {
+        let r = c
+            .get(format!("{url}/"))
+            .header(header::HOST, host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{host}");
+        assert!(
+            status == 403
+                || r.headers()["content-security-policy"]
+                    .to_str()
+                    .unwrap()
+                    .contains("default-src 'none'")
+        );
+    }
+    let (url, c) = start(&Database::default(), &["--url", "https://logs.example.com"])
+        .await
+        .unwrap();
+    let r = c
+        .get(format!("{url}/"))
+        .header(header::HOST, "logs.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn signing_in_and_out() {
+    let db = Database {
+        users: true,
+        ..Default::default()
+    };
+    let (url, c) = start(&db, &["--url", "https://logs.example.com"]).await.unwrap();
+    let info = async |cookie: &str| -> Value {
+        c.get(format!("{url}/api/db/db/info"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    assert_eq!(info("").await["state"], "sign_in");
+    let fields = format!("{url}/api/db/db/fields");
+    assert_eq!(ask(&c, &fields, "", json!({"index": "a"})).await.0, 401);
+
+    let login = format!("{url}/api/login");
+    let (status, _) = ask(
+        &c,
+        &login,
+        "",
+        json!({"db": "db", "user": "reader", "password": "wrong"}),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let right = json!({"db": "db", "user": "reader", "password": "secret"});
+    let r = c
+        .post(&login)
+        .header("x-ryvista", "1")
+        .header("cookie", "ryvista=planted")
+        .json(&right)
+        .send()
+        .await
+        .unwrap();
+    let set = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    for part in ["HttpOnly", "SameSite=Strict", "Secure"] {
+        assert!(set.contains(part), "{set}");
+    }
+    let cookie = set.split(';').next().unwrap();
+    assert!(
+        cookie.len() > 60 && !set.contains("planted") && !set.contains("secret"),
+        "{set}"
+    );
+    assert_eq!(info(cookie).await["state"], "ready");
+    assert_eq!(ask(&c, &fields, cookie, json!({"index": "a"})).await.0, 200);
+    assert_eq!(ask(&c, &fields, "ryvista=planted", json!({"index": "a"})).await.0, 401);
+
+    ask(&c, &format!("{url}/api/logout"), cookie, json!({"db": "db"})).await;
+    assert_eq!(ask(&c, &fields, cookie, json!({"index": "a"})).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_database_without_users_is_not_shown_to_everyone() {
+    let db = Database::default();
+    let (url, c) = start(&db, &["--listen", "0.0.0.0:0"]).await.unwrap();
+    let info = c.get(format!("{url}/api/db/db/info")).send().await.unwrap();
+    assert_eq!(info.status(), 403);
+    assert!(info.text().await.unwrap().contains("--open-to-all"));
+    assert_eq!(
+        ask(&c, &format!("{url}/api/db/db/fields"), "", json!({"index": "a"}))
+            .await
+            .0,
+        401
+    );
+    let any = json!({"db": "db", "user": "any", "password": "any"});
+    assert!(ask(&c, &format!("{url}/api/login"), "", any).await.0.is_client_error());
+    let (url, c) = start(&db, &["--listen", "0.0.0.0:0", "--open-to-all"]).await.unwrap();
+    assert_eq!(
+        ask(&c, &format!("{url}/api/db/db/fields"), "", json!({"index": "a"}))
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn a_user_of_the_config_file_is_not_given_to_everyone_by_mistake() {
+    let dir = std::env::temp_dir().join(format!("ryvista-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("password"), "secret\n").unwrap();
+    let file = dir.join("config.toml");
+    let text = format!(
+        "[[database]]\nname = \"x\"\nurl = \"http://127.0.0.1:1\"\nuser = \"reader\"\npassword_file = {:?}\n",
+        dir.join("password")
+    );
+    std::fs::write(&file, text).unwrap();
+    let run = |args: &[&str]| {
+        let all = ["--config", file.to_str().unwrap()]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(String::from);
+        let Args::Run(config) = parse(all).unwrap() else {
+            unreachable!()
+        };
+        ryvista::app(&config)
+    };
+    assert!(run(&[]).is_ok());
+    assert!(run(&["--listen", "0.0.0.0:80"]).is_err_and(|e| e.contains("--open-to-all")));
+    assert!(run(&["--listen", "0.0.0.0:80", "--open-to-all"]).is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn long_answers_are_cut_and_redirects_not_followed() {
+    let (url, c) = start(&Database::default(), &[]).await.unwrap();
+    let post = |path: &str, body: Value| {
+        c.post(format!("{url}/api/db/db/{path}"))
+            .header("x-ryvista", "1")
+            .json(&body)
+    };
+    let mut r = post("values", json!({"scope": {"index": "long"}, "field": "a"}))
+        .send()
+        .await
+        .unwrap();
+    let mut got = 0;
+    let end = loop {
+        match r.chunk().await {
+            Ok(Some(piece)) => got += piece.len(),
+            other => break other,
+        }
+    };
+    assert!(end.is_err() && got <= ryvista::db::ANSWER, "{got}");
+    let r = post("fields", json!({"index": "moved"})).send().await.unwrap();
+    assert_eq!(r.status(), 502);
+}
+
+#[tokio::test]
+async fn a_search_ends_when_the_page_goes_away() {
+    let (given_up, mut told) = mpsc::unbounded_channel();
+    let db = Database {
+        given_up: Some(given_up),
+        ..Default::default()
+    };
+    let (url, c) = start(&db, &[]).await.unwrap();
+    let r = c.post(format!("{url}/api/db/db/values")).header("x-ryvista", "1");
+    let r = r
+        .json(&json!({"scope": {"index": "slow"}, "field": "a"}))
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(r.is_err_and(|e| e.is_timeout()));
+    tokio::time::timeout(Duration::from_secs(5), told.recv())
+        .await
+        .expect("the search goes on without a reader");
+}
