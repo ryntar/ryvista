@@ -1,8 +1,10 @@
 //! Ryvista: a light view into Elasticsearch and Ryntar.
 pub mod alerts;
+mod computed;
 pub mod config;
 pub mod console;
 pub mod db;
+mod formula;
 mod keep;
 mod kql;
 pub mod load;

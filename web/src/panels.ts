@@ -1,9 +1,9 @@
 import type { Metric } from './api.ts'
 import type { Field } from './fields.ts'
 
-export type Op = 'count' | 'avg' | 'sum' | 'min' | 'max' | 'unique' | 'p50' | 'p95' | 'p99'
+export type Op = 'count' | 'avg' | 'sum' | 'min' | 'max' | 'unique' | 'p50' | 'p95' | 'p99' | 'formula'
 export type Kind = 'number' | 'line' | 'bars' | 'top' | 'pie' | 'heat' | 'table' | 'map' | 'text'
-/** What is counted or measured, and in which field. */
+/** What is counted or measured, and in which field. Of a formula `field` is what is written. */
 export type Measure = { op: Op; field: string }
 /** The time a panel is compared with: as long right before it, a day or a week before. */
 export type Before = '' | 'same' | 'day' | 'week'
@@ -40,7 +40,7 @@ export const KINDS: [Kind, string][] = [['number', 'Number'], ['line', 'Lines ov
   ['pie', 'Parts of the whole'], ['heat', 'Heat map'], ['table', 'Table'], ['map', 'Map'], ['text', 'Text']]
 export const OPS: [Op, string][] = [
   ['count', 'Number of documents'], ['avg', 'Average'], ['sum', 'Sum'], ['min', 'Smallest'], ['max', 'Largest'], ['unique', 'Different values'],
-  ['p50', 'Median'], ['p95', '95th percentile'], ['p99', '99th percentile'],
+  ['p50', 'Median'], ['p95', '95th percentile'], ['p99', '99th percentile'], ['formula', 'A formula'],
 ]
 
 export const PANELS = 24
@@ -63,7 +63,7 @@ const hide = (s: string) => s.replaceAll('-', '--').replaceAll('*', '-s')
 const unhide = (s: string) => s.replace(/-([-s])/g, (_, c) => (c === 's' ? '*' : '-'))
 
 export function encodePanel(p: Panel): string {
-  const more = p.more.map(m => `${m.op}:${m.field}`).join('|')
+  const more = p.more.map(m => `${m.op}:${m.field.replaceAll('%', '%25').replaceAll('|', '%7C')}`).join('|')
   return [p.kind, p.op, p.field, p.by, String(p.width), p.query, p.title, p.and, more, p.rows === EMPTY.rows ? '' : String(p.rows), p.index, p.before, p.text]
     .map(hide).join('*').replace(/\*+$/, '')
 }
@@ -83,7 +83,7 @@ export function decodePanel(text: string): Panel | null {
 function measure(text: string): Measure | null {
   const at = text.indexOf(':')
   const op = OPS.find(([o]) => o === text.slice(0, at))?.[0]
-  return op && at > 0 ? { op, field: op === 'count' ? '' : text.slice(at + 1) } : null
+  return op && at > 0 ? { op, field: op === 'count' ? '' : text.slice(at + 1).replaceAll('%7C', '|').replaceAll('%25', '%') } : null
 }
 
 export const overTime = (p: Panel) => p.kind === 'line' || p.kind === 'bars'
@@ -107,7 +107,7 @@ export function tidy(p: Panel): Panel {
 /** What is still missing, or nothing. */
 export function missing(p: Panel): string {
   if (p.kind === 'text') return p.text.trim() ? '' : 'Write the text'
-  if (p.op !== 'count' && !p.field) return 'Choose the field to measure'
+  if (p.op !== 'count' && !p.field) return p.op === 'formula' ? 'Write the formula' : 'Choose the field to measure'
   if (p.kind === 'map' && !p.by) return 'Choose the field with the places'
   if (['top', 'pie', 'heat', 'table'].includes(p.kind) && !p.by) return 'Choose the field whose values are shown'
   return ''
@@ -119,7 +119,7 @@ export function nameOf(p: Panel): string {
   return `${measureName(p)}${p.by ? ` by ${p.by}` : ''}${p.and ? ` and ${p.and}` : ''}${p.query ? `: ${p.query}` : ''}${p.index ? ` (${p.index})` : ''}`
 }
 
-export const measureName = (m: Measure) => (m.op === 'count' ? 'Documents' : `${OPS.find(([o]) => o === m.op)![1]} of ${m.field}`)
+export const measureName = (m: Measure) => (m.op === 'count' ? 'Documents' : m.op === 'formula' ? m.field : `${OPS.find(([o]) => o === m.op)![1]} of ${m.field}`)
 
 /** The measure a request of `metricOf` was made from. */
 export const opOf = (m: Metric): Measure => ({ op: (m.percent ? `p${m.percent}` : m.op) as Op, field: m.field ?? '' })
@@ -135,6 +135,7 @@ export const isNumber = (f: Field) => NUMBERS.test(f.type)
 
 /** The fields an operation can work with. */
 export function measurable(fields: Field[], op: Op): Field[] {
+  if (op === 'formula') return []
   if (op === 'unique') return fields.filter(f => f.exact)
   if (op === 'min' || op === 'max') return fields.filter(f => isNumber(f) || f.type === 'date')
   return fields.filter(isNumber)

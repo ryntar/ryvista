@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks'
 import { api, type Scope, type Top } from './api.ts'
+import { COMPUTED, type Computed } from './computed.ts'
 import type { Field } from './fields.ts'
 import { isNumber, short } from './panels.ts'
 import { moment } from './time.ts'
@@ -9,7 +10,7 @@ const GLYPHS: Record<string, string> = { text: 'T', match_only_text: 'T', keywor
 const glyph = (type: string) => GLYPHS[type] ?? (/long|int|short|byte|float|double/.test(type) ? '#' : '·')
 const number = new Intl.NumberFormat('en')
 
-type Props = { db: string; fields: Field[]; columns: string[]; scope: () => Scope; stamp: unknown; onFilter: (f: Filter) => void; onColumn: (name: string) => void }
+type Props = { db: string; fields: Field[]; columns: string[]; scope: () => Scope; stamp: unknown; onFilter: (f: Filter) => void; onColumn: (name: string) => void; computed: Computed[]; onCompute: (old?: Computed) => void }
 
 export function Sidebar(p: Props) {
   const [text, setText] = useState('')
@@ -23,15 +24,17 @@ export function Sidebar(p: Props) {
           <li key={f.name} class={open === f.name ? 'opened' : ''}>
             <div class="field">
               <button class="quiet label" aria-expanded={open === f.name} onClick={() => setOpen(open === f.name ? '' : f.name)}>
-                <span class="glyph" title={f.type}>{glyph(f.type)}</span><span class="name">{f.name}</span>
+                <span class="glyph" title={p.computed.some(c => c.name === f.name) ? 'worked out with a formula' : f.type}>{p.computed.some(c => c.name === f.name) ? 'ƒ' : glyph(f.type)}</span><span class="name">{f.name}</span>
               </button>
               <button class="quiet" aria-pressed={p.columns.includes(f.name)} title={p.columns.includes(f.name) ? 'Remove the column' : 'Show as a column'} aria-label={`Column ${f.name}`} onClick={() => p.onColumn(f.name)}>{p.columns.includes(f.name) ? '✓' : '+'}</button>
             </div>
+            {open === f.name && p.computed.some(c => c.name === f.name) && <p class="small made"><code>{p.computed.find(c => c.name === f.name)!.formula}</code> <button class="link" onClick={() => p.onCompute(p.computed.find(c => c.name === f.name))}>Edit</button></p>}
             {open === f.name && <Values {...p} field={f} />}
           </li>
         ))}
       </ul>
       {found.length > 300 && <p class="soft">{number.format(found.length - 300)} more: type a part of the name</p>}
+      {p.computed.length < COMPUTED && <button class="link small" onClick={() => p.onCompute()}>New field from a formula</button>}
     </nav>
   )
 }

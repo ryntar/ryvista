@@ -1,4 +1,4 @@
-export type Hit = { _index: string; _id: string; _source?: Record<string, unknown>; sort: unknown[]; /** The time, where it is not what the documents are sorted by. */ at?: unknown }
+export type Hit = { _index: string; _id: string; _source?: Record<string, unknown>; /** The computed ones. */ fields?: Record<string, unknown[]>; sort: unknown[]; /** The time, where it is not what the documents are sorted by. */ at?: unknown }
 export type Name = { index: string; id: string }
 
 const SECOND = 1000

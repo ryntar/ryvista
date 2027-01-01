@@ -11,6 +11,8 @@ import { Esql } from './esql.tsx'
 import { Export } from './export.tsx'
 import { LoadButton, type Loaded } from './loader.tsx'
 import { Similar } from './similar.tsx'
+import { COMPUTED, encodeComputed, sent, withComputed, type Computed } from './computed.ts'
+import { ComputedForm } from './computedform.tsx'
 import { Manage } from './manage.tsx'
 import { Overview } from './overview.tsx'
 import { List, SavedMenu } from './savedmenu.tsx'
@@ -147,7 +149,8 @@ function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => voi
     })
     return () => stop.abort()
   }, [db, index])
-  const list = fields?.index === index ? fields.list : null
+  const made = p.view.computed.map(encodeComputed).join('\n')
+  const list = useMemo(() => (fields?.index === index ? withComputed(fields.list, p.view.computed) : null), [fields, index, made])
   const time = useMemo(() => (list ? timeField(list, wanted) : null), [list, wanted])
   if (error) return <main class="explore"><AskBar {...p} fields={null} time={null} busy={false} onAgain={p.onSignIn} /><p class="banner error" role="alert">{error}</p></main>
   return p.view.page === 'dashboard' ? <Dashboard {...p} fields={list} time={time} /> : <Explore {...p} list={list} time={time} />
@@ -171,6 +174,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const [alerting, setAlerting] = useState<Alert | null>(null)
   const [targets, setTargets] = useState<Target[]>([])
   const [comparing, setComparing] = useState(false)
+  const [making, setMaking] = useState<{ old?: Computed } | null>(null)
   const pit = useRef('')
   const running = useRef<AbortController | null>(null)
 
@@ -274,7 +278,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
           const got: Hit[] = []
           for (let i = 0; i < wanted.length; i += setup.rows) {
             const names = wanted.slice(i, i + setup.rows).map(h => ({ index: h._index, id: h._id }))
-            for (const h of (await api.docs(db, index, names, stop.signal)).hits?.hits ?? []) got.push({ ...h, sort: sorts.get(nameOf(h)) ?? [] })
+            for (const h of (await api.docs(db, index, names, view.computed, stop.signal)).hits?.hits ?? []) got.push({ ...h, sort: sorts.get(nameOf(h)) ?? [] })
           }
           if (stop.signal.aborted) return
           if (got.length) {
@@ -322,7 +326,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     if (!time) return
     void api.alerts().then(l => setTargets(l.targets), () => {})
     setAlerting({
-      name: '', on: true, db, index, query: view.query, filters: view.filters, time_field: time.name, nanos: time.nanos, metric: { op: 'count' }, above: true, limit: NaN,
+      name: '', on: true, db, index, query: view.query, filters: view.filters, ...(view.computed.length && { computed: sent(view.computed) }), time_field: time.name, nanos: time.nanos, metric: { op: 'count' }, above: true, limit: NaN,
       last_ms: 5 * 60_000, every_ms: 60_000, send: [], view: encodeView({ ...view, live: false, group: '', panels: [], controls: [], esql: '' }),
     })
   }
@@ -336,7 +340,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
       {note && <p class="banner" role="status">{note}</p>}
       {live?.behind && <p class="banner" role="status">More is written than can be followed. Add a filter to see everything.</p>}
       <div class={`body ${side ? 'with-side' : ''}`}>
-        {list && <Sidebar db={db} fields={list} columns={columns} stamp={`${wanted} ${turn}`} scope={() => scope(view, time, Date.now())} onFilter={onFilter} onColumn={onColumn} />}
+        {list && <Sidebar db={db} fields={list} columns={columns} stamp={`${wanted} ${turn}`} scope={() => scope(view, time, Date.now())} onFilter={onFilter} onColumn={onColumn} computed={view.computed} onCompute={old => setMaking(old ? { old } : {})} />}
         <section class="results">
           <div class="row status" aria-live="polite">
             <button class="quiet only-small" aria-expanded={side} onClick={() => setSide(!side)}>Fields</button>
@@ -359,6 +363,10 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
         </section>
       </div>
       {alerting && <AlertForm alert={alerting} targets={targets} onClose={() => setAlerting(null)} onDone={() => { setAlerting(null); change({ page: 'alerts' }) }} />}
+      {making && list && <ComputedForm db={db} fields={list.filter(f => !view.computed.some(c => c.name === f.name))} scope={() => scope(view, time, Date.now())} {...(making.old && { old: making.old })}
+        taken={list.map(f => f.name).filter(n => n !== making.old?.name)} onClose={() => setMaking(null)}
+        onDone={c => { setMaking(null); change(v => ({ computed: making.old ? v.computed.map(x => (x.name === making.old!.name ? c : x)) : [...v.computed, c].slice(-COMPUTED) })) }}
+        onRemove={() => { const { name } = making.old!; setMaking(null); change(v => ({ computed: v.computed.filter(c => c.name !== name), columns: v.columns.filter(c => c !== name), filters: v.filters.filter(f => f.field !== name), ...(v.sort === name && { sort: '' }) })) }} />}
       {comparing && picked.length > 1 && <Compare hits={picked} time={!!time} onRemove={onPick} onClose={() => setComparing(false)} />}
     </main>
   )

@@ -20,7 +20,7 @@ export function PanelForm(p: Props) {
   const set = (x: Partial<Panel>) => setPanel(old => {
     const next = { ...old, ...x }
     if (x.kind === 'pie' && !stacks(next)) next.op = 'count'
-    if ((x.op || x.kind) && !measurable(fields, next.op).some(f => f.name === next.field)) next.field = ''
+    if ((x.op || x.kind) && !(next.op === 'formula' && old.op === 'formula') && !measurable(fields, next.op).some(f => f.name === next.field)) next.field = ''
     if (x.kind && (x.kind === 'map') !== (old.kind === 'map')) next.by = x.kind === 'map' ? (fields.find(isPlace)?.name ?? '') : ''
     if (x.kind) next.width = x.kind === 'number' ? 1 : next.width === 1 ? 2 : next.width
     return next
@@ -38,7 +38,7 @@ export function PanelForm(p: Props) {
         <label>Show as <select value={kind} onChange={e => set({ kind: e.currentTarget.value as Panel['kind'] })}>{KINDS.filter(([k]) => (time || !(k === 'line' || k === 'bars')) && (k !== 'map' || kind === k || fields.some(isPlace))).map(([k, name]) => <option key={k} value={k}>{name}</option>)}</select></label>
         {words ? <label>Text <textarea rows={7} placeholder={'# A title\n**Bold**, *italic*, `code`, a list with - in front,\n[a link](https://example.com)'} value={panel.text} onInput={e => set({ text: e.currentTarget.value })} /></label> : <>
           <label>Measure <select value={panel.op} onChange={e => set({ op: e.currentTarget.value as Op })}>{OPS.filter(([o]) => kind !== 'pie' || o === 'count' || o === 'sum').map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
-          {panel.op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, panel.op)} value={panel.field} none="Choose a field" onField={field => set({ field })} /></label>}
+          {panel.op === 'formula' ? <FormulaInput value={panel.field} onValue={field => set({ field })} /> : panel.op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, panel.op)} value={panel.field} none="Choose a field" onField={field => set({ field })} /></label>}
           {split && <label>{kind === 'heat' ? 'with a row for each value of' : needed ? 'for the values of' : 'for each value of'} <FieldSelect fields={values} value={panel.by} none={needed ? 'Choose a field' : 'nothing, one line for all'} onField={by => set({ by })} /></label>}
           {kind === 'map' && <label>at the places of <FieldSelect fields={fields.filter(isPlace)} value={panel.by} none="Choose a field" onField={by => set({ by })} /></label>}
           {kind === 'heat' && <label>and a column for each value of <FieldSelect fields={values.filter(f => f.name !== panel.by)} value={panel.and} none="the time" onField={and => set({ and })} /></label>}
@@ -75,11 +75,17 @@ function MoreRow({ measure, fields, onMeasure }: { measure: Measure; fields: Fie
         const op = e.currentTarget.value as Op
         onMeasure({ op, field: measurable(fields, op).some(f => f.name === measure.field) ? measure.field : '' })
       }}>{OPS.map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select>
-      {measure.op !== 'count' && <FieldSelect fields={measurable(fields, measure.op)} value={measure.field} none="Choose a field" onField={field => onMeasure({ ...measure, field })} />}
+      {measure.op === 'formula' ? <input type="text" aria-label="Formula" spellcheck={false} placeholder={FORMULA} value={measure.field} onInput={e => onMeasure({ ...measure, field: e.currentTarget.value })} /> : measure.op !== 'count' && <FieldSelect fields={measurable(fields, measure.op)} value={measure.field} none="Choose a field" onField={field => onMeasure({ ...measure, field })} />}
       <button type="button" class="quiet" aria-label="Remove this number" onClick={() => onMeasure(null)}>×</button>
     </div>
   )
 }
+
+const FORMULA = 'count(level: error) / count() * 100'
+export const FormulaInput = ({ value, onValue }: { value: string; onValue: (v: string) => void }) => (
+  <label>Formula <input type="text" spellcheck={false} autocapitalize="off" autocomplete="off" placeholder={FORMULA} value={value} onInput={e => onValue(e.currentTarget.value)} />
+    <span class="soft small">count(level: error) / count() * 100 is the share of errors in percent. There are count, sum, avg, min, max, unique, median and percentile(took_ms, 95), each also only of some documents: sum(bytes, status: 200).</span></label>
+)
 
 export const FieldSelect = (p: { fields: Field[]; value: string; none: string; onField: (name: string) => void }) => (
   <select value={p.value} onChange={e => p.onField(e.currentTarget.value)}>

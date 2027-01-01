@@ -110,6 +110,14 @@ async fn only_reading_requests_reach_the_database() {
         ("fields", json!({"index": "logs-*"})),
         ("search", json!({"scope": scope})),
         ("drawn", json!({"scope": scope, "field": "message"})),
+        (
+            "computed",
+            json!({"scope": scope, "computed": {"name": "x", "formula": "ms / 2", "from": [["ms", "number"]]}}),
+        ),
+        (
+            "chart",
+            json!({"scope": scope, "metric": {"op": "formula", "field": "count(level: error) / count()"}}),
+        ),
         ("search", json!({"scope": scope, "cursor": {"pit": "x", "after": [1]}})),
         (
             "histogram",

@@ -5,6 +5,8 @@
 //! the simple things mean the same.
 use serde_json::{Map, Value, json};
 
+use crate::computed::Computed;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     /// Its letters, and which of them are stars that stand for anything.
@@ -102,8 +104,9 @@ fn asks(t: &[Token], at: usize) -> bool {
         && matches!(t.get(at + 1), Some(Colon | Than(_)))
 }
 
-/// What a text in this language asks for, or nothing when it is none.
-pub fn read(text: &str) -> Option<Value> {
+/// What a text in this language asks for, or nothing when it is none. A condition about a computed field (`made`) is always read
+/// here: not every database finds these with its own language.
+pub fn read(text: &str, made: &[Computed]) -> Option<Value> {
     let t = tokens(text)?;
     let small = |at: usize, word: &str| matches!(&t[at], Word { text, bare: true, .. } if text == word);
     let ours = (0..t.len()).any(|at| {
@@ -112,6 +115,9 @@ pub fn read(text: &str) -> Option<Value> {
             || (small(at, "not") && at + 1 < t.len() && (asks(&t, at + 1) || t[at + 1] == Open) && begins(&t, at))
             || (matches!(t[at], Than(_)) && at > 0 && asks(&t, at - 1))
             || (t[at] == Begin && at > 0 && t[at - 1] == Colon)
+            || (t[at] == Colon
+                && at > 0
+                && matches!(&t[at - 1], Word { text, .. } if made.iter().any(|c| c.name == *text)))
     });
     // (a range as the database writes it)
     let theirs = t
@@ -122,6 +128,7 @@ pub fn read(text: &str) -> Option<Value> {
     }
     let mut r = Reader {
         t: &t,
+        made,
         at: 0,
         path: String::new(),
         deep: 0,
@@ -140,6 +147,7 @@ fn begins(t: &[Token], at: usize) -> bool {
 
 struct Reader<'a> {
     t: &'a [Token],
+    made: &'a [Computed],
     at: usize,
     /// The nested documents this is about, with a point at the end.
     path: String,
@@ -166,6 +174,26 @@ fn none_of(q: Value) -> Value {
 
 fn about(field: &str, v: Value) -> Value {
     Value::Object(Map::from_iter([(field.to_string(), v)]))
+}
+
+/// A computed field has a value as a whole, and no words that could be found.
+fn exactly(field: &str, words: &[&Token]) -> Value {
+    let (mut whole, mut pattern, mut any) = (vec![], vec![], false);
+    for w in words {
+        let Word { text, stars, .. } = w else { continue };
+        any |= !stars.is_empty();
+        whole.push(text.as_str());
+        let hide = |(at, c): (usize, char)| match c {
+            '*' if stars.contains(&at) => "*".to_string(),
+            '*' | '?' | '\\' => format!("\\{c}"),
+            c => c.to_string(),
+        };
+        pattern.push(text.char_indices().map(hide).collect::<String>());
+    }
+    if any {
+        return json!({"wildcard": about(field, json!({"value": pattern.join(" ")}))});
+    }
+    json!({"term": about(field, json!(whole.join(" ")))})
 }
 
 /// Words for the language of the database, where nothing but the stars has a meaning.
@@ -352,6 +380,9 @@ impl<'a> Reader<'a> {
         {
             return Some(json!({"exists": {"field": field}}));
         }
+        if !many && self.made.iter().any(|c| c.name == field) {
+            return Some(exactly(field, &words));
+        }
         let stars = words
             .iter()
             .any(|w| matches!(w, Word { stars, .. } if !stars.is_empty()));
@@ -408,10 +439,13 @@ mod tests {
             "a and \\",
             "level: and",
         ] {
-            assert_eq!(read(text), None, "{text}");
+            assert_eq!(read(text, &[]), None, "{text}");
         }
-        assert_eq!(read(&format!("{}a and b{}", "(".repeat(5000), ")".repeat(5000))), None);
-        assert_eq!(read(&format!("{}a: b", "not ".repeat(5000))), None);
+        assert_eq!(
+            read(&format!("{}a and b{}", "(".repeat(5000), ")".repeat(5000)), &[]),
+            None
+        );
+        assert_eq!(read(&format!("{}a: b", "not ".repeat(5000)), &[]), None);
     }
 
     fn words(text: &str) -> Value {
@@ -423,7 +457,7 @@ mod tests {
 
     #[test]
     fn conditions() {
-        let q = |text: &str| read(text).unwrap_or_else(|| panic!("{text}"));
+        let q = |text: &str| read(text, &[]).unwrap_or_else(|| panic!("{text}"));
         let (error, high) = (is_("level", "error"), json!({"range": {"status": {"gte": "500"}}}));
         for text in [
             "status >= 500 and level: error",
@@ -479,5 +513,20 @@ mod tests {
             q("\"and\" and \\AND and a\\*(b)"),
             all_of(vec![words("\"and\""), words("\\AND"), words("a\\*"), words("b")])
         );
+    }
+
+    #[test]
+    fn computed_fields_are_compared_as_a_whole() {
+        let made = json!([{"name": "speed", "formula": "a", "from": []}]);
+        let made: Vec<Computed> = serde_json::from_value(made).unwrap();
+        let q = |text: &str| read(text, &made);
+        assert_eq!(q("speed:slow"), Some(json!({"term": {"speed": "slow"}})));
+        assert_eq!(q("speed: \"very slow\""), Some(json!({"term": {"speed": "very slow"}})));
+        assert_eq!(
+            q("speed: s*w\\?"),
+            Some(json!({"wildcard": {"speed": {"value": "s*w\\?"}}}))
+        );
+        assert_eq!(q("speed: *"), Some(json!({"exists": {"field": "speed"}})));
+        assert_eq!(q("level:error"), None);
     }
 }

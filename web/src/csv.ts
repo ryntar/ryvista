@@ -1,4 +1,4 @@
-import { show, valuesOf } from './fields.ts'
+import { show, valuesOf, wholeOf } from './fields.ts'
 import { timeOf, type Hit } from './live.ts'
 
 /** A cell. Text that a spreadsheet would run as a formula gets an apostrophe in front; a bare name as @timestamp runs nothing. */
@@ -10,7 +10,7 @@ export function cell(values: unknown[]): string {
 
 export function row(h: Hit, time: string, columns: string[]): string {
   const at = time ? [new Date(timeOf(h)).toISOString()] : []
-  return [...at, ...columns.map(c => cell(valuesOf(h._source, c)))].join(',')
+  return [...at, ...columns.map(c => cell(valuesOf(wholeOf(h), c)))].join(',')
 }
 
 export const head = (time: string, columns: string[]) => [...(time ? [time] : []), ...columns].map(c => cell([c])).join(',')

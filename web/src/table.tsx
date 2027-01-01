@@ -1,6 +1,6 @@
 import { memo } from 'preact/compat'
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { flatten, show, sortOf, valuesOf, type Field } from './fields.ts'
+import { flatten, show, sortOf, valuesOf, type Field, wholeOf } from './fields.ts'
 import { write } from './json.ts'
 import { nameOf, timeOf, type Hit } from './live.ts'
 import { moment } from './time.ts'
@@ -72,7 +72,7 @@ const Row = memo(function Row(p: RowProps) {
       <tr class={open ? 'opened' : ''} onClick={e => { if (!getSelection()?.toString() && !(e.target as Element).closest('button, input')) setOpen(!open) }}>
         <td class="open"><button class="quiet" aria-expanded={open} aria-label="Show the whole document" onClick={() => setOpen(!open)}>{open ? '▾' : '▸'}</button><input type="checkbox" checked={p.picked} aria-label="Mark this document to compare it" title="Mark to compare" onChange={() => p.onPick(hit)} /></td>
         {p.time && <td class="when">{moment(timeOf(hit))}</td>}
-        {p.columns.map(c => <td key={c}><Cell name={c} values={valuesOf(hit._source, c)} /></td>)}
+        {p.columns.map(c => <td key={c}><Cell name={c} values={valuesOf(wholeOf(hit), c)} /></td>)}
         {!p.columns.length && <td><Summary hit={hit} /></td>}
       </tr>
       {open && <tr class="whole"><td colSpan={p.span}><Whole {...p} /></td></tr>}
@@ -90,7 +90,7 @@ function Cell({ name, values }: { name: string; values: unknown[] }) {
 }
 
 function Summary({ hit }: { hit: Hit }) {
-  const parts = [...flatten(hit._source)].slice(0, 40)
+  const parts = [...flatten(wholeOf(hit))].slice(0, 40)
   return <span class="clamp">{parts.map(([k, v]) => <span key={k}><i>{k}</i> {v.map(show).join(', ').slice(0, 300)} </span>)}</span>
 }
 
@@ -112,7 +112,7 @@ function Whole({ hit, fields, onFilter, onColumn, columns, time, onAround }: Row
       </div>
       {tab === 'json' ? <pre>{text}</pre> : tab === 'around' ? <Around hit={hit} columns={columns} onAround={onAround} /> : (
         <table class="fields"><tbody>
-          {[...flatten(hit._source)].map(([name, values]) => {
+          {[...flatten(wholeOf(hit))].map(([name, values]) => {
             const field = fields.find(f => f.name === name)
             return (
               <tr key={name}>
@@ -149,7 +149,7 @@ function Around({ hit, columns, onAround }: { hit: Hit; columns: string[]; onAro
       <table><tbody>{hits.map(h => (
         <tr key={nameOf(h)} class={nameOf(h) === nameOf(hit) ? 'this' : ''}>
           <td class="when">{moment(timeOf(h))}</td>
-          {columns.map(c => <td key={c}><Cell name={c} values={valuesOf(h._source, c)} /></td>)}
+          {columns.map(c => <td key={c}><Cell name={c} values={valuesOf(wholeOf(h), c)} /></td>)}
           {!columns.length && <td><Summary hit={h} /></td>}
         </tr>))}</tbody></table>
     </div>

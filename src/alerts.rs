@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::{sync::Notify, task::JoinSet};
 
 use crate::{
+    computed::Computed,
     db::Error,
     keep,
     query::{self, Chart, Filter, Metric, Scope},
@@ -44,6 +45,9 @@ pub struct Alert {
     pub query: String,
     #[serde(default)]
     pub filters: Vec<Filter>,
+    /// Fields that are worked out from the others, for the query, the filters and the metric.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computed: Vec<Computed>,
     pub time_field: String,
     #[serde(default)]
     pub nanos: bool,
@@ -66,7 +70,13 @@ impl Alert {
     fn chart(&self, now: i64) -> Chart {
         let time = (self.time_field.as_str(), self.nanos, now - self.last_ms, now);
         Chart::number(
-            Scope::of(&self.index, &self.query, self.filters.clone(), time),
+            Scope::of(
+                &self.index,
+                &self.query,
+                self.filters.clone(),
+                self.computed.clone(),
+                time,
+            ),
             self.metric.clone(),
         )
     }
@@ -86,7 +96,8 @@ impl Alert {
         if !(SECOND..=30 * DAY).contains(&self.last_ms) {
             return Err("An alert can look at the last second at least, and at the last 30 days at most".into());
         }
-        self.chart(now()).body().map(drop)
+        let chart = self.chart(now());
+        chart.scope.dressed(chart.body()?).map(drop)
     }
 
     fn said(&self, value: Option<f64>) -> String {
@@ -394,17 +405,19 @@ async fn value(app: &App, a: &Alert) -> Result<Option<f64>, String> {
     let chart = a.chart(now());
     let path = query::counts(&chart.scope)?;
     let v = db
-        .read(auth.as_ref(), Method::POST, &path, Some(chart.body()?))
+        .read(
+            auth.as_ref(),
+            Method::POST,
+            &path,
+            Some(chart.scope.dressed(chart.body()?)?),
+        )
         .await
         .map_err(text)?;
     if v["timed_out"] == true || v["_shards"]["failed"].as_u64().is_some_and(|n| n > 0) {
         return Err(format!("{} gave only a part of the answer", a.db));
     }
-    if matches!(a.metric, Metric::Count {}) {
-        return Ok(Some(v["hits"]["total"]["value"].as_f64().unwrap_or(0.0)));
-    }
-    let m = &v["aggregations"]["m"];
-    Ok(m["value"].as_f64().or(m["values"][0]["value"].as_f64()))
+    let docs = v["hits"]["total"]["value"].as_f64().unwrap_or(0.0);
+    a.metric.value(&v["aggregations"], docs)
 }
 
 pub fn now() -> i64 {

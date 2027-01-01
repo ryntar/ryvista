@@ -62,6 +62,9 @@ export function usualColumns(fields: Field[]): string[] {
 export type Source = Record<string, unknown>
 
 /** The values of a field in a document: through objects, lists of objects and names with a dot in them. */
+/** A document with the fields that were worked out for it. */
+export const wholeOf = (h: { _source?: Source; fields?: Record<string, unknown[]> }): Source | undefined => (h.fields ? { ...h._source, ...h.fields } : h._source)
+
 export function valuesOf(source: unknown, name: string): unknown[] {
   if (Array.isArray(source)) return source.flatMap(s => valuesOf(s, name))
   if (source === null || typeof source !== 'object') return []

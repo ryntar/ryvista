@@ -1,19 +1,22 @@
 import { useEffect, useState } from 'preact/hooks'
 import { api } from './api.ts'
+import { withComputed, type Computed } from './computed.ts'
 import { readFields, type Field } from './fields.ts'
 
 /** The fields of the indices that panels of one dashboard look at, each asked for once. */
 export class Known {
   private all = new Map<string, Promise<Field[]>>()
   private db: string
-  constructor(db: string, index: string, fields: Field[]) {
+  private computed: Computed[]
+  constructor(db: string, index: string, fields: Field[], computed: Computed[]) {
     this.db = db
+    this.computed = computed
     this.all.set(index, Promise.resolve(fields))
   }
   of(index: string): Promise<Field[]> {
     let found = this.all.get(index)
     if (!found) {
-      found = api.fields(this.db, index).then(readFields)
+      found = api.fields(this.db, index).then(c => withComputed(readFields(c), this.computed))
       // (a failure is not kept)
       found.catch(() => this.all.delete(index))
       this.all.set(index, found)

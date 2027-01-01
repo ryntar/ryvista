@@ -86,6 +86,7 @@ impl Watch {
         let field = self.field;
         let metric = match self.measure.as_str() {
             "count" if field.is_empty() => Metric::Count {},
+            m if field.is_empty() && m.contains('(') => Metric::Formula { field: m.into() },
             _ if field.is_empty() => return Err("it needs the field that is measured".into()),
             "avg" => Metric::Avg { field },
             "sum" => Metric::Sum { field },
@@ -109,6 +110,7 @@ impl Watch {
             index: self.index,
             query: self.query,
             filters: Vec::new(),
+            computed: Vec::new(),
             time_field: self.time_field,
             nanos: false,
             metric,

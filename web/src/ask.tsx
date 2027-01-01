@@ -31,7 +31,7 @@ export function AskBar(p: Props) {
     <>
       <form class="ask" onSubmit={e => { e.preventDefault(); search(text) }}>
         <Popover title="Index" label={<span class="name">{view.index}</span>}>
-          {close => <IndexList db={view.db} index={view.index} onIndex={index => { change({ index, filters: [], columns: [], sort: '', timeField: '' }); close() }} />}
+          {close => <IndexList db={view.db} index={view.index} onIndex={index => { change({ index, filters: [], columns: [], sort: '', timeField: '', computed: [] }); close() }} />}
         </Popover>
         <QueryInput {...p} text={text} onText={setText} onSearch={search} />
         {p.fields && <TimePicker range={view.range} fields={p.fields} field={p.time} onRange={range => change({ range })} onField={f => change({ timeField: f })} />}

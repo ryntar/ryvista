@@ -31,7 +31,7 @@ export function Dashboard({ view, change, fields, time, onSignIn }: { view: View
     return () => clearInterval(timer)
   }, [live])
 
-  const known = useMemo(() => fields && new Known(view.db, view.index, fields), [fields, view.db, view.index])
+  const known = useMemo(() => fields && new Known(view.db, view.index, fields, view.computed), [fields, view.db, view.index])
   const put = (at: number, panel: Panel) => change(v => ({ panels: at < v.panels.length ? v.panels.map((p, i) => (i === at ? panel : p)) : [...v.panels, panel] }))
   const move = (at: number, by: number) => change(v => {
     const all = [...v.panels]

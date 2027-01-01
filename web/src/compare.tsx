@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { flatten, show } from './fields.ts'
+import { flatten, show, wholeOf } from './fields.ts'
 import { nameOf, timeOf, type Hit } from './live.ts'
 import { moment } from './time.ts'
 
@@ -8,7 +8,7 @@ export function Compare(p: { hits: Hit[]; time: boolean; onRemove: (h: Hit) => v
   const dialog = useRef<HTMLDialogElement>(null)
   const [all, setAll] = useState(false)
   useEffect(() => dialog.current!.showModal(), [])
-  const docs = p.hits.map(h => new Map([...flatten(h._source)].map(([k, v]) => [k, v.map(show).join(', ')])))
+  const docs = p.hits.map(h => new Map([...flatten(wholeOf(h))].map(([k, v]) => [k, v.map(show).join(', ')])))
   const names = [...new Set(docs.flatMap(d => [...d.keys()]))].sort()
   const differs = (name: string) => docs.some(d => d.get(name) !== docs[0]!.get(name))
   const shown = all ? names : names.filter(differs)

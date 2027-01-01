@@ -183,6 +183,19 @@ impl Db {
         Err(Error::new(status, message))
     }
 
+    /// An answer that is needed here and may be long: a whole chart.
+    pub async fn read_long(
+        &self,
+        auth: Option<&HeaderValue>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
+        let (answer, _turn) = self.send(auth, method, path, body.map(text)).await?;
+        serde_json::from_slice(&upto(answer, 16 * SMALL).await?)
+            .map_err(|_| Error::new(StatusCode::BAD_GATEWAY, "The answer of the database is no JSON"))
+    }
+
     /// Sends many documents at once.
     pub async fn write(&self, auth: Option<&HeaderValue>, path: &str, lines: Vec<u8>) -> Result<Value, Error> {
         let (answer, _turn) = self.send(auth, Method::POST, path, Some(lines)).await?;

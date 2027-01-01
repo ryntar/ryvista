@@ -1,3 +1,4 @@
+import { sent, type Computed } from './computed.ts'
 import { bounds } from './time.ts'
 import type { Field } from './fields.ts'
 import type { Edges } from './geo.ts'
@@ -53,7 +54,7 @@ export type Places = Counts<{
 export type Metric = { op: string; field?: string; percent?: number }
 /** Something that is watched. The limit is passed above it, or else below it. */
 export type Alert = {
-  name: string; on: boolean; db: string; index: string; query: string; filters: Filter[]; time_field: string; nanos: boolean
+  name: string; on: boolean; db: string; index: string; query: string; filters: Filter[]; time_field: string; nanos: boolean; computed?: ReturnType<typeof sent>
   metric: Metric; above: boolean; limit: number; last_ms: number; every_ms: number; send: string[]; view: string
 }
 export type Alerted = {
@@ -141,7 +142,7 @@ const at = (db: string, what: string) => `db/${encodeURIComponent(db)}/${what}`
 export function scope(v: View, time: Field | null, now: number, from?: number, to?: number) {
   const range = bounds(v.range, now)
   return {
-    index: v.index, query: v.query, filters: v.filters,
+    index: v.index, query: v.query, filters: v.filters, ...(v.computed.length && { computed: sent(v.computed) }),
     ...(time && { time: { field: time.name, nanos: time.nanos, from: from ?? range.from, ...(from === undefined ? { to: range.to } : to === undefined ? {} : { to }) } }),
   }
 }
@@ -197,7 +198,9 @@ export const api = {
   },
   ids: (db: string, scope: Scope, s?: AbortSignal) => call<Found>(at(db, 'ids'), scope, s),
   drawn: (db: string, scope: Scope, field: string, s?: AbortSignal) => call<Some>(at(db, 'drawn'), { scope, field }, s),
-  docs: (db: string, index: string, docs: Name[], s?: AbortSignal) => call<Found>(at(db, 'docs'), { index, docs }, s),
+  docs: (db: string, index: string, docs: Name[], computed: Computed[], s?: AbortSignal) => call<Found>(at(db, 'docs'), { index, docs, computed: sent(computed) }, s),
+  /** What a field would be, in some of the newest documents. */
+  computed: (db: string, scope: Scope, computed: Computed, s?: AbortSignal) => call<{ type: string; values: unknown[] }>(at(db, 'computed'), { scope, computed: sent([computed])[0] }, s),
   /** Also while the page is closing. Nobody waits for it. */
   close: (db: string, pit: string) => void call(at(db, 'close'), { pit }, undefined, true).catch(() => {}),
 }

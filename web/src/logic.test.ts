@@ -3,11 +3,12 @@ import { world } from '../world.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cell } from './csv.ts'
-import { flatten, readFields, timeField, usualColumns, show, valuesOf, type Field } from './fields.ts'
+import { flatten, readFields, timeField, usualColumns, show, valuesOf, type Field, wholeOf } from './fields.ts'
 import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
 import { drawn, indexOf, ordered } from './esql.ts'
-import { changed, colours, decodePanel, EMPTY, missing, short, ticks, tidy, type Panel } from './panels.ts'
+import { decodeComputed, encodeComputed, used, withComputed } from './computed.ts'
+import { changed, colours, decodePanel, EMPTY, encodePanel, missing, short, ticks, tidy, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
 import { fieldsLike, quoted, wantedAt } from './suggest.ts'
 import { bounds, decodeRange, encodeRange, fill, step, stepName } from './time.ts'
@@ -17,7 +18,7 @@ test('a link gives the same view', () => {
   const v: View = {
     ...START, db: 'my db/1', index: 'logs-*,a:b', query: 'level:error AND "a&b#c" +1', timeField: 'when', columns: ['host.name', 'a b'],
     filters: [{ op: 'is', field: 'n', value: 3 }, { op: 'is_not', field: 's', value: 'a"]&' }, { op: 'is', field: 'b', value: false }, { op: 'missing', field: 'x' }, { op: 'like', field: 'm', pattern: 'a * b', words: true }],
-    group: '-', range: { from: 1, to: 2000 }, oldestFirst: true, live: true,
+    group: '-', computed: [{ name: 'x', formula: 'if(a = "b*-|", 1, 2)', type: 'double', zone: 'Asia/Bishkek', from: [['a', 'word']] }], range: { from: 1, to: 2000 }, oldestFirst: true, live: true,
   }
   assert.deepEqual(decodeView(encodeView(v)), v)
   assert.deepEqual(decodeView(encodeView(START)), START)
@@ -264,4 +265,24 @@ test('a part of a map in an address', () => {
   const filters = [{ op: 'within' as const, field: 'place', top: 55.1, left: -12, bottom: 40, right: 20.5 }]
   assert.deepEqual(decodeView(encodeView({ ...START, filters })).filters, filters)
   assert.deepEqual(decodeView('#f=["within","place",1,2,3]').filters, [])
+})
+
+test('fields worked out from others', () => {
+  const f = (name: string, type: string, exact: string | null = name): Field => ({ name, type, exact, nanos: false })
+  const fields = [f('took_ms', 'float'), f('host', 'keyword'), f('message', 'text', 'message.keyword'), f('at', 'date'), f('spot', 'geo_point')]
+  assert.deepEqual(used('took_ms / 2 + length(message) + spot', fields), [['took_ms', 'number'], ['message', 'text']])
+  const c = { name: 'speed', formula: 'took_ms / 2', type: 'double', zone: 'UTC', from: [['took_ms', 'number'] as ['took_ms', 'number']] }
+  assert.deepEqual(withComputed(fields, [c]).map(x => x.name), ['at', 'host', 'message', 'speed', 'spot', 'took_ms'])
+  assert.deepEqual(decodeComputed(encodeComputed(c)), c)
+  for (const bad of ['', '{}', '["a"]', '["a","b","script"]', '[1,2,3]']) assert.equal(decodeComputed(bad), null)
+  assert.deepEqual(wholeOf({ _source: { a: 1 }, fields: { speed: [2] } }), { a: 1, speed: [2] })
+})
+
+test('a formula as a measure', () => {
+  const text = 'count(a: "x|y" or b: 50%7C) / count() * 100'
+  const p: Panel = { ...EMPTY, kind: 'table', by: 'host', op: 'formula', field: text, more: [{ op: 'formula', field: text }, { op: 'avg', field: 'ms' }] }
+  assert.deepEqual(decodePanel(encodePanel(p)), p)
+  assert.equal(missing({ ...EMPTY, op: 'formula' }), 'Write the formula')
+  // parts of a formula cannot be put on each other
+  assert.equal(tidy({ ...p, kind: 'bars', more: [] }).by, '')
 })

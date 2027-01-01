@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::kql;
+use crate::{
+    computed::{Computed, runtime},
+    formula::{Formula, measured},
+    kql,
+};
 
 /// The most rows of one answer.
 pub const ROWS: usize = 500;
@@ -26,6 +30,8 @@ pub struct Scope {
     #[serde(default)]
     filters: Vec<Filter>,
     time: Option<Time>,
+    #[serde(default)]
+    computed: Vec<Computed>,
 }
 
 /// From `from` up to, but without, `to`, in milliseconds since 1970.
@@ -194,6 +200,8 @@ pub struct Spread {
 pub struct Docs {
     pub index: String,
     docs: Vec<Name>,
+    #[serde(default)]
+    computed: Vec<Computed>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,6 +255,7 @@ impl Scope {
         index: &str,
         query: &str,
         filters: Vec<Filter>,
+        computed: Vec<Computed>,
         (field, nanos, from, to): (&str, bool, i64, i64),
     ) -> Self {
         let time = Some(Time {
@@ -260,6 +269,7 @@ impl Scope {
             query: query.into(),
             filters,
             time,
+            computed,
         }
     }
 
@@ -270,22 +280,24 @@ impl Scope {
         }
         let text = self.query.trim();
         if !text.is_empty() && text != "*" {
-            must.push(kql::read(text).unwrap_or_else(|| {
-                json!({"query_string": {
-                    "query": text, "default_operator": "AND", "lenient": true, "analyze_wildcard": true
-                }})
-            }));
+            must.push(asked(text, &self.computed));
         }
+        // (a match_phrase suits every type: a keyword or a number is compared as a whole. Of a computed field not every
+        // database can be asked that, and there is nothing but the whole)
+        let whole = |field: &str, v: &Value| {
+            let how = if self.computed.iter().any(|c| c.name == field) {
+                "term"
+            } else {
+                "match_phrase"
+            };
+            one(how, one(field, v.clone()))
+        };
         for f in &self.filters {
             match f {
-                // (a match_phrase suits every type: a keyword or a number is compared as a whole)
-                Filter::Is { field, value } => must.push(json!({"match_phrase": one(field, value.clone())})),
-                Filter::IsNot { field, value } => not.push(json!({"match_phrase": one(field, value.clone())})),
+                Filter::Is { field, value } => must.push(whole(field, value)),
+                Filter::IsNot { field, value } => not.push(whole(field, value)),
                 Filter::OneOf { field, values } => {
-                    let any: Vec<Value> = values
-                        .iter()
-                        .map(|v| json!({"match_phrase": one(field, v.clone())}))
-                        .collect();
+                    let any: Vec<Value> = values.iter().map(|v| whole(field, v)).collect();
                     must.push(json!({"bool": {"should": any, "minimum_should_match": 1}}));
                 }
                 Filter::Between { field, from, to } => {
@@ -309,6 +321,33 @@ impl Scope {
             }
         }
         json!({"bool": {"filter": must, "must_not": not}})
+    }
+}
+
+/// What someone has written, in either of the two languages.
+pub fn asked(text: &str, made: &[Computed]) -> Value {
+    kql::read(text, made).unwrap_or_else(|| {
+        json!({"query_string": {
+            "query": text, "default_operator": "AND", "lenient": true, "analyze_wildcard": true
+        }})
+    })
+}
+
+/// Adds the computed fields to a request. They are worked out only where the request uses them.
+fn dressed(computed: &[Computed], mut body: Value) -> Result<Value, String> {
+    if !computed.is_empty() {
+        body["runtime_mappings"] = runtime(computed)?;
+    }
+    Ok(body)
+}
+
+fn names(computed: &[Computed]) -> Value {
+    computed.iter().map(|c| json!(c.name)).collect()
+}
+
+impl Scope {
+    pub fn dressed(&self, body: Value) -> Result<Value, String> {
+        dressed(&self.computed, body)
     }
 }
 
@@ -413,6 +452,9 @@ impl Search {
         });
         if let Some(c) = &self.cursor {
             body["search_after"] = Value::Array(c.after.clone());
+        }
+        if !self.scope.computed.is_empty() {
+            body["fields"] = names(&self.scope.computed);
         }
         body
     }
@@ -562,8 +604,8 @@ impl Places {
             must.push(inside(&self.field, [p.top, p.left, p.bottom, p.right]));
         }
         let mut aggs = json!({"at": {"geo_centroid": {"field": self.field}}});
-        if let Some((m, _)) = self.metric.agg("m")? {
-            aggs["m"] = m;
+        for (name, m) in self.metric.aggs("m", &self.scope.computed)? {
+            aggs[name] = m;
         }
         let grid = json!({"field": self.field, "precision": p.zoom, "size": SPOTS});
         Ok(json!({"size": 0, "timeout": TIMEOUT, "query": query,
@@ -590,12 +632,29 @@ pub struct Chart {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Metric {
     Count {},
-    Avg { field: String },
-    Sum { field: String },
-    Min { field: String },
-    Max { field: String },
-    Unique { field: String },
-    Percentile { field: String, percent: f64 },
+    Avg {
+        field: String,
+    },
+    Sum {
+        field: String,
+    },
+    Min {
+        field: String,
+    },
+    Max {
+        field: String,
+    },
+    Unique {
+        field: String,
+    },
+    Percentile {
+        field: String,
+        percent: f64,
+    },
+    /// Made of several. What is written is in `field`, where the others have theirs.
+    Formula {
+        field: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -636,14 +695,15 @@ impl Metric {
             Metric::Max { field } => format!("as the largest {field}"),
             Metric::Unique { field } => format!("different values of {field}"),
             Metric::Percentile { field, percent } => format!("as the {percent}th percentile of {field}"),
+            Metric::Formula { field } => format!("as {field}"),
         }
     }
 
     /// What is asked, and what of it puts values in order. Nothing when documents are counted: they are in any case.
-    fn agg(&self, name: &str) -> Result<Option<(Value, String)>, String> {
+    pub fn agg(&self, name: &str) -> Result<Option<(Value, String)>, String> {
         let simple = |op: &str, field: &str| Ok(Some((one(op, json!({"field": field})), name.to_string())));
         match self {
-            Metric::Count {} => Ok(None),
+            Metric::Count {} | Metric::Formula { .. } => Ok(None),
             Metric::Avg { field } => simple("avg", field),
             Metric::Sum { field } => simple("sum", field),
             Metric::Min { field } => simple("min", field),
@@ -660,7 +720,85 @@ impl Metric {
     }
 }
 
+impl Metric {
+    /// All that the database is asked for it.
+    fn aggs(&self, name: &str, made: &[Computed]) -> Result<Vec<(String, Value)>, String> {
+        if let Metric::Formula { field } = self {
+            return Formula::read(field)?.aggs(name, made);
+        }
+        Ok(self
+            .agg(name)?
+            .map(|(agg, _)| (name.to_string(), agg))
+            .into_iter()
+            .collect())
+    }
+
+    /// The number in an answer to `aggs`, which is about `docs` documents.
+    pub fn value(&self, at: &Value, docs: f64) -> Result<Option<f64>, String> {
+        Ok(match self {
+            Metric::Count {} => Some(docs),
+            Metric::Formula { field } => Formula::read(field)?.value("m", at, docs),
+            _ => measured(&at["m"]),
+        })
+    }
+}
+
+/// Puts the numbers of formulas where those of the database would be.
+struct Finish(Vec<(String, Formula)>);
+
+impl Finish {
+    fn of<'a>(metrics: impl Iterator<Item = &'a Metric>) -> Result<Self, String> {
+        let mut out = Vec::new();
+        for (i, m) in metrics.enumerate() {
+            if let Metric::Formula { field } = m {
+                out.push((if i == 0 { "m".into() } else { format!("m{i}") }, Formula::read(field)?));
+            }
+        }
+        Ok(Self(out))
+    }
+
+    fn part(&self, at: &mut Value, docs: f64) {
+        for (name, formula) in &self.0 {
+            at[name] = json!({"value": formula.value(name, at, docs)});
+        }
+        for within in ["split", "time", "and", "grid"] {
+            for b in at[within]["buckets"].as_array_mut().into_iter().flatten() {
+                self.part(b, b["doc_count"].as_f64().unwrap_or(0.0));
+            }
+        }
+    }
+
+    fn answer(&self, mut v: Value) -> Value {
+        let docs = v["hits"]["total"]["value"].as_f64().unwrap_or(0.0);
+        if v["error"].is_null() {
+            if v["aggregations"].is_null() {
+                v["aggregations"] = json!({});
+            }
+            self.part(&mut v["aggregations"], docs);
+        }
+        v
+    }
+}
+
+/// Finishes an answer where the database could not do all of it.
+pub type Last = Box<dyn Fn(Value) -> Value + Send + Sync>;
+
+impl Places {
+    pub fn last(&self) -> Result<Option<Last>, String> {
+        last([&self.metric].into_iter())
+    }
+}
+
+fn last<'a>(metrics: impl Iterator<Item = &'a Metric>) -> Result<Option<Last>, String> {
+    let f = Finish::of(metrics)?;
+    Ok((!f.0.is_empty()).then(|| Box::new(move |v| f.answer(v)) as Last))
+}
+
 impl Chart {
+    pub fn last(&self) -> Result<Option<Last>, String> {
+        last([&self.metric].into_iter().chain(&self.more))
+    }
+
     /// One number.
     pub fn number(scope: Scope, metric: Metric) -> Self {
         Self {
@@ -678,27 +816,25 @@ impl Chart {
         if self.more.len() >= MEASURES {
             return Err(format!("A panel shows at most {MEASURES} numbers"));
         }
-        let first = self.metric.agg("m")?;
-        let order = first.as_ref().map_or("_count", |(_, by)| by);
+        let first = self.metric.aggs("m", &self.scope.computed)?;
+        // (the values of a formula are not known there: the most frequent come first)
+        let order = self.metric.agg("m")?.map_or("_count".into(), |(_, by)| by);
+        let order = order.as_str();
         let order = json!([one(order, "desc".into()), {"_key": "asc"}]);
         let terms = |field: &str, size: usize| json!({"field": field, "size": size.clamp(1, 50), "order": order});
         let mut numbers = Map::new();
-        if let Some((agg, _)) = &first {
-            numbers.insert("m".into(), agg.clone());
-        }
+        numbers.extend(first.iter().cloned());
         for (i, m) in self.more.iter().enumerate() {
             let name = format!("m{}", i + 1);
-            if let Some((agg, _)) = m.agg(&name)? {
-                numbers.insert(name, agg);
-            }
+            numbers.extend(m.aggs(&name, &self.scope.computed)?);
         }
         let mut aggs = numbers.clone();
         if let Some(over) = &self.over {
             let bars = self.scope.bars(over.interval_ms, &over.time_zone)?;
             aggs = Map::from_iter([("time".into(), json!({"date_histogram": bars, "aggs": aggs}))]);
             // (the values are put in order by the number of the whole time)
-            if let (Some((agg, _)), Some(_)) = (&first, &self.split) {
-                aggs.insert("m".into(), agg.clone());
+            if self.split.is_some() {
+                aggs.extend(first.iter().cloned());
             }
         }
         if let Some(and) = &self.and {
@@ -719,8 +855,8 @@ impl Chart {
             let split = json!({"terms": terms(&split.field, split.size), "aggs": aggs});
             aggs = Map::from_iter([("split".into(), split)]);
             // (what all the values together are parts of)
-            if let (Metric::Sum { .. }, Some((agg, _))) = (&self.metric, &first) {
-                aggs.insert("m".into(), agg.clone());
+            if let Metric::Sum { .. } = &self.metric {
+                aggs.extend(first.iter().cloned());
             }
         }
         let mut body = json!({
@@ -748,6 +884,25 @@ pub fn ids(scope: &Scope) -> Result<Value, String> {
     }))
 }
 
+/// The newest documents, with what this field would be in them.
+pub fn trying(scope: &Scope, new: &Computed) -> Result<Value, String> {
+    let mut all = scope.computed.clone();
+    all.retain(|c| c.name != new.name);
+    all.push(new.clone());
+    let mut body = json!({
+        "size": 50,
+        "query": scope.query(),
+        "_source": false,
+        "fields": [new.name],
+        "track_total_hits": false,
+        "timeout": TIMEOUT,
+    });
+    if let Some(t) = &scope.time {
+        body["sort"] = t.sort("desc");
+    }
+    dressed(&all, body)
+}
+
 impl Docs {
     pub fn body(&self) -> Result<Value, String> {
         if self.docs.is_empty() || self.docs.len() > ROWS {
@@ -761,12 +916,16 @@ impl Docs {
             .iter()
             .map(|(index, ids)| json!({"bool": {"filter": [{"term": {"_index": index}}, {"ids": {"values": ids}}]}}))
             .collect();
-        Ok(json!({
+        let mut body = json!({
             "size": self.docs.len(),
             "query": {"bool": {"filter": [{"bool": {"should": should, "minimum_should_match": 1}}]}},
             "track_total_hits": false,
             "timeout": TIMEOUT,
-        }))
+        });
+        if !self.computed.is_empty() {
+            body["fields"] = names(&self.computed);
+        }
+        dressed(&self.computed, body)
     }
 }
 
@@ -947,5 +1106,51 @@ mod tests {
             q["bool"]["filter"][1]["bool"]["filter"],
             json!([{"exists": {"field": "m"}}])
         );
+    }
+
+    #[test]
+    fn formulas_are_finished_here() {
+        let chart = json!({
+            "scope": {"index": "a", "time": {"field": "t", "from": 0, "to": 100}},
+            "metric": {"op": "formula", "field": "count(level: error) / count() * 100"},
+            "more": [{"op": "count"}, {"op": "formula", "field": "sum(ms) / count()"}],
+            "over": {"interval_ms": 10, "time_zone": "UTC"}, "split": {"field": "host", "size": 5},
+        });
+        let chart: Chart = serde_json::from_value(chart).unwrap();
+        let split = &chart.body().unwrap()["aggs"]["split"];
+        assert_eq!(split["terms"]["order"][0], json!({"_count": "desc"}));
+        let within = &split["aggs"]["time"]["aggs"];
+        assert!(
+            within["m~0"]["filter"].is_object() && within["m2~0"]["sum"].is_object(),
+            "{within}"
+        );
+        assert!(split["aggs"]["m~0"].is_object());
+        let bar = |errors: u32, docs: u32, ms: f64| json!({"key": 0, "doc_count": docs, "m~0": {"doc_count": errors}, "m2~0": {"value": ms}});
+        let answer = json!({"hits": {"total": {"value": 9}}, "aggregations": {"split": {"buckets": [
+            {"key": "x", "doc_count": 8, "m~0": {"doc_count": 2}, "time": {"buckets": [bar(1, 4, 8.0), bar(0, 0, 0.0)]}},
+        ]}}});
+        let done = chart.last().unwrap().unwrap()(answer);
+        let x = &done["aggregations"]["split"]["buckets"][0];
+        assert_eq!(x["m"]["value"], 25.0);
+        assert_eq!(
+            (
+                &x["time"]["buckets"][0]["m"]["value"],
+                &x["time"]["buckets"][0]["m2"]["value"]
+            ),
+            (&json!(25.0), &json!(2.0))
+        );
+        assert!(x["time"]["buckets"][1]["m"]["value"].is_null());
+        // where nothing but documents is counted, the database gives no aggregations
+        let one = Chart::number(
+            chart.scope.clone(),
+            Metric::Formula {
+                field: "count() / 2".into(),
+            },
+        );
+        assert_eq!(
+            one.last().unwrap().unwrap()(json!({"hits": {"total": {"value": 9}}}))["aggregations"]["m"]["value"],
+            4.5
+        );
+        assert!(one.body().unwrap()["aggs"].is_null());
     }
 }

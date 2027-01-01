@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, numberOf, Refused, ZONE, type Alert, type Alerted, type AlertList, type Target } from './api.ts'
 import type { Change } from './ask.tsx'
+import { withComputed } from './computed.ts'
 import { readFields, type Field } from './fields.ts'
-import { FieldSelect } from './panelform.tsx'
+import { FieldSelect, FormulaInput } from './panelform.tsx'
 import { measurable, metricOf, opOf, OPS, short, stacks, type Op } from './panels.ts'
 import { SeriesChart } from './series.tsx'
 import { TargetForm, wayOf } from './targets.tsx'
@@ -50,7 +51,7 @@ export function Alerts({ list, onChange, change }: { list: AlertList; onChange: 
 
 const measured = (a: Alert) => {
   const { op, field } = opOf(a.metric)
-  return op === 'count' ? 'documents' : `${OPS.find(([o]) => o === op)![1].toLowerCase()} of ${field}`
+  return op === 'count' ? 'documents' : op === 'formula' ? `as ${field}` : `${OPS.find(([o]) => o === op)![1].toLowerCase()} of ${field}`
 }
 
 function One({ alert: a, status: s, changeable, onEdit, onTurn, onRemove, onOpen }: Alerted & { changeable: boolean; onEdit: () => void; onTurn: () => void; onRemove: () => void; onOpen: () => void }) {
@@ -77,10 +78,10 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
   const [busy, setBusy] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => dialog.current!.showModal(), [])
-  useEffect(() => { api.fields(a.db, a.index).then(c => setFields(readFields(c)), e => setError((e as Error).message)) }, [])
+  useEffect(() => { api.fields(a.db, a.index).then(c => setFields(withComputed(readFields(c), (a.computed ?? []).map(x => ({ ...x, type: 'double' })))), e => setError((e as Error).message)) }, [])
   const set = (x: Partial<Alert>) => setA(old => ({ ...old, ...x }))
   const { op, field } = opOf(a.metric)
-  const measure = (op: Op, name: string) => set({ metric: metricOf({ op, field: op === 'count' ? '' : measurable(fields, op).some(f => f.name === name) ? name : '' }) })
+  const measure = (op: Op, name: string) => set({ metric: metricOf({ op, field: op === 'count' ? '' : op === 'formula' ? (a.metric.op === 'formula' ? name : '') : measurable(fields, op).some(f => f.name === name) ? name : '' }) })
   const missing = op !== 'count' && !field
   const exact = { ...a, metric: op === 'unique' ? metricOf({ op, field: fields.find(f => f.name === field)?.exact ?? field }) : a.metric }
   const send = async (e: Event) => {
@@ -94,7 +95,7 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
       <form class="panel-form" onSubmit={send}>
         <h1>{p.old === undefined ? 'Tell me when' : 'Edit the alert'}</h1>
         <label>this <select value={op} onChange={e => measure(e.currentTarget.value as Op, field)}>{OPS.map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
-        {op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, op)} value={field} none="Choose a field" onField={f => measure(op, f)} /></label>}
+        {op === 'formula' ? <FormulaInput value={field} onValue={f => measure(op, f)} /> : op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, op)} value={field} none="Choose a field" onField={f => measure(op, f)} /></label>}
         <div class="row two">
           <select aria-label="More or less" value={a.above ? 'more' : 'less'} onChange={e => set({ above: e.currentTarget.value === 'more' })}><option value="more">more than</option><option value="less">less than</option></select>
           <input type="number" step="any" required aria-label="The limit" value={Number.isNaN(a.limit) ? '' : a.limit} onInput={e => set({ limit: e.currentTarget.value === '' ? NaN : Number(e.currentTarget.value) })} />
@@ -107,7 +108,7 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
         {p.targets.length > 0 && <fieldset><legend>Tell this computer and</legend>{p.targets.map(t => <label key={t.name} class="row"><input type="checkbox" checked={a.send.includes(t.name)} onChange={e => set({ send: e.currentTarget.checked ? [...a.send, t.name] : a.send.filter(s => s !== t.name) })} />{t.name}</label>)}</fieldset>}
         <label>Name <input type="text" required maxLength={100} placeholder="for example: Many errors in the shop" value={a.name} onInput={e => set({ name: e.currentTarget.value })} /></label>
         {error && <p class="error" role="alert">{error}</p>}
-        <div class="row"><button class="primary" disabled={busy || missing}>{missing ? 'Choose the field to measure' : p.old === undefined ? 'Watch this' : 'Save'}</button><button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button></div>
+        <div class="row"><button class="primary" disabled={busy || missing}>{missing ? (op === 'formula' ? 'Write the formula' : 'Choose the field to measure') : p.old === undefined ? 'Watch this' : 'Save'}</button><button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button></div>
       </form>
     </dialog>
   )
@@ -123,7 +124,7 @@ function Before({ alert: a }: { alert: Alert }) {
     const timer = setTimeout(() => {
       const to = Date.now()
       const from = to - PIECES * a.last_ms
-      const scope = { index: a.index, query: a.query, filters: a.filters, time: { field: a.time_field, nanos: a.nanos, from, to } }
+      const scope = { index: a.index, query: a.query, filters: a.filters, ...(a.computed && { computed: a.computed }), time: { field: a.time_field, nanos: a.nanos, from, to } }
       api.chart(a.db, { scope, metric: a.metric, over: { interval_ms: a.last_ms, time_zone: ZONE } }, stop.signal).then(r => {
         const points = new Map((r.aggregations?.time?.buckets ?? []).map(b => [b.key, numberOf(b, op === 'count')]))
         const times = fill(new Map([...points].map(([t]) => [t, 0])), from, to, a.last_ms).map(b => b.at)

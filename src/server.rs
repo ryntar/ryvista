@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     alerts::{self, Alerts},
+    computed::Computed,
     config::{Database, Link},
     console,
     db::{self, Db, Error},
@@ -165,6 +166,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/ids", post(ids))
         .route("/db/{db}/docs", post(docs))
         .route("/db/{db}/drawn", post(drawn))
+        .route("/db/{db}/computed", post(computed))
         .route("/db/{db}/close", post(close))
         .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "There is nothing here") });
     Router::new()
@@ -561,8 +563,9 @@ async fn search(State(app): Shared, Path(name): Path<String>, headers: HeaderMap
             &opened
         }
     };
-    let path = format!("/_search?filter_path=pit_id,{HITS},hits.hits._source");
-    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body(pit))).await
+    let path = format!("/_search?filter_path=pit_id,{HITS},hits.hits._source,hits.hits.fields");
+    let body = r.scope.dressed(r.body(pit))?;
+    db.pass(auth.as_ref(), Method::POST, &path, Some(body)).await
 }
 
 async fn histogram(
@@ -573,31 +576,48 @@ async fn histogram(
 ) -> Answer {
     let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
-    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body()?)?))
+        .await
 }
 
 async fn values(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Values>) -> Answer {
     let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
-    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body())).await
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body())?))
+        .await
 }
 
 async fn spread(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Spread>) -> Answer {
     let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
-    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body()?)?))
+        .await
 }
 
 async fn places(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Places>) -> Answer {
     let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
-    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+    let body = Some(r.scope.dressed(r.body()?)?);
+    match r.last()? {
+        None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
+        Some(last) => {
+            let v = db.read_long(auth.as_ref(), Method::POST, &path, body).await?;
+            Ok(Json(last(v)).into_response())
+        }
+    }
 }
 
 async fn chart(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Chart>) -> Answer {
     let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
-    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+    let body = Some(r.scope.dressed(r.body()?)?);
+    match r.last()? {
+        None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
+        Some(last) => {
+            let v = db.read_long(auth.as_ref(), Method::POST, &path, body).await?;
+            Ok(Json(last(v)).into_response())
+        }
+    }
 }
 
 /// The health of the database, its indices or its nodes.
@@ -676,20 +696,58 @@ async fn ask(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, B
 async fn ids(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Scope>) -> Answer {
     let (db, auth) = app.with(&name, &headers)?;
     let path = format!("/{}/_search?filter_path={HITS}", query::index_path(&r.index)?);
-    db.pass(auth.as_ref(), Method::POST, &path, Some(query::ids(&r)?)).await
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.dressed(query::ids(&r)?)?))
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Trying {
+    scope: Scope,
+    computed: Computed,
+}
+
+/// What a computed field would be in some documents, before it is taken.
+async fn computed(
+    State(app): Shared,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Body(r): Body<Trying>,
+) -> Result<Json<Value>, Error> {
+    let (db, auth) = app.with(&name, &headers)?;
+    let (kind, _) = r.computed.script()?;
+    let path = format!(
+        "/{}/_search?filter_path=hits.hits.fields",
+        query::index_path(&r.scope.index)?
+    );
+    let v = db
+        .read(
+            auth.as_ref(),
+            Method::POST,
+            &path,
+            Some(query::trying(&r.scope, &r.computed)?),
+        )
+        .await?;
+    let all = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
+    let values = all
+        .iter()
+        .map(|h| &h["fields"][&r.computed.name][0])
+        .filter(|v| !v.is_null());
+    Ok(Json(json!({"type": kind, "values": values.collect::<Vec<_>>()})))
 }
 
 async fn drawn(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Drawn>) -> Answer {
     let (db, auth) = app.with(&name, &headers)?;
     let index = query::index_path(&r.scope.index)?;
     let path = format!("/{index}/_search?filter_path=timed_out,_shards.failed,hits.total,hits.hits.fields");
-    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body())).await
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body())?))
+        .await
 }
 
 async fn docs(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Docs>) -> Answer {
     let (db, auth) = app.with(&name, &headers)?;
     let index = query::index_path(&r.index)?;
-    let path = format!("/{index}/_search?filter_path={HITS},hits.hits._source");
+    let path = format!("/{index}/_search?filter_path={HITS},hits.hits._source,hits.hits.fields");
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
 }
 

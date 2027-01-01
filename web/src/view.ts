@@ -1,3 +1,4 @@
+import { COMPUTED, decodeComputed, encodeComputed, type Computed } from './computed.ts'
 import { decodePanel, encodePanel, PANELS, type Panel } from './panels.ts'
 import { decodeRange, encodeRange, type Range } from './time.ts'
 
@@ -39,10 +40,12 @@ export type View = {
   panels: Panel[]
   /** The fields that can be chosen from above its panels. What is chosen is a filter as any other. */
   controls: string[]
+  /** Fields that are worked out from the others. */
+  computed: Computed[]
 }
 
 export const START: View = {
-  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], sort: '', oldestFirst: false, live: false, group: '', esql: '', panels: [], controls: [],
+  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], sort: '', oldestFirst: false, live: false, group: '', esql: '', panels: [], controls: [], computed: [],
 }
 
 /** It stands behind a #, and so never reaches a server or its log. */
@@ -64,6 +67,7 @@ export function encodeView(v: View): string {
   set('ask', v.esql)
   for (const x of v.panels) p.append('p', encodePanel(x))
   for (const c of v.controls) p.append('o', c)
+  for (const c of v.computed) p.append('x', encodeComputed(c))
   return `#${p}`
 }
 
@@ -85,6 +89,7 @@ export function decodeView(hash: string): View {
     esql: p.get('ask') ?? '',
     panels: p.getAll('p').map(decodePanel).filter(x => x !== null).slice(0, PANELS),
     controls: [...new Set(p.getAll('o').filter(Boolean))].slice(0, CONTROLS),
+    computed: p.getAll('x').map(decodeComputed).filter(x => x !== null).slice(0, COMPUTED),
   }
 }
 
