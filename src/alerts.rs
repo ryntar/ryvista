@@ -283,6 +283,21 @@ impl Alerts {
         Ok(())
     }
 
+    /// Someone signed in to this database: what could not be checked is checked at once.
+    pub fn signed_in(&self, db: &str) {
+        let kept = self.kept.lock().unwrap();
+        let mut now = self.now.lock().unwrap();
+        for a in kept.alerts.iter().filter(|a| a.db == db) {
+            if let Some((next, status)) = now.get_mut(&a.name)
+                && status.failed > 0
+            {
+                *next = Instant::now();
+            }
+        }
+        drop((now, kept));
+        self.changed.notify_one();
+    }
+
     /// The alerts that are to be checked now, and how long it is until the next one.
     fn due(&self) -> (Vec<Alert>, Duration) {
         let all: Vec<Alert> = self

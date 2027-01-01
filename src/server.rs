@@ -440,6 +440,7 @@ async fn login(State(app): Shared, headers: HeaderMap, Body(l): Body<Login>) -> 
         return Err(closed());
     }
     let id = app.sessions.add(session(&headers), &l.db, auth);
+    app.alerts.signed_in(&l.db);
     Ok(([(header::SET_COOKIE, app.cookie(&id, IDLE.as_secs()))], Json(json!({}))).into_response())
 }
 

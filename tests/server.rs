@@ -839,3 +839,60 @@ async fn on_a_server_only_those_who_signed_in_change_things() {
     assert_eq!(users.status(), StatusCode::FORBIDDEN);
     assert!(!db.asked.lock().unwrap().iter().any(|(p, _)| p.starts_with("DELETE")));
 }
+
+#[tokio::test]
+async fn an_alert_waits_for_the_sign_in() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", l.local_addr().unwrap());
+    let db = Database {
+        users: true,
+        ..Default::default()
+    };
+    let router = Router::new().fallback(database).with_state(db);
+    tokio::spawn(async move { axum::serve(l, router).await });
+    let folder = std::env::temp_dir().join(format!("ryvista-waits-{}", std::process::id()));
+    let own = ryvista::own::Own::read(folder.join("desktop.json"), folder.join("files")).unwrap();
+    let mut alerts = ryvista::alerts::Alerts::read(folder.join("alerts.json")).unwrap();
+    let (shown, mut window) = mpsc::unbounded_channel();
+    alerts.tell = Some(Box::new(move |n| drop(shown.send(n.title.clone()))));
+    let key = own.key.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    let app = Arc::new(ryvista::desktop(own, alerts));
+    tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
+    let c = Client::builder().no_proxy().build().unwrap();
+    let cookie = format!("ryvista-window={key}");
+    let post = async |path: &str, body: Value| ask(&c, &format!("{url}/{path}"), &cookie, body).await;
+    assert_eq!(
+        post("databases", json!({"name": "one", "url": to})).await.0,
+        StatusCode::OK
+    );
+    let alert = json!({"new": {"name": "Errors", "on": true, "db": "one", "index": "ringing", "time_field": "t",
+        "metric": {"op": "count"}, "above": true, "limit": 100, "last_ms": 60_000, "every_ms": 3_600_000}});
+    assert_eq!(post("alerts", alert).await, (StatusCode::OK, json!({})));
+    let status = async || {
+        for _ in 0..100 {
+            let r = c
+                .get(format!("{url}/alerts"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap();
+            let s = r.json::<Value>().await.unwrap()["alerts"][0]["status"].clone();
+            if s["state"] != "new" {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("it was not checked");
+    };
+    assert_eq!(status().await["error"], "sign in to one first");
+    // (the next check would be in an hour)
+    let login = json!({"db": "one", "user": "reader", "password": "secret"});
+    assert_eq!(post("login", login).await.0, StatusCode::OK);
+    let told = tokio::time::timeout(Duration::from_secs(5), window.recv())
+        .await
+        .unwrap();
+    assert_eq!(told.as_deref(), Some("Errors"));
+    std::fs::remove_dir_all(folder).unwrap();
+}
