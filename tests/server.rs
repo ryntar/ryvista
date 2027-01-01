@@ -33,6 +33,8 @@ struct Database {
     count: Arc<Mutex<u32>>,
     /// A request that is longer is refused, as by a proxy. 0: none is.
     most: Arc<Mutex<usize>>,
+    /// The index is closed: no document is taken, whatever is in it.
+    shut: Arc<Mutex<bool>>,
 }
 
 /// Takes documents as a database does: none twice, no number that is a word, and sometimes nothing at all.
@@ -46,17 +48,19 @@ fn bulk(db: &Database, body: &str) -> Response {
             let id = pair[0]["create"]["_id"].as_str().unwrap().to_string();
             let mut kept = db.kept.lock().unwrap();
             let there = kept.contains_key(&id);
-            let (status, why) = if *busy > 0 && i > 0 {
-                (429, "too much to do")
+            let (status, kind, why) = if *db.shut.lock().unwrap() {
+                (400, "index_closed_exception", "closed")
+            } else if *busy > 0 && i > 0 {
+                (429, "es_rejected_execution_exception", "too much to do")
             } else if there {
-                (409, "it is there already")
+                (409, "version_conflict_engine_exception", "it is there already")
             } else if pair[1]["n"].is_string() {
-                (400, "n is no number")
+                (400, "document_parsing_exception", "n is no number")
             } else {
                 kept.insert(id, pair[1].clone());
                 return json!({"create": {"status": 201}});
             };
-            json!({"create": {"status": status, "error": {"reason": why}}})
+            json!({"create": {"status": status, "error": {"type": kind, "reason": why}}})
         })
         .collect();
     *busy = busy.saturating_sub(1);
@@ -930,7 +934,7 @@ async fn the_desktop_window_keeps_its_own_list() {
             .databases()
             .is_empty()
     );
-    assert!(folder.join("desktop.broken").exists());
+    assert!(folder.join("desktop.json.broken").exists());
     // what was saved stays, and people hear of the file
     let own = ryvista::own::Own::read(file.clone(), folder.join("files")).unwrap();
     assert!(own.views().is_none() && own.lost.is_empty());
@@ -1762,12 +1766,16 @@ impl Window {
         to
     }
 
-    /// Starts the program, as if it had been closed.
-    async fn begin(&mut self) {
+    async fn end(&mut self) {
         if let Some(t) = self.task.take() {
             t.abort();
             let _ = t.await;
         }
+    }
+
+    /// Starts the program, as if it had been closed.
+    async fn begin(&mut self) {
+        self.end().await;
         let file = |n: &str| self.folder.join(n);
         let own = ryvista::own::Own::read(file("desktop.json"), file("files")).unwrap();
         let alerts = ryvista::alerts::Alerts::read(file("alerts.json")).unwrap();
@@ -1878,33 +1886,77 @@ async fn files_are_known_again() {
     assert_eq!(w.get("alerts").await["alerts"], json!([]));
 }
 
+/// An index that takes nothing is not the fault of the lines: they wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_wait_for_a_closed_index() {
+    let w = Window::new("shut").await;
+    *w.db.shut.lock().unwrap() = true;
+    w.add("a.log", &numbered(0, 30));
+    w.post("follow", w.follow("a.log", "logs")).await;
+    for n in 0.. {
+        let status = w.get("follow").await["follows"][0]["status"].clone();
+        if status["error"].as_str().is_some_and(|e| e.contains("closed")) {
+            break;
+        }
+        assert!(n < 200, "{status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    w.until(0).await;
+    *w.db.shut.lock().unwrap() = false;
+    w.until(30).await;
+}
+
+/// The one that came second waits until the first one ends, and goes on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_programs_do_not_read_the_same_files() {
+    let mut w = Window::new("both").await;
+    w.add("a.log", &numbered(0, 3));
+    w.post("follow", w.follow("a.log", "logs")).await;
+    w.until(3).await;
+    let first = w.task.take().unwrap();
+    w.begin().await;
+    w.add("a.log", &numbered(3, 6));
+    w.until(6).await;
+    let said = w.get("follow").await["follows"][0]["status"]["error"].to_string();
+    assert!(said.contains("Another Ryvista"), "{said}");
+    first.abort();
+    let _ = first.await;
+    w.add("a.log", &numbered(6, 9));
+    w.until(9).await;
+    let said = w.get("follow").await["follows"][0]["status"]["error"].clone();
+    assert!(said.as_str().unwrap_or_default().is_empty(), "{said}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_file_of_places_is_told_and_nothing_is_there_twice() {
     let mut w = Window::new("broken").await;
     w.add("a.log", &numbered(0, 3));
     w.post("follow", w.follow("a.log", "logs")).await;
     w.until(3).await;
-    w.task.take().unwrap().abort();
+    w.end().await;
     std::fs::write(w.folder.join("places.json"), "{broken").unwrap();
     w.begin().await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     w.add("a.log", &numbered(3, 4));
     w.until(4).await;
     assert_eq!(w.get("follow").await["follows"][0]["lost"], true);
-    assert!(w.folder.join("places.broken").is_file());
+    assert!(w.folder.join("places.json.broken").is_file());
 
     // what people saved is there after a start, on whatever port the page is then
     assert_eq!(w.get("state").await["saved"], json!(null));
     let saved = json!([{"name": "Errors", "view": "#db=one&q=level:error"}]);
     assert_eq!(w.post("saved", saved.clone()).await.0, StatusCode::OK);
     assert_eq!(w.post("saved", json!([{"name": "x", "view": "http://a"}])).await.0, 400);
-    w.task.take().unwrap().abort();
+    w.end().await;
     std::fs::write(w.folder.join("alerts.json"), "{broken").unwrap();
     w.begin().await;
     let state = w.get("state").await;
     assert_eq!(state["saved"], saved);
     let lost = state["lost"].to_string();
-    assert!(lost.contains("alerts.json") && lost.contains("alerts.broken"), "{lost}");
+    assert!(
+        lost.contains("alerts.json") && lost.contains("alerts.json.broken"),
+        "{lost}"
+    );
 }
 
 /// So many messages have come to a web address of the database, and no more.

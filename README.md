@@ -167,16 +167,23 @@ name with a star, like `/var/log/*.log`. You see what the first lines become bef
 Ryvista finds the time and the level, a stack trace stays with the line it belongs to, and the lines of a web server get the address, the path and
 the status. Files that are packed, and folders inside of the folder, are left out.
 
-* A file that gets another name, or is copied and emptied, is read to its end, and the new one goes on.
+* A file that gets another name, or is copied and emptied, is read to its end, and the new one goes on. So are files that had the name
+  in between, when the new name only adds a number or a time: `a.log.1`, `a.log-20270101`, `a.2027-01-01.log`. Behind a link this is
+  looked for where the file itself is.
+* When a file is shortened, it is read from its beginning and its lines keep their places, so none is there twice. When its beginning is
+  cut off, Ryvista goes on behind the last line it knows, if that is in the last MiB. A file changed in any other way is a new one.
 * Each line is there once, also after Ryvista or the database was stopped in the middle of it. What is written while Ryvista is closed is
   read at the next start. Lost is only what is deleted or packed before Ryvista has read it.
+* When the index takes nothing, because it is closed or a name has no index to write into, the lines wait, and the page says why.
+* Only one Ryvista at a time reads the files of one list: a second one says so, and goes on when the first one ends.
 * A line the index does not take as it is, because a field has another type there, can still be found as text.
 * Documents can be kept for some days only. Then those from these files are deleted when they are older, and no others: a document
   has the path in `ryvista.follow`, and in `ryvista.source` a number of this Ryvista, as another computer may have the same path.
 * When the file in which Ryvista keeps how far it has read is broken, it is set aside as `….broken`, and only what comes from then on is read:
   Ryvista says so, as all the lines before would be there twice. To read them all the same, choose "Read from the beginning again", or on a
   server follow the files into a new index.
-* A link is followed when root, the owner of the file it leads to, or the user of Ryvista made it. Any other one is left out and told, as
+* A link is followed when root, the owner of the file it leads to, or the user of Ryvista made it. This goes for each link on the way,
+  those to folders too. Any other one is left out and told, as
   whoever may write into the folder could have files shown that only Ryvista can read.
 * Letters have to be UTF-8. Ryvista tells when they are not.
 * A whole number that is too long for the database, beyond 9,223,372,036,854,775,807, is kept as text with all its digits.

@@ -2,22 +2,25 @@
 //! written anew.
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::lines::{End, Lines, Record, moment, number};
+use crate::{
+    found::{self, Folder, Found, open},
+    lines::{End, Lines, Record, moment, number},
+};
 
 /// What is read at once, and the longest line.
 pub const PIECE: usize = 1 << 20;
 const LONG: usize = 4 << 20;
 /// So much before the place tells whether it is the same file.
 const MARK: u64 = 1024;
-/// A file with less than this is not recognised as a copy of another one.
+/// A file with less than this is known again only by its name: too many begin like it.
 const ENOUGH: u64 = 256;
 /// So long a new file with less waits: a copy that is just being made begins like this.
 const YOUNG: i64 = 3000;
@@ -37,10 +40,48 @@ const HOLE: usize = 64;
 const REMEMBERED: i64 = 7 * 86_400_000;
 const PACKED: [&str; 9] = ["gz", "zip", "bz2", "xz", "zst", "lz4", "7z", "tgz", "br"];
 
+/// A copy of a file, with nothing in it that the file did not have.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Copy {
+    id: String,
+    /// So much was in it, and what stood before its end. The system gives the number of a file that was deleted to the next one.
+    len: u64,
+    mark: u64,
+    #[serde(skip)]
+    changed: i64,
+}
+
+impl Copy {
+    fn of(f: &Found) -> Option<Self> {
+        Some(Self {
+            id: f.id.clone(),
+            len: f.len,
+            mark: open(&f.path, &f.id)
+                .and_then(|mut file| mark_of(&mut file, f.len))
+                .ok()?,
+            changed: f.changed,
+        })
+    }
+
+    fn is(&self, f: &Found) -> bool {
+        let same = || open(&f.path, &f.id).and_then(|mut file| mark_of(&mut file, self.len));
+        self.id == f.id
+            && ((self.len, self.changed) == (f.len, f.changed)
+                || f.len >= self.len && same().is_ok_and(|m| m == self.mark))
+    }
+}
+
 /// How far a file was read.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Place {
+    #[serde(with = "found::as_text")]
     pub path: PathBuf,
+    /// Where the file itself is, when that is a link to it. Empty: it is none.
+    #[serde(default, with = "found::as_text")]
+    real: PathBuf,
+    /// Whom it belongs to.
+    #[serde(default)]
+    owner: u32,
     /// What the system calls it, whatever its name is.
     id: String,
     /// The documents of this file have names that begin with this.
@@ -51,8 +92,14 @@ pub struct Place {
     /// How it begins: so many bytes, and a number for them. For a file of which nothing was read.
     #[serde(default)]
     head: (u64, u64),
+    /// A number for its first ENOUGH bytes, once it has them.
+    #[serde(default)]
+    begin: u64,
     /// When the file was there the last time.
     seen: i64,
+    /// Since when it is known to be gone: nobody may have looked for a long time before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missed: Option<i64>,
     /// Why it is never read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
@@ -73,12 +120,14 @@ pub struct Place {
     /// The name it had when it was found, if that one fits and the one it has now does not.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     root: String,
-    /// What the system calls the copies of this file that were seen, each with nothing of its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    copies: Vec<String>,
+    twins: Vec<Copy>,
     /// What is in the file now is left out: only what comes is read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skip: bool,
+    /// It is read from its beginning once it is found: what is known of it is needed for that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    anew: bool,
     /// The file is known to have nothing but zeros up to here.
     #[serde(skip)]
     zeros: u64,
@@ -137,76 +186,26 @@ pub struct Piece {
     lines: Lines,
 }
 
-#[derive(Clone)]
-struct Found {
-    path: PathBuf,
-    id: String,
-    len: u64,
-    changed: i64,
-}
-
-impl Found {
-    /// None: a link that is not trusted. It leads to a file only when who made it may decide that: root, whom the file
-    /// belongs to, or the user of this program. Else whoever may write into the folder could have any file shown that this
-    /// program can read. (Linux has the same rule for /tmp, `protected_symlinks`.)
-    fn of(path: PathBuf) -> io::Result<Option<Self>> {
-        // (the file first and the link after it: who changes them in between gets nothing. And what is read later has to
-        // have the number of this file)
-        let m = fs::metadata(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let link = fs::symlink_metadata(&path)?;
-            let trusted = if link.is_symlink() {
-                let me = rustix::process::geteuid().as_raw();
-                trusts(link.uid(), m.uid(), me)
-            } else {
-                id_of(&link) == id_of(&m)
-            };
-            if !trusted {
-                return Ok(None);
-            }
-        }
-        if !m.is_file() {
-            return Err(io::Error::other("This is no file"));
-        }
-        let changed = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        Ok(Some(Self {
-            path,
-            id: id_of(&m),
-            len: m.len(),
-            changed: changed.map_or(0, |t| t.as_millis() as i64),
-        }))
-    }
-}
-
-/// Whether a link made by one user may lead to a file of another, for a program that runs as `me`.
-#[cfg(unix)]
-fn trusts(link: u32, file: u32, me: u32) -> bool {
-    link == 0 || link == me || link == file
-}
-
-#[cfg(unix)]
-fn id_of(m: &Metadata) -> String {
-    use std::os::unix::fs::MetadataExt;
-    format!("{:x}:{:x}", m.dev(), m.ino())
-}
-
-/// (two files may have this in common: what stands before the place decides)
-#[cfg(windows)]
-fn id_of(m: &Metadata) -> String {
-    use std::os::windows::fs::MetadataExt;
-    format!("{:x}", m.creation_time())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn id_of(_: &Metadata) -> String {
-    String::new()
-}
-
 /// Whether a file is followed already, under a name it had a moment ago.
 fn followed(all: &[Place], f: &Found) -> bool {
     cfg!(unix) && all.iter().any(|t| !t.gone && t.id == f.id)
+}
+
+/// The place of a file that was gone and is there again, whatever the system calls it now.
+fn back<'a>(all: &'a mut [Place], f: &Found) -> Option<&'a mut Place> {
+    if f.len < ENOUGH || all.iter().all(|t| !t.gone) {
+        return None;
+    }
+    let mut head = Vec::new();
+    let file = open(&f.path, &f.id).ok()?;
+    file.take(MARK).read_to_end(&mut head).ok()?;
+    let begins = |t: &Place| {
+        head.get(..t.head.0 as usize)
+            .is_some_and(|b| b.is_empty() || number(b) == t.head.1)
+    };
+    all.iter_mut()
+        .filter(|t| t.gone && t.sure())
+        .find(|t| begins(t) && t.goes_on_in(f))
 }
 
 /// A file, a folder, or names with * and ? in a folder.
@@ -258,7 +257,7 @@ impl Pattern {
     /// The files that fit, the newest first.
     fn files(&self) -> Result<Seen, String> {
         if let Some(path) = self.single() {
-            let files = match Found::of(path) {
+            let files = match Found::of(&path) {
                 Ok(Some(f)) => vec![f],
                 Ok(None) => return Err("This is a link, and neither you nor the owner of the file made it. Write the path of the file itself".into()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound && self.folder.is_dir() => vec![],
@@ -287,15 +286,16 @@ impl Pattern {
     }
 
     /// Files of the folder, and how many links were left out.
-    fn list(&self, wanted: impl Fn(&str) -> bool) -> Result<(Vec<Found>, usize), String> {
+    fn list(&self, mut wanted: impl FnMut(&str) -> bool) -> Result<(Vec<Found>, usize), String> {
         let wrong = |e: io::Error| format!("{}: {}", self.folder.display(), told(&e));
         let (mut all, mut links) = (Vec::new(), 0);
+        let folder = Folder::of(&self.folder).map_err(wrong)?;
         for entry in fs::read_dir(&self.folder).map_err(wrong)? {
-            let entry = entry.map_err(wrong)?;
-            if !wanted(&entry.file_name().to_string_lossy()) {
+            let name = entry.map_err(wrong)?.file_name();
+            if !wanted(&name.to_string_lossy()) {
                 continue;
             }
-            match Found::of(entry.path()) {
+            match folder.find(&name) {
                 Ok(Some(f)) => all.push(f),
                 Ok(None) => links += 1,
                 Err(_) => {}
@@ -383,12 +383,16 @@ impl Place {
     fn new(f: &Found, offset: u64) -> Self {
         Self {
             path: f.path.clone(),
+            real: f.real.clone().unwrap_or_default(),
+            owner: f.owner,
             id: f.id.clone(),
-            token: crate::random()[..20].into(),
+            token: token(),
             offset,
             mark: 0,
             head: (0, 0),
+            begin: 0,
             seen: 0,
+            missed: None,
             note: String::new(),
             trouble: String::new(),
             len: f.len,
@@ -397,8 +401,9 @@ impl Place {
             lines: Lines::default(),
             gone: false,
             root: String::new(),
-            copies: Vec::new(),
+            twins: Vec::new(),
             skip: false,
+            anew: false,
             zeros: 0,
         }
     }
@@ -407,7 +412,7 @@ impl Place {
     fn at_end(&mut self) {
         self.skip = false;
         self.again();
-        let found = File::open(&self.path).and_then(|mut f| {
+        let found = open(&self.path, &self.id).and_then(|mut f| {
             let at = last_line(&mut f, self.len)?;
             Ok((at, mark_of(&mut f, at)?))
         });
@@ -458,42 +463,109 @@ impl Place {
             return false;
         }
         // (a file that cannot be read now is not taken for another one)
-        File::open(&f.path)
+        open(&f.path, &f.id)
             .and_then(|mut file| mark_of(&mut file, at))
             .map_or(self.id == f.id && self.path == f.path, |m| m == mark)
     }
 
-    /// Enough is known of it to find it in a copy.
+    /// Enough is known of it to find it under any name.
     fn sure(&self) -> bool {
         self.offset.max(self.head.0) >= ENOUGH
+    }
+
+    /// The name of the file itself, and the folder it is in.
+    fn itself(&self) -> &Path {
+        if self.real.as_os_str().is_empty() {
+            &self.path
+        } else {
+            &self.real
+        }
+    }
+
+    /// Whether `f` may be this one by its name, when there is too little in it to tell.
+    fn related(&self, f: &Found) -> bool {
+        f.path == self.path || turned(&found::name(self.itself()), &f.name()).is_some()
+    }
+
+    /// The name files of this kind have while they are written.
+    fn first_name(&self) -> String {
+        match self.root.as_str() {
+            "" => found::name(self.itself()),
+            root => root.into(),
+        }
+    }
+
+    /// Whether `f` had the name of this one after it: gives that name. `ways`: how files that are packed by now were named.
+    fn before(&self, f: &Found, ways: &HashSet<String>) -> Option<String> {
+        let (here, there) = (self.itself().parent(), f.path.parent());
+        let root = self.first_name();
+        let as_this = way(&root, &f.name())?;
+        let after = match (self.gone, self.root.is_empty()) {
+            // it was packed or deleted before anyone looked
+            (true, true) => f.changed > self.seen && (as_this.starts_with('>') || ways.contains(&as_this)),
+            (false, false) => f.changed > self.changed && way(&root, &found::name(&self.path)) == Some(as_this),
+            _ => false,
+        };
+        (after && here == there).then_some(root)
     }
 
     /// Notes how the file begins, before anything of it is sent. True when this is new.
     fn begins(&mut self) -> bool {
         let n = self.len.min(MARK);
-        let found = (n > self.head.0).then(|| File::open(&self.path).and_then(|mut f| mark_of(&mut f, n)).ok());
-        if let Some(mark) = found.flatten() {
-            self.head = (n, mark);
-            return true;
+        let more = self.offset == 0 && n > self.head.0;
+        let first = self.begin == 0 && n >= ENOUGH;
+        if !(more || first) {
+            return false;
         }
-        false
+        let Ok(mut file) = open(&self.path, &self.id) else {
+            return false;
+        };
+        if let (true, Ok(mark)) = (more, mark_of(&mut file, n)) {
+            self.head = (n, mark);
+        }
+        if let (true, Ok(mark)) = (first, mark_of(&mut file, ENOUGH)) {
+            self.begin = mark;
+        }
+        true
     }
 
     /// Whether `f` is a copy of this file that is being made, or was: then this one is emptied in a moment, and is found again in
     /// the copy. A file with more in it than this one has is none, however it begins.
     fn copied_to(&self, f: &Found) -> bool {
-        if f.len < ENOUGH || f.id == self.id && f.path == self.path {
+        if f.len == 0 || f.len < ENOUGH && !self.related(f) || f.id == self.id && f.path == self.path {
             return false;
         }
         // (as it is now: when `f` was looked at a moment ago, it could not have more)
-        match Found::of(self.path.clone()) {
+        match Found::of(&self.path) {
             Ok(Some(now)) if now.id == self.id && now.len >= self.len => {
-                let of = |path: &Path| File::open(path).and_then(|mut file| mark_of(&mut file, f.len));
-                f.len <= now.len && matches!((of(&f.path), of(&self.path)), (Ok(a), Ok(b)) if a == b)
+                let of = |x: &Found| open(&x.path, &x.id).and_then(|mut file| mark_of(&mut file, f.len));
+                f.len <= now.len && matches!((of(f), of(&now)), (Ok(a), Ok(b)) if a == b)
             }
             // (it was emptied or got another name since the folder was read: the next look knows which is which)
-            _ => self.sure() && self.goes_on_in(f),
+            _ => (self.sure() || self.related(f)) && self.goes_on_in(f),
         }
+    }
+
+    /// The same file was changed in what was read already: shortened, or with a line less. What is still in its old place keeps
+    /// its name, and is not there twice.
+    fn changed_in(&mut self, f: &Found) -> bool {
+        let Ok(mut file) = open(&f.path, &f.id) else {
+            return false;
+        };
+        if self.begin != 0 && f.len >= ENOUGH && mark_of(&mut file, ENOUGH).is_ok_and(|m| m == self.begin) {
+            self.again();
+            return true;
+        }
+        // or its beginning was taken away: then what was read last is near its end now
+        let end = (self.offset >= MARK && f.len >= MARK).then(|| after(&mut file, f.len, self.mark).ok());
+        let Some(at) = end.flatten().flatten() else {
+            return false;
+        };
+        let mark = self.mark;
+        self.again();
+        // (each line has another place now, and may be like one that was there before)
+        (self.token, self.offset, self.mark, self.begin) = (token(), at, mark, 0);
+        true
     }
 
     fn now_in(&mut self, f: &Found, now: i64) {
@@ -504,7 +576,9 @@ impl Place {
             self.note.clear();
         }
         (self.path, self.id) = (f.path.clone(), f.id.clone());
+        (self.real, self.owner) = (f.real.clone().unwrap_or_default(), f.owner);
         (self.len, self.changed, self.seen, self.gone) = (f.len, f.changed, now, false);
+        self.missed = None;
     }
 
     pub fn left(&self) -> u64 {
@@ -520,15 +594,11 @@ impl Place {
             return Ok(None);
         }
         let wrong = |e: io::Error| told(&e);
-        let mut file = match File::open(&self.path) {
+        let mut file = match open(&self.path, &self.id) {
             // (the next look finds it, or it is gone)
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             f => f.map_err(wrong)?,
         };
-        // (since it was looked at, the name may have gone to another file)
-        if id_of(&file.metadata().map_err(wrong)?) != self.id {
-            return Ok(None);
-        }
         let first = self.offset == 0;
         if first && !self.over_zeros(&mut file).map_err(wrong)? {
             return Ok(None);
@@ -623,6 +693,54 @@ impl Place {
     }
 }
 
+/// What a program put into the name of a file when it began a new one: "a.log" became "a.log.2", "a.log-20270101" or
+/// "a.2027-01-01.log". Nothing but a number or a time, or else it is another file.
+fn turned<'a>(root: &str, name: &'a str) -> Option<&'a str> {
+    let more = name.len().checked_sub(root.len()).filter(|n| *n > 0)?;
+    let at = (0..=root.len()).rev().find(|at| {
+        root.is_char_boundary(*at)
+            && name.is_char_boundary(*at + more)
+            && name.as_bytes()[..*at] == root.as_bytes()[..*at]
+            && name.as_bytes()[*at + more..] == root.as_bytes()[*at..]
+    })?;
+    let put = &name[at..at + more];
+    let time = |c: char| c.is_ascii_digit() || "-_.:TZ".contains(c);
+    (put.contains(|c: char| c.is_ascii_digit()) && put.chars().all(time)).then_some(put)
+}
+
+/// How a file was named anew: the same for "a.log.1" and "a.log.12", and another one for "a.1.log".
+fn way(root: &str, name: &str) -> Option<String> {
+    let put = turned(root, name)?;
+    let mut way = String::from(if name.starts_with(root) { ">" } else { "" });
+    for c in put.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }) {
+        if c != '0' || !way.ends_with('0') {
+            way.push(c);
+        }
+    }
+    Some(way)
+}
+
+/// Where what was read last ends, in the last piece of a file.
+fn after(file: &mut File, len: u64, mark: u64) -> io::Result<Option<u64>> {
+    let from = len.saturating_sub(PIECE as u64);
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(from))?;
+    file.take(len - from).read_to_end(&mut bytes)?;
+    let ends = (0..bytes.len())
+        .rev()
+        .filter(|i| bytes[*i] == b'\n')
+        .map(|i| i + 1)
+        .take_while(|n| *n >= MARK as usize);
+    Ok(ends
+        .into_iter()
+        .find(|n| number(&bytes[n - MARK as usize..*n]) == mark)
+        .map(|n| from + n as u64))
+}
+
+fn token() -> String {
+    crate::random()[..20].into()
+}
+
 impl Places {
     /// Looks at what is there now.
     pub fn look(&mut self, p: &Pattern, from_start: bool, now: i64) -> Result<Look, String> {
@@ -630,7 +748,7 @@ impl Places {
         let fitting = files.len();
         // files that had a name that fits are read to their end
         for t in self.files.iter().filter(|t| !t.root.is_empty() && !t.gone) {
-            if let Ok(Some(f)) = Found::of(t.path.clone())
+            if let Ok(Some(f)) = Found::of(&t.path)
                 && !files.iter().any(|x| x.path == f.path)
             {
                 files.push(f);
@@ -661,62 +779,89 @@ impl Places {
         if !lost.is_empty() || self.search.is_none() {
             self.search = Some(now + SOUGHT);
         }
+        let mut ways = HashSet::new();
         if self.search.is_some_and(|until| now < until) && !self.files.is_empty() {
-            let known: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-            for f in p.list(|name| !packed(name))?.0 {
-                if !known.contains(&f.path) {
-                    files.push(f);
-                    taken.push(false);
-                }
-            }
+            ways = self.search(p, &mut files)?;
+            taken.resize(files.len(), false);
         }
         for i in lost {
             let t = &mut self.files[i];
             let same = (0..files.len()).filter(|n| files[*n].id == t.id);
-            let copies = (0..files.len()).filter(|n| files[*n].id != t.id && t.sure());
+            let copies = (0..files.len()).filter(|n| {
+                let f = &files[*n];
+                // (whoever made a link to one file did not choose what is beside it)
+                f.id != t.id && (t.sure() || t.related(f)) && (f.path.parent() == Some(&p.folder) || f.owner == t.owner)
+            });
             let found = same.chain(copies).find(|n| !taken[*n] && t.goes_on_in(&files[*n]));
+            let found = found.or_else(|| {
+                let n = (0..fitting).find(|n| files[*n].path == t.path)?;
+                (!taken[n] && t.changed_in(&files[n])).then_some(n)
+            });
             let Some(n) = found else {
                 t.gone = true;
+                t.missed.get_or_insert(now);
                 continue;
             };
             taken[n] = true;
             if n < fitting {
                 t.root.clear();
             } else if t.root.is_empty() {
-                t.root = t.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                t.root = found::name(t.itself());
             }
             t.now_in(&files[n], now);
         }
-        for t in self.files.iter_mut().filter(|t| t.skip && !t.gone) {
-            t.at_end();
+        for t in self.files.iter_mut().filter(|t| !t.gone) {
+            if std::mem::take(&mut t.anew) {
+                t.again();
+            }
+            if t.skip {
+                t.at_end();
+            }
         }
         let mut new = Vec::new();
         for (n, f) in files.iter().enumerate() {
-            // (a copy that was made while this one was still read: it has less in it than is known, also when this one is gone)
-            let copy = |t: &Place| t.copies.contains(&f.id) && f.len <= t.offset || !t.gone && t.copied_to(f);
             if taken[n] || followed(&self.files, f) {
                 continue;
             }
             let mut root = String::new();
             if n >= fitting {
                 // "a.log" became "a.log.2", and this "a.log.1" is newer: it had the name in between
-                let name = f.path.file_name().unwrap_or_default().to_string_lossy();
-                let after =
-                    |t: &&Place| !t.root.is_empty() && !t.gone && f.changed > t.changed && name.starts_with(&t.root);
-                match self.files.iter().find(after) {
-                    Some(t) => root = t.root.clone(),
+                match self.files.iter().find_map(|t| t.before(f, &ways)) {
+                    Some(name) => root = name,
                     None => continue,
                 }
             }
-            let young = f.len < ENOUGH && (0..YOUNG).contains(&(now - f.changed));
+            // (a copy that was made while this one was still read: it has less in it than is known, also when this one is gone)
+            let copy = |t: &Place| f.len <= t.offset && t.twins.iter().any(|c| c.is(f)) || !t.gone && t.copied_to(f);
             if let Some(t) = self.files.iter_mut().find(|t| copy(t)) {
-                if !t.copies.contains(&f.id) {
-                    t.copies.push(f.id.clone());
-                    t.copies.drain(..t.copies.len().saturating_sub(COPIES));
+                if t.gone {
+                    // (it is known for as long as the copy is there)
+                    t.missed = Some(now);
+                }
+                t.twins.retain(|c| c.id != f.id);
+                t.twins.extend(Copy::of(f));
+                t.twins.drain(..t.twins.len().saturating_sub(COPIES));
+                continue;
+            }
+            // one that was away: a disk, or a folder of another computer
+            if let Some(t) = back(&mut self.files, f) {
+                t.root = root;
+                t.now_in(f, now);
+                if std::mem::take(&mut t.anew) {
+                    t.again();
+                }
+                if t.skip {
+                    t.at_end();
                 }
                 continue;
             }
-            if young && self.files.iter().any(|t| !t.gone && t.sure()) {
+            let young = f.len < ENOUGH && (0..YOUNG).contains(&(now - f.changed));
+            if young
+                && self
+                    .files
+                    .iter()
+                    .any(|t| !t.gone && (t.sure() || t.offset > 0 && t.related(f)))
+            {
                 continue;
             }
             let mut t = Place::new(f, 0);
@@ -731,11 +876,12 @@ impl Places {
         // (the oldest first, as they were written)
         new.sort_by_key(|t| t.changed);
         self.files.extend(new);
-        for t in self.files.iter_mut().filter(|t| t.offset == 0 && t.head.0 < MARK) {
+        for t in self.files.iter_mut().filter(|t| !t.gone) {
             came |= t.begins();
         }
         self.started = true;
-        self.files.retain(|t| !t.gone || now - t.seen < REMEMBERED);
+        self.files
+            .retain(|t| !t.gone || now - t.missed.unwrap_or(t.seen) < REMEMBERED);
         // (where files come and go all day, those that were gone the longest are forgotten first)
         let mut gone: Vec<i64> = self.files.iter().filter(|t| t.gone).map(|t| t.seen).collect();
         if gone.len() > MOST {
@@ -750,10 +896,49 @@ impl Places {
         Ok(Look { came, more, links })
     }
 
+    /// Adds what else is in the folder, and in those the files of links are in. Gives how packed ones there were named anew.
+    fn search(&self, p: &Pattern, files: &mut Vec<Found>) -> Result<HashSet<String>, String> {
+        let mut known: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        let mut numbers: HashSet<String> = files.iter().map(|f| f.id.clone()).collect();
+        // (a link may lead to another file by now, and the one it led to is still where it was)
+        let real = files.iter().filter_map(|f| f.real.as_deref());
+        let itself = self.files.iter().map(Place::itself);
+        let mut folders: Vec<PathBuf> = real.chain(itself).filter_map(|f| Some(f.parent()?.into())).collect();
+        folders.sort();
+        folders.dedup();
+        folders.retain(|f| *f != p.folder);
+        let roots: HashSet<String> = self.files.iter().map(Place::first_name).collect();
+        let mut ways = HashSet::new();
+        for (i, folder) in std::iter::once(p.folder.clone()).chain(folders).enumerate() {
+            let p = Pattern { folder, name: None };
+            let wanted = |name: &str| {
+                if let Some((name, _)) = name.rsplit_once('.').filter(|_| packed(name)) {
+                    ways.extend(roots.iter().filter_map(|root| way(root, name)));
+                    return false;
+                }
+                // (in the other folders only what has to do with these files)
+                i == 0 || roots.iter().any(|root| root == name || turned(root, name).is_some())
+            };
+            let found = match p.list(wanted) {
+                Ok((found, _)) => found,
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => continue,
+            };
+            for f in found {
+                if !known.contains(&f.path) && !(cfg!(unix) && numbers.contains(&f.id)) {
+                    known.insert(f.path.clone());
+                    numbers.insert(f.id.clone());
+                    files.push(f);
+                }
+            }
+        }
+        Ok(ways)
+    }
+
     /// Everything from the beginning. Files that are gone are forgotten.
     pub fn again(&mut self) {
         self.files.retain(|t| !t.gone);
-        self.files.iter_mut().for_each(Place::again);
+        self.files.iter_mut().for_each(|t| t.anew = true);
         (self.written, self.failed, self.lost) = (0, 0, false);
     }
 
@@ -764,7 +949,7 @@ impl Places {
             return self.again();
         }
         self.started = false;
-        self.files.iter_mut().for_each(|t| t.skip = true);
+        self.files.iter_mut().for_each(|t| (t.skip, t.anew) = (true, false));
     }
 
     /// Those that are there.
@@ -779,7 +964,7 @@ impl Places {
         let (mut docs, mut note) = (Vec::new(), String::new());
         for f in files.iter().filter(|f| f.len > 0).take(5) {
             let mut head = Vec::new();
-            let read = File::open(&f.path).and_then(|x| x.take(64 << 10).read_to_end(&mut head));
+            let read = open(&f.path, &f.id).and_then(|x| x.take(64 << 10).read_to_end(&mut head));
             match read {
                 Err(e) => note = told(&e),
                 Ok(_) if head.len() >= HOLE && head[..HOLE] == [0; HOLE] => {
@@ -843,7 +1028,11 @@ mod tests {
 
     /// The numbers of the lines that are read now, as if nothing came for a while.
     fn take(all: &mut Places, p: &Pattern) -> Vec<usize> {
-        all.look(p, true, 1).unwrap();
+        take_at(all, p, 1)
+    }
+
+    fn take_at(all: &mut Places, p: &Pattern, now: i64) -> Vec<usize> {
+        all.look(p, true, now).unwrap();
         let mut got = Vec::new();
         for t in &mut all.files {
             t.still = Instant::now().checked_sub(QUIET);
@@ -1162,6 +1351,9 @@ mod tests {
             assert_eq!(take(&mut t, &p), all(0, 20));
             let token = t.files[0].token.clone();
             f.add("a.log", &lines(20, 25));
+            // (it is copied and emptied in the meantime: the copy has the lines that are there already)
+            fs::copy(f.0.join("a.log"), f.0.join("a.1.log")).unwrap();
+            File::create(f.0.join("a.log")).unwrap();
             f.add("b.log", &lines(40, 45));
             t.left = Some(1);
             let mut t = anew(&t);
@@ -1173,7 +1365,8 @@ mod tests {
             assert_eq!(got, if from_start { wanted } else { vec![] });
             f.add("a.log", &lines(25, 26));
             assert_eq!(take(&mut t, &p), [25]);
-            assert!(t.files.iter().any(|t| t.token == token) && t.left.is_none());
+            let copy = t.files.iter().find(|t| t.path.ends_with("a.1.log")).unwrap();
+            assert!(copy.token == token && t.left.is_none());
         }
     }
 
@@ -1189,15 +1382,213 @@ mod tests {
         let p = f.pattern("*.log");
         assert_eq!(take(&mut t, &p), all(0, 5));
         assert_eq!(t.look(&p, true, 1).unwrap().links, 0);
-        for (link, file, me, yes) in [
-            (0, 5, 7, true),
-            (7, 5, 7, true),
-            (5, 5, 7, true),
-            (6, 5, 7, false),
-            (6, 0, 0, false),
-        ] {
-            assert_eq!(trusts(link, file, me), yes, "{link} {file} {me}");
+    }
+
+    /// The link keeps its name, and the file it leads to gets another one: what was not read of it is beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_behind_a_link_gets_another_name() {
+        for name in ["pod.log", "*.log"] {
+            let (f, other, mut t) = (Folder::new(), Folder::new(), Places::default());
+            other.add("0.log", &lines(0, 15));
+            std::os::unix::fs::symlink(other.0.join("0.log"), f.0.join("pod.log")).unwrap();
+            let p = f.pattern(name);
+            assert_eq!(take(&mut t, &p), all(0, 15));
+            other.add("0.log", &lines(15, 20));
+            other.rename("0.log", "0.log.20270101-100000");
+            std::thread::sleep(Duration::from_millis(15));
+            other.add("0.log", &lines(20, 30));
+            // (not theirs, however it is called)
+            other.add("0.log-audit", &lines(70, 80));
+            other.add("1.log", &lines(80, 90));
+            assert_eq!(sorted(take(&mut t, &p)), all(15, 30), "{name}");
+            // and twice while nobody was looking
+            other.add("0.log", &lines(30, 35));
+            other.rename("0.log", "0.log.20270102-100000");
+            std::thread::sleep(Duration::from_millis(15));
+            other.add("0.log.20270103-100000", &lines(35, 45));
+            std::thread::sleep(Duration::from_millis(15));
+            other.add("0.log", &lines(45, 50));
+            let mut t = anew(&t);
+            assert_eq!(sorted(take(&mut t, &p)), all(30, 50), "{name}");
+            // a program that was started again writes into the next file, and the link leads there
+            fs::remove_file(f.0.join("pod.log")).unwrap();
+            other.add("0.log", &lines(50, 52));
+            other.add("2.log", &lines(52, 55));
+            std::os::unix::fs::symlink(other.0.join("2.log"), f.0.join("pod.log")).unwrap();
+            assert_eq!(sorted(take(&mut t, &p)), all(50, 55), "{name}");
+            assert_eq!(take(&mut anew(&t), &p), all(0, 0), "{name}");
         }
+    }
+
+    fn sorted(mut all: Vec<usize>) -> Vec<usize> {
+        all.sort_unstable();
+        all
+    }
+
+    #[test]
+    fn a_name_with_the_day_in_the_middle() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("app.log");
+        let wait = || std::thread::sleep(Duration::from_millis(15));
+        f.add("app.1.log", &lines(900, 910));
+        wait();
+        f.add("app.log", &lines(0, 10));
+        assert_eq!(take(&mut t, &p), all(0, 10));
+        f.add("app.log", &lines(10, 12));
+        f.rename("app.log", "app.2027-01-01.log");
+        wait();
+        f.add("app.2027-01-02.log", &lines(12, 20));
+        f.add("app.log-audit", &lines(70, 80));
+        f.add("app.2.log", &lines(80, 90));
+        wait();
+        f.add("app.log", &lines(20, 25));
+        assert_eq!(sorted(take(&mut anew(&t), &p)), all(10, 25));
+    }
+
+    /// The file that was read is packed already, and the one after it is not.
+    #[test]
+    fn what_came_after_a_file_that_is_packed() {
+        for (packed, next, other) in [
+            ("a.log.2.gz", "a.log.1", "a.1.log"),
+            ("a.2027-01-01.log.gz", "a.2027-01-02.log", "a.3.log"),
+        ] {
+            let (f, mut t) = (Folder::new(), Places::default());
+            let p = f.pattern("a.log");
+            f.add("a.log", &lines(0, 10));
+            t.look(&p, true, now()).unwrap();
+            take_at(&mut t, &p, now());
+            std::thread::sleep(Duration::from_millis(15));
+            fs::remove_file(f.0.join("a.log")).unwrap();
+            f.add(packed, "x");
+            f.add(next, &lines(10, 20));
+            f.add(other, &lines(80, 90));
+            f.add("a.log", &lines(20, 25));
+            assert_eq!(sorted(take_at(&mut anew(&t), &p, now())), all(10, 25), "{next}");
+        }
+    }
+
+    fn now() -> i64 {
+        crate::alerts::now()
+    }
+
+    /// The system gives the number of a file that was deleted to the next one that is made.
+    #[test]
+    fn a_new_file_with_the_number_of_a_copy() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("*.log");
+        f.add("a.log", &lines(0, 50));
+        take(&mut t, &p);
+        fs::copy(f.0.join("a.log"), f.0.join("a.1.log")).unwrap();
+        assert_eq!(take(&mut t, &p), all(0, 0));
+        assert_eq!(t.files[0].twins.len(), 1);
+        // (written into the same file, as nobody can ask for a number)
+        fs::write(f.0.join("a.1.log"), lines(60, 80)).unwrap();
+        assert_eq!(take(&mut anew(&t), &p), all(60, 80));
+        assert_eq!(take(&mut t, &p), all(60, 80));
+    }
+
+    const MINUTE: i64 = 60_000;
+    const DAY: i64 = 1440 * MINUTE;
+
+    #[test]
+    fn a_file_that_was_away_for_long() {
+        for name in ["a.log", "*.log"] {
+            let (f, mut t) = (Folder::new(), Places::default());
+            let p = f.pattern(name);
+            f.add("a.log", &lines(0, 20));
+            f.add("c.txt", &lines(0, 20));
+            assert_eq!(take(&mut t, &p), all(0, 20));
+            fs::remove_file(f.0.join("a.log")).unwrap();
+            assert_eq!(take_at(&mut t, &p, 2), all(0, 0));
+            // (after a start that comes a week later the disk may not be there yet)
+            let mut t = anew(&t);
+            assert_eq!(take_at(&mut t, &p, 9 * DAY), all(0, 0));
+            assert_eq!(take_at(&mut t, &p, 9 * DAY + 5 * MINUTE), all(0, 0));
+            // (another file with the same in it: a copy brought it back)
+            f.rename("c.txt", "a.log");
+            f.add("a.log", &lines(20, 22));
+            assert_eq!(take_at(&mut t, &p, 9 * DAY + 6 * MINUTE), all(20, 22), "{name}");
+            assert_eq!(t.files.len(), 1);
+        }
+    }
+
+    /// The file is gone, and its copy stays: it is no new one after a week either.
+    #[test]
+    fn a_copy_without_its_file() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("*.log");
+        f.add("a.log", &lines(0, 20));
+        take(&mut t, &p);
+        fs::copy(f.0.join("a.log"), f.0.join("keep.log")).unwrap();
+        take(&mut t, &p);
+        fs::remove_file(f.0.join("a.log")).unwrap();
+        for day in 1..20 {
+            assert_eq!(take_at(&mut t, &p, day * DAY), all(0, 0), "{day}");
+            t = anew(&t);
+        }
+    }
+
+    #[test]
+    fn files_with_very_little_in_them() {
+        let few = |from: usize, to: usize| (from..to).map(|n| format!("a b c {n}\n")).collect::<String>();
+        for name in ["a.log", ""] {
+            let (f, mut t) = (Folder::new(), Places::default());
+            let p = f.pattern(name);
+            f.add("a.log", &few(0, 3));
+            assert_eq!(take_at(&mut t, &p, now()), all(0, 3));
+            // an editor makes another file of it
+            fs::write(f.0.join("x"), few(0, 4)).unwrap();
+            f.rename("x", "a.log");
+            assert_eq!(take_at(&mut t, &p, now()), [3], "{name}");
+            // copied and emptied, with lines nobody has read so far
+            f.add("a.log", &few(4, 6));
+            fs::copy(f.0.join("a.log"), f.0.join("a.log.1")).unwrap();
+            fs::write(f.0.join("a.log"), few(6, 7)).unwrap();
+            let later = now() + YOUNG;
+            assert_eq!(sorted(take_at(&mut t, &p, later)), all(4, 7), "{name}");
+            assert_eq!(take_at(&mut anew(&t), &p, later), all(0, 0), "{name}");
+            // a copy that stays beside it
+            fs::copy(f.0.join("a.log"), f.0.join("a.log.2")).unwrap();
+            assert_eq!(take_at(&mut t, &p, later + YOUNG), all(0, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_shortened() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("a.log");
+        f.add("a.log", &lines(0, 40));
+        take(&mut t, &p);
+        let token = t.files[0].token.clone();
+        // its last line is taken away: the others have the names they had
+        fs::write(f.0.join("a.log"), lines(0, 39)).unwrap();
+        assert_eq!(take(&mut t, &p), all(0, 39));
+        assert_eq!(t.files[0].token, token);
+        // its beginning is, and something came since
+        fs::write(f.0.join("a.log"), lines(5, 42)).unwrap();
+        assert_eq!(take(&mut anew(&t), &p), all(39, 42));
+        assert_eq!(take(&mut t, &p), all(39, 42));
+        assert_ne!(t.files[0].token, token);
+    }
+
+    #[test]
+    fn names_a_program_makes() {
+        for (root, name, put) in [
+            ("a.log", "a.log.1", Some(".1")),
+            ("a.log", "a.log-20270101", Some("-20270101")),
+            ("a.log", "a.2027-01-01.log", Some("2027-01-01.")),
+            ("0.log", "0.log.20270101-101500", Some(".20270101-101500")),
+            ("a.log", "a.log-audit", None),
+            ("a.log", "a.log", None),
+            ("a.log", "b.log.1", None),
+            ("a.log", "a.log.old", None),
+            ("é.log", "é.1.log", Some("1.")),
+        ] {
+            assert_eq!(turned(root, name), put, "{name}");
+        }
+        assert_eq!(way("a.log", "a.log.9"), way("a.log", "a.log.10"));
+        assert_ne!(way("a.log", "a.log.1"), way("a.log", "a.1.log"));
     }
 
     #[test]

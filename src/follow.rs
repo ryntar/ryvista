@@ -6,6 +6,7 @@
 //! time, after a connection that broke or a program that was stopped, is there already.
 use std::{
     collections::{HashMap, HashSet},
+    fs::File,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -131,6 +132,8 @@ pub struct Follows {
     state: Option<PathBuf>,
     /// Only one writes it at a time.
     saving: Mutex<()>,
+    /// And only one program: two would each read every new file, and write over what the other one knows.
+    held: Mutex<Option<File>>,
     /// What people have to know about the list, when it could not be read.
     pub lost: Option<String>,
     kept: Mutex<Vec<Follow>>,
@@ -157,11 +160,31 @@ impl Follows {
     }
 
     fn of(path: Option<PathBuf>, state: Option<PathBuf>, kept: Vec<Follow>) -> Result<Self, String> {
-        let (mut places, lost) = match &state {
-            Some(state) => keep::read::<HashMap<String, Places>>(state)?,
-            None => Default::default(),
+        let all = Self {
+            path,
+            state,
+            kept: Mutex::new(kept),
+            ..Default::default()
         };
+        // (when another one has it: what it writes until it ends is read then)
+        all.claim()?;
+        Ok(all)
+    }
+
+    /// Reads how far the files were read, and keeps others away from it. False when another program has it.
+    fn claim(&self) -> Result<bool, String> {
+        let Some(state) = self.state.as_ref().filter(|_| self.any()) else {
+            return Ok(true);
+        };
+        if self.held.lock().unwrap().is_some() {
+            return Ok(true);
+        }
+        let Some(held) = keep::only(state)? else {
+            return Ok(false);
+        };
+        let (mut places, lost) = keep::read::<HashMap<String, Places>>(state)?;
         let lost = lost.is_some();
+        let kept = self.kept.lock().unwrap().clone();
         for f in &kept {
             let p = places.entry(f.key()).or_default();
             p.lost |= lost;
@@ -174,19 +197,14 @@ impl Follows {
             p.left.get_or_insert_with(now);
         }
         places.retain(|_, p| p.left.is_none_or(|t| now() - t < LEFT));
-        let all = Self {
-            path,
-            state,
-            kept: Mutex::new(kept),
-            places: Mutex::new(places),
-            ..Default::default()
-        };
+        *self.places.lock().unwrap() = places;
+        *self.held.lock().unwrap() = Some(held);
         // (told at the start, and not when the first line has come)
         if !keys.is_empty() {
-            all.dirty.store(true, Ordering::Relaxed);
-            all.save()?;
+            self.dirty.store(true, Ordering::Relaxed);
+            self.save()?;
         }
-        Ok(all)
+        Ok(true)
     }
 
     pub fn any(&self) -> bool {
@@ -285,12 +303,13 @@ impl Follows {
     pub fn save(&self) -> Result<(), String> {
         let Some(state) = &self.state else { return Ok(()) };
         let _one = self.saving.lock().unwrap();
-        if !self.dirty.swap(false, Ordering::Relaxed) {
+        if self.held.lock().unwrap().is_none() || !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
         // (the disk may be slow: the places are not held while it writes)
         let text = keep::text(&*self.places.lock().unwrap());
-        keep::put(state, &text).inspect_err(|_| self.dirty.store(true, Ordering::Relaxed))
+        text.and_then(|t| keep::put(state, &t))
+            .inspect_err(|_| self.dirty.store(true, Ordering::Relaxed))
     }
 
     fn put(&self, key: &str, places: &Places) {
@@ -298,13 +317,48 @@ impl Follows {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
+    /// Nothing is read for now.
+    fn stopped(&self, why: &str) {
+        let keys: Vec<String> = self.kept.lock().unwrap().iter().map(Follow::key).collect();
+        for key in keys {
+            self.status(&key, |s| s.error = why.into());
+        }
+    }
+
     fn status(&self, key: &str, f: impl FnOnce(&mut Status)) {
         f(self.now.lock().unwrap().entry(key.into()).or_default());
     }
 }
 
+/// Writes down what is known and lets others have it, when nobody follows files here any longer.
+struct Ends(Arc<App>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.follows.save() {
+            eprintln!("ryvista: {e}");
+        }
+        *self.0.follows.held.lock().unwrap() = None;
+    }
+}
+
 pub async fn run(app: Arc<App>) {
+    let _ends = Ends(app.clone());
     loop {
+        // (a new version may be started before the old one has ended)
+        let of = app.clone();
+        let why = match tried(move || of.follows.claim()).await {
+            Ok(true) => None,
+            Ok(false) => {
+                Some("Another Ryvista that runs on this computer reads these files, and writes down how far".into())
+            }
+            Err(e) => Some(e),
+        };
+        if let Some(why) = why {
+            app.follows.stopped(&why);
+            tokio::time::sleep(KEEP).await;
+            continue;
+        }
         let all = app.follows.begin();
         let mut tasks = JoinSet::new();
         for f in all {
@@ -326,7 +380,7 @@ pub async fn run(app: Arc<App>) {
 /// Writes down how far the files were read, without holding up anyone.
 async fn saved(app: &Arc<App>) -> Result<(), String> {
     let app = app.clone();
-    blocking(move || app.follows.save()).await
+    tried(move || app.follows.save()).await
 }
 
 /// Follows for ever.
@@ -407,7 +461,7 @@ async fn round(app: &Arc<App>, f: &Follow, key: &str, done: &mut Done) -> Result
             .and_then(|pattern| places.look(&pattern, from_start, now()));
         (places, r)
     });
-    let (mut places, looked) = looked.await;
+    let (mut places, looked) = looked.await?;
     let looked = looked?;
     app.follows
         .status(key, |s| (s.more, s.links) = (looked.more, looked.links));
@@ -461,7 +515,7 @@ async fn round(app: &Arc<App>, f: &Follow, key: &str, done: &mut Done) -> Result
                 let r = file.read();
                 (file, r)
             })
-            .await;
+            .await?;
             places.files[i] = file;
             let mut piece = match read {
                 Ok(Some(p)) => p,
@@ -522,10 +576,14 @@ async fn round(app: &Arc<App>, f: &Follow, key: &str, done: &mut Done) -> Result
     Ok(more)
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f)
-        .await
-        .expect("reading a file does not panic")
+/// (a mistake about one file is an error for those who asked, and not the end of the program)
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let mistake = |e| format!("Ryvista made a mistake with these files: {e}");
+    tokio::task::spawn_blocking(f).await.map_err(mistake)
+}
+
+async fn tried<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    blocking(f).await?
 }
 
 /// Makes the index when it is not there. One that is there learns the fields that say where a document is from: the database
@@ -614,13 +672,13 @@ async fn send(
         // (with the line in it: another line in the same place is another document)
         let id = |r: &lines::Record| format!("{token}-{:x}-{:x}", piece.from + r.start as u64, r.sum as u32);
         let whole = docs.iter().map(|r| (id(r), r.text(&from)));
-        let refused = bulk(db, auth, index, whole, room).await?;
+        let (refused, took) = bulk(db, auth, index, whole, room).await?;
         if refused.is_empty() {
             continue;
         }
         // what the database does not take as it is can be found as a line of text at least
-        let plain = refused.iter().map(|(i, _)| {
-            let r = &docs[*i];
+        let plain = refused.iter().map(|r| {
+            let r = &docs[r.at];
             let text = r.raw.clone().or_else(|| Some(r.doc.get("message")?.as_str()?.into()));
             let mut doc = Map::new();
             doc.insert("@timestamp".into(), r.at.clone().into());
@@ -628,26 +686,47 @@ async fn send(
             doc.insert("ryvista".into(), from.clone());
             (id(r), serde_json::to_vec(&doc).expect("plain data"))
         });
-        let lost = bulk(db, auth, index, plain, room).await?;
+        let (lost, more) = bulk(db, auth, index, plain, room).await?;
+        // a line is given up when something is wrong with it. When the database takes none, it is not the line: the index is
+        // closed, or a name has no index to write into. Then it waits, and goes on here
+        if let Some(r) = lost.iter().find(|r| !r.itself && !took && !more) {
+            return Err(Error::new(StatusCode::BAD_GATEWAY, &r.why));
+        }
         sent.failed += lost.len() as u64;
         sent.plain += (refused.len() - lost.len()) as u64;
-        for (_, why) in refused {
-            if sent.reasons.len() < REASONS && !sent.reasons.contains(&why) {
-                sent.reasons.push(why);
+        for r in refused {
+            if sent.reasons.len() < REASONS && !sent.reasons.contains(&r.why) {
+                sent.reasons.push(r.why);
             }
         }
     }
     Ok(sent)
 }
 
-/// Writes documents that are not there yet. Gives those the database will never take, and why.
+/// A document the database did not take.
+struct Refused {
+    at: usize,
+    why: String,
+    /// The database says that the document is what is wrong.
+    itself: bool,
+}
+
+/// What can be wrong with a document, in the words of the database.
+const ITS_OWN: [&str; 4] = [
+    "document_parsing_exception",
+    "mapper_parsing_exception",
+    "strict_dynamic_mapping_exception",
+    "timestamp_error",
+];
+
+/// Writes documents that are not there yet. Gives those the database did not take, and whether it took another one, or had it.
 async fn bulk(
     db: &Db,
     auth: Option<&HeaderValue>,
     index: &str,
     docs: impl Iterator<Item = (String, Vec<u8>)>,
     room: &mut usize,
-) -> Result<Vec<(usize, String)>, Error> {
+) -> Result<(Vec<Refused>, bool), Error> {
     let (mut body, mut ends) = (Vec::new(), vec![0]);
     for (id, doc) in docs {
         serde_json::to_writer(&mut body, &json!({"create": {"_id": id}})).expect("plain data");
@@ -656,7 +735,7 @@ async fn bulk(
         body.push(b'\n');
         ends.push(body.len());
     }
-    let (mut refused, mut first) = (Vec::new(), 0);
+    let (mut refused, mut took, mut first) = (Vec::new(), false, 0);
     while first + 1 < ends.len() {
         // as many as there is room for, and one at least
         let fit = ends[first + 1..]
@@ -666,28 +745,30 @@ async fn bulk(
         let last = first + fit.max(1);
         let part = &body[ends[first]..ends[last]];
         match part_of_bulk(db, auth, index, part.to_vec()).await {
-            Ok(r) => refused.extend(r.into_iter().map(|(i, why)| (first + i, why))),
+            Ok(r) => {
+                took |= r.len() < last - first;
+                refused.extend(r.into_iter().map(|r| Refused { at: first + r.at, ..r }));
+            }
             Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE && last - first > 1 => {
                 *room = part.len() / 2;
                 continue;
             }
             Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE => {
-                refused.push((first, "It is longer than what the database takes at once".into()));
+                refused.push(Refused {
+                    at: first,
+                    why: "It is longer than what the database takes at once".into(),
+                    itself: true,
+                });
             }
             Err(e) => return Err(e),
         }
         first = last;
     }
-    Ok(refused)
+    Ok((refused, took))
 }
 
-async fn part_of_bulk(
-    db: &Db,
-    auth: Option<&HeaderValue>,
-    index: &str,
-    body: Vec<u8>,
-) -> Result<Vec<(usize, String)>, Error> {
-    let filter = "errors,items.*.status,items.*.error.reason,items.*.error.caused_by.reason";
+async fn part_of_bulk(db: &Db, auth: Option<&HeaderValue>, index: &str, body: Vec<u8>) -> Result<Vec<Refused>, Error> {
+    let filter = "errors,items.*.status,items.*.error.type,items.*.error.reason,items.*.error.caused_by.reason";
     let answer = db
         .write(
             auth,
@@ -703,13 +784,17 @@ async fn part_of_bulk(
         return Ok(Vec::new());
     }
     let mut refused = Vec::new();
-    for (i, item) in answer["items"].as_array().into_iter().flatten().enumerate() {
+    for (at, item) in answer["items"].as_array().into_iter().flatten().enumerate() {
         let item = &item["create"];
         match item["status"].as_u64() {
             // (409: it is there already)
             Some(200..=299 | 409) => {}
             // (without what stands in the line: everyone who sees the list of files sees this)
-            Some(400) => refused.push((i, crate::load::why_not_only(&item["error"]))),
+            Some(400) => refused.push(Refused {
+                at,
+                why: crate::load::why_not_only(&item["error"]),
+                itself: ITS_OWN.iter().any(|t| item["error"]["type"] == *t),
+            }),
             _ => return Err(bad(crate::load::why_not_only(&item["error"]))),
         }
     }
@@ -731,7 +816,7 @@ pub async fn list(State(app): Shared, headers: HeaderMap) -> Json<Value> {
         files.sort_by_key(|t| (t.said().is_empty(), std::cmp::Reverse(t.left())));
         let files: Vec<Value> = files[..files.len().min(SHOWN)]
             .iter()
-            .map(|t| json!({"path": t.path, "size": t.len, "left": t.left(), "note": t.said()}))
+            .map(|t| json!({"path": t.path.to_string_lossy(), "size": t.len, "left": t.left(), "note": t.said()}))
             .collect();
         let status = now.get(&key).cloned().unwrap_or_default();
         json!({"follow": f, "status": status, "files": files, "count": there().count(),
@@ -783,7 +868,7 @@ pub async fn put(State(app): Shared, Body(p): Body<Put>) -> Reply {
     app.follows.changeable()?;
     f.path = f.path.trim().into();
     f.index = f.index.trim().into();
-    let f = blocking(move || f.check().map(|_| f)).await?;
+    let f = tried(move || f.check().map(|_| f)).await?;
     if f.on && !app.db(&f.db)?.manage {
         let text = "Changes are switched off for this database";
         return Err(Error::new(StatusCode::FORBIDDEN, text));
@@ -868,7 +953,7 @@ pub async fn look(State(app): Shared, Body(l): Body<Look>) -> Reply {
     if app.own.is_none() {
         return Err(Error::new(StatusCode::NOT_FOUND, "There is nothing here"));
     }
-    Ok(Json(blocking(move || looked(&l.path)).await?))
+    Ok(Json(tried(move || looked(&l.path)).await?))
 }
 
 fn looked(text: &str) -> Result<Value, String> {

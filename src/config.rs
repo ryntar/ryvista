@@ -418,6 +418,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "to follow files, write state = \"a file\" at the top: Ryvista keeps there how far it has read".into(),
         );
     }
+    if file
+        .state
+        .as_ref()
+        .is_some_and(|s| s.extension().is_some_and(|e| e == "alerts"))
+    {
+        return Err(
+            "state: take a name that does not end in .alerts, as what the alerts have told is kept there".into(),
+        );
+    }
     Ok(Args::Run(Config {
         follows,
         state: file.state,

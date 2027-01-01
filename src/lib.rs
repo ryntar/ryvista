@@ -7,6 +7,7 @@ pub mod console;
 pub mod db;
 pub mod follow;
 mod formula;
+mod found;
 mod keep;
 mod kql;
 mod lines;
@@ -123,10 +124,8 @@ pub async fn serve(
         _ = follow::run(follow) => unreachable!("files are followed for ever"),
     }
     kept.close();
-    for e in [kept.follows.save(), kept.alerts.save()]
-        .into_iter()
-        .filter_map(Result::err)
-    {
+    // (and how far the files were read was written when they were followed no longer)
+    if let Err(e) = kept.alerts.save() {
         eprintln!("ryvista: {e}");
     }
     Ok(())
