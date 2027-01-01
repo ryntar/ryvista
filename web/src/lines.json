@@ -8,5 +8,6 @@
   {"text": "time=\"2027-01-01T10:00:00Z\" level=warning msg=\"slow\"\nts=2027-01-01T10:00:01Z level=\"error\" msg=x\n",
    "docs": [{"@timestamp": "2027-01-01T10:00:00.000Z", "level": "warn", "message": "time=\"2027-01-01T10:00:00Z\" level=warning msg=\"slow\""}, {"@timestamp": "2027-01-01T10:00:01.000Z", "level": "error", "message": "ts=2027-01-01T10:00:01Z level=\"error\" msg=x"}]},
   {"text": "\u001b[2m2027-01-01T10:00:00.5Z\u001b[0m \u001b[32m INFO\u001b[0m started\n1767323472.25 DEBUG_x and INFORMATION\n1767323472250 PANIC\n",
-   "docs": [{"@timestamp": "2027-01-01T10:00:00.500Z", "level": "info", "message": "2027-01-01T10:00:00.5Z  INFO started"}, {"@timestamp": "2026-01-02T03:11:12.250Z", "message": "1767323472.25 DEBUG_x and INFORMATION"}, {"@timestamp": "2026-01-02T03:11:12.250Z", "level": "fatal", "message": "1767323472250 PANIC"}]}
+   "docs": [{"@timestamp": "2027-01-01T10:00:00.500Z", "level": "info", "message": "2027-01-01T10:00:00.5Z  INFO started"}, {"@timestamp": "2026-01-02T03:11:12.250Z", "message": "1767323472.25 DEBUG_x and INFORMATION"}, {"@timestamp": "2026-01-02T03:11:12.250Z", "level": "fatal", "message": "1767323472250 PANIC"}]},
+  {"text": "0001-01-01T00:00:00Z never\n", "docs": [{"@timestamp": "0001-01-01T00:00:00.000Z", "message": "0001-01-01T00:00:00Z never"}]}
 ]

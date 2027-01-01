@@ -320,7 +320,14 @@ impl Action {
                 }
                 let rights = match rights {
                     Rights::Read => json!(["read", "view_index_metadata"]),
-                    Rights::Write => json!(["read", "view_index_metadata", "write", "create_index", "auto_configure"]),
+                    Rights::Write => json!([
+                        "read",
+                        "view_index_metadata",
+                        "write",
+                        "create_index",
+                        "auto_configure",
+                        "maintenance"
+                    ]),
                     Rights::All => json!(["all"]),
                 };
                 let body = json!({"cluster": ["monitor"], "indices": [{"names": indices, "privileges": rights}]});

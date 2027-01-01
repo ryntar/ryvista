@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks'
 import { api, scope, type Top } from './api.ts'
 import type { Change } from './ask.tsx'
-import type { Field } from './fields.ts'
+import { valueOf, type Field } from './fields.ts'
 import { isNumber } from './panels.ts'
 import { Popover } from './pickers.tsx'
 import { beginning } from './suggest.ts'
@@ -75,7 +75,7 @@ function Options({ view, field, time, now, onSet }: { view: View; field: Field; 
     onSet(!next.length ? null : next.length === 1 ? { op: 'is', field: at, value: next[0]! } : { op: 'one_of', field: at, values: next })
   }
   const found = (top?.aggregations?.values?.buckets ?? []).map(b => ({
-    value: field.type === 'boolean' ? b.key_as_string === 'true' : typeof b.key === 'bigint' ? String(b.key) : b.key as Value, name: String(b.key_as_string ?? b.key), n: b.doc_count,
+    value: valueOf(field, b), name: String(b.key_as_string ?? b.key), n: b.doc_count,
   }))
   // (what was chosen stays in the list, also when nothing of it is left)
   const gone = text ? [] : chosen.filter(v => !found.some(f => f.value === v)).map(v => ({ value: v, name: String(v), n: 0 }))

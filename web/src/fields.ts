@@ -7,11 +7,20 @@ export type Field = {
   /** The field to ask for its most frequent values: itself, or the keyword beside a text. */
   exact: string | null
   nanos: boolean
+  /** A whole number in some of the indices, and one with a fraction in others. */
+  uneven?: true
 }
 
 type Caps = { fields?: Record<string, Record<string, { type: string; aggregatable: boolean; metadata_field?: boolean }>> }
 
-const DATES = new Set(['date', 'date_nanos'])
+/** Types that are asked, measured and put in order alike, by the name of the one that stands for all. */
+const FAMILIES: [string, Set<string>][] = [
+  ['date', new Set(['date', 'date_nanos'])],
+  ['long', new Set(['long', 'integer', 'short', 'byte'])],
+  ['double', new Set(['long', 'integer', 'short', 'byte', 'unsigned_long', 'double', 'float', 'half_float', 'scaled_float'])],
+  ['keyword', new Set(['keyword', 'constant_keyword', 'wildcard'])],
+  ['text', new Set(['text', 'match_only_text'])],
+]
 
 export function readFields(caps: Caps): Field[] {
   const all = caps.fields ?? {}
@@ -22,12 +31,12 @@ export function readFields(caps: Caps): Field[] {
     const parent = name.includes('.') ? all[name.slice(0, name.lastIndexOf('.'))] : undefined
     // (message.keyword belongs to message)
     if (parent && !Object.values(parent).some(t => t.type === 'object' || t.type === 'nested')) continue
-    const dates = kinds.every(t => DATES.has(t.type))
-    const type = dates ? 'date' : kinds.length > 1 ? 'mixed' : kinds[0]!.type
-    const aggregatable = kinds.every(t => t.aggregatable) && (dates || kinds.length === 1)
+    const family = FAMILIES.find(([, all]) => kinds.every(t => all.has(t.type)))?.[0]
+    const type = family === 'date' ? family : kinds.length === 1 ? kinds[0]!.type : family ?? 'mixed'
+    const aggregatable = kinds.every(t => t.aggregatable) && type !== 'mixed'
     const beside = Object.values(all[`${name}.keyword`] ?? {})
     const exact = aggregatable ? name : beside.length && beside.every(t => t.aggregatable) ? `${name}.keyword` : null
-    out.push({ name, type, exact, nanos: kinds.some(t => t.type === 'date_nanos') })
+    out.push({ name, type, exact, nanos: kinds.some(t => t.type === 'date_nanos'), ...(kinds.length > 1 && type === 'double' && { uneven: true as const }) })
   }
   return out.sort((a, b) => (a.name < b.name ? -1 : 1))
 }
@@ -36,8 +45,12 @@ export function readFields(caps: Caps): Field[] {
 export function sortOf(fields: Field[], name: string): Sort | undefined {
   const f = fields.find(x => x.name === name)
   if (!f?.exact) return undefined
-  return { field: f.exact, type: f.exact === f.name ? f.type : 'keyword', ...(f.nanos && { nanos: true }) }
+  return { field: f.exact, type: f.exact === f.name ? f.type : 'keyword', ...(f.nanos && { nanos: true }), ...(f.uneven && { uneven: true }) }
 }
+
+/** A value of a field, as the database counted it, for a filter: a boolean comes as 1 with "true" beside it, and a long number has to stay whole. */
+export const valueOf = (field: Field | undefined, b: { key?: unknown; key_as_string?: string }): string | number | boolean =>
+  (field?.type === 'boolean' ? b.key_as_string === 'true' : typeof b.key === 'bigint' ? String(b.key) : (b.key ?? '') as string | number)
 
 const TIMES = ['@timestamp', 'timestamp', 'time', 'date', 'datetime', 'created_at', 'createdAt', 'created']
 
@@ -77,12 +90,12 @@ export function valuesOf(source: unknown, name: string): unknown[] {
   return out
 }
 
-/** A document as a list of fields with their values. */
-export function flatten(source: unknown, prefix = '', out = new Map<string, unknown[]>()): Map<string, unknown[]> {
-  if (Array.isArray(source)) for (const s of source) flatten(s, prefix, out)
+/** A document as a list of fields with their values. `most`: so many fields, and values of a list, where the rest would not be shown. */
+export function flatten(source: unknown, most = Infinity, prefix = '', out = new Map<string, unknown[]>()): Map<string, unknown[]> {
+  if (Array.isArray(source)) for (const s of source.length > most ? source.slice(0, most) : source) flatten(s, most, prefix, out)
   else if (source !== null && typeof source === 'object') {
-    for (const [k, v] of Object.entries(source as Source)) flatten(v, prefix ? `${prefix}.${k}` : k, out)
-  } else if (prefix) out.set(prefix, [...(out.get(prefix) ?? []), source])
+    for (const k in source) { if (out.size >= most) break; flatten((source as Source)[k], most, prefix ? `${prefix}.${k}` : k, out) }
+  } else if (prefix) { const all = out.get(prefix); if (all) all.push(source); else out.set(prefix, [source]) }
   return out
 }
 

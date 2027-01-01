@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
-import { dateOf, namesOf, ready, records, shapeOf, textOf, typeOf, typesOf, type Doc, type Shape } from './load.ts'
+import { dateOf, encodingOf, namesOf, ready, records, shapeOf, textOf, typeOf, typesOf, type Doc, type Shape } from './load.ts'
 
 async function* cut(text: string, size: number) { for (let i = 0; i < text.length; i += size) yield text.slice(i, i + size) }
 /** The same whatever the pieces are the file comes in. */
@@ -74,6 +74,51 @@ test('types', () => {
   assert.deepEqual(typesOf([{ a: '1' }, { a: 'x', b: '2027-01-01' }]), [['a', 'keyword'], ['b', 'date']])
   assert.deepEqual(ready({ n: ' +5', d: '2027-01-01', left: 1, k: 'x' }, new Map([['n', 'long'], ['d', 'date'], ['left', '']])), { n: 5, d: '2027-01-01T00:00:00.000Z', k: 'x' })
   assert.deepEqual(ready({ n: '9007199254740993', m: 'none', f: '1.50', b: 'true', v: '1.50' }, new Map([['n', 'long'], ['m', 'long'], ['f', 'double'], ['b', 'boolean'], ['v', 'keyword']])), { n: 9007199254740993n, m: 'none', f: 1.5, b: true, v: '1.50' })
+})
+
+test('long numbers stay whole', () => {
+  const ids = ['7234567890123456789', '9223372036854775807']
+  assert.equal(typeOf('trace', ids), 'long')
+  assert.equal(typeOf('trace', ids.map(BigInt)), 'long')
+  assert.deepEqual(ready({ a: ids[0], b: '-9223372036854775808', c: '9223372036854775808' }, new Map([['a', 'long'], ['b', 'long'], ['c', 'long']])), { a: 7234567890123456789n, b: -9223372036854775808n, c: '9223372036854775808' })
+  for (const more of ['9223372036854775808', '12345678901234567890123', 12345678901234567890n]) assert.equal(typeOf('trace', [ids[0], more]), 'keyword', String(more))
+  assert.equal(typeOf('size', ['12345678901234567890123', '1.5']), 'double')
+  assert.equal(typeOf('size', [1e30, 1]), 'double')
+})
+
+test('what only looks like an address', () => {
+  for (const no of ['10:11:12', 'aa:bb:cc:dd:ee:ff', '1:2', '::1::', '12345::', '1:2:3:4:5:6:7:8:9', '1.2.3']) assert.equal(typeOf('x', [no]), 'keyword', no)
+  for (const yes of ['::', '::1', 'fe80::1', '2001:db8:0:0:0:0:2:1', '::ffff:1.2.3.4', '10.0.0.1']) assert.equal(typeOf('x', [yes]), 'ip', yes)
+})
+
+test('a quote nobody closed is told', async () => {
+  const csv: Shape = { kind: 'csv', separator: ',', head: true }
+  assert.deepEqual(await read('a,b\n1,"x\ny"\n2,"z\n3,q\n4,r\n', csv), [{ a: '1', b: 'x\ny' }, { bad: 'The quote in line 4 is never closed. Nothing from there on was read.' }])
+  await assert.rejects(read(`a,b\n1,"x\n${'3,q\n'.repeat(300_000)}`, csv), /quote in line 2 is not closed/)
+})
+
+test('years before 100', () => {
+  assert.equal(dateOf('0001-01-01T00:00:00Z'), '0001-01-01T00:00:00.000Z')
+  assert.equal(dateOf('0099-12-31'), '0099-12-31T00:00:00.000Z')
+  assert.equal(new Date(dateOf('0070-02-28 10:00')!).getFullYear(), 70)
+  assert.equal(dateOf('2028-02-29'), '2028-02-29T00:00:00.000Z')
+  assert.equal(dateOf('0099-02-29'), null)
+})
+
+test('letters of other times', async () => {
+  const cyrillic = Uint8Array.from('\xCF\xF0\xE8\xE2\xE5\xF2, \xEC\xE8\xF0\n', c => c.charCodeAt(0))
+  const all = async (parts: BlobPart[], name = 'a.log') => {
+    const file = new Blob(parts)
+    const encoding = await encodingOf(file, name)
+    let text = ''
+    for await (const p of textOf(file, name, undefined, encoding)) text += p
+    return [encoding, text]
+  }
+  assert.deepEqual(await all([cyrillic]), ['windows-1251', 'Привет, мир\n'])
+  assert.deepEqual(await all([gzipSync(cyrillic)], 'a.gz'), ['windows-1251', 'Привет, мир\n'])
+  assert.deepEqual(await all([Uint8Array.from('caf\xE9 \xE0 No\xEBl\n', c => c.charCodeAt(0))]), ['windows-1252', 'café à Noël\n'])
+  assert.deepEqual(await all([Uint8Array.from([0xFF, 0xFE, 0x3F, 0x04, 0x0A, 0])]), ['utf-16le', 'п\n'])
+  assert.deepEqual(await all(['при', 'вет ✓'.repeat(200_000)]), ['utf-8', 'при' + 'вет ✓'.repeat(200_000)])
 })
 
 test('a packed file', async () => {

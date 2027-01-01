@@ -36,11 +36,16 @@ function csv(separator: string, lines: string[]): Shape {
 
 // ---- reading it, piece by piece
 
+/** The longest value of a table. A quote that nobody closed would take the rest of the file. */
+const CELL = 1 << 20
+
 /** Rows of a table with quotes, over the ends of the pieces it comes in. */
 export class Csv {
   private row: string[] = []
   private cell = ''
   private state: 'plain' | 'quoted' | 'after' = 'plain'
+  private line = 1
+  private from = 0
   private readonly separator: string
   constructor(separator: string) { this.separator = separator }
 
@@ -50,16 +55,22 @@ export class Csv {
       if (this.state === 'quoted') {
         if (c === '"') { this.state = 'after'; continue }
         const end = text.indexOf('"', i)
-        this.cell += text.slice(i, end < 0 ? undefined : end)
+        const part = text.slice(i, end < 0 ? undefined : end)
+        for (let n = part.indexOf('\n'); n >= 0; n = part.indexOf('\n', n + 1)) this.line++
+        this.cell += part
+        if (this.cell.length > CELL) throw new Error(`The quote in line ${this.from} is not closed within a million letters. Nothing from there on was read.`)
         i = (end < 0 ? text.length : end) - 1
       } else if (c === '"' && (this.state === 'after' || this.cell === '')) {
-        if (this.state === 'after') this.cell += '"'
+        if (this.state === 'after') this.cell += '"'; else this.from = this.line
         this.state = 'quoted'
       } else if (c === this.separator) { this.row.push(this.cell); this.cell = ''; this.state = 'plain' }
-      else if (c === '\n') yield* this.end()
+      else if (c === '\n') { yield* this.end(); this.line++ }
       else { this.cell += c; this.state = 'plain' }
     }
   }
+
+  /** The line of a quote that is not closed so far. */
+  get open() { return this.state === 'quoted' ? this.from : 0 }
 
   * end(): Generator<string[]> {
     const last = this.state === 'after' || !this.cell.endsWith('\r') ? this.cell : this.cell.slice(0, -1)
@@ -125,7 +136,8 @@ export async function* records(pieces: AsyncIterable<string>, shape: Shape): Asy
       }
     }
     for await (const p of pieces) yield* read(rows.take(begin(p)))
-    yield* read(rows.end())
+    if (rows.open) yield { bad: `The quote in line ${rows.open} is never closed. Nothing from there on was read.` }
+    else yield* read(rows.end())
     return
   }
   if (shape.kind === 'array') {
@@ -219,7 +231,9 @@ function stampOf(line: string): string | null {
 }
 
 const local = (y: number, mo: number, d: number, h: number, mi: number, s: number, ms: number, rest: string) => {
-  const at = new Date(y, mo - 1, d, h, mi, s, ms)
+  // (a year below 100 would be taken for one of the 20th century)
+  const at = new Date(2000, 0, 1, h, mi, s, ms)
+  at.setFullYear(y, mo - 1, d)
   return at.getMonth() === mo - 1 && at.getDate() === d && h < 24 && mi < 60 && s < 61 ? at.toISOString().replace('Z', `${rest}Z`) : null
 }
 
@@ -231,7 +245,9 @@ export function dateOf(text: string): string | null {
     const ms = Number(part.padEnd(3, '0').slice(0, 3))
     const rest = part.slice(3)
     if (!zone) return local(y, mo, d, h, mi, s, ms, rest)
-    const at = new Date(Date.UTC(y, mo - 1, d, h, mi, s, ms))
+    const at = new Date(Date.UTC(2000, 0, 1))
+    at.setUTCFullYear(y, mo - 1, d)
+    at.setUTCHours(h, mi, s, ms)
     if (at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d || h > 23 || mi > 59) return null
     const off = /^([+-])(\d\d):?(\d\d)?$/.exec(zone)
     const shift = off ? (off[1] === '-' ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3] ?? 0)) * 60_000 : 0
@@ -256,7 +272,21 @@ export function dateOf(text: string): string | null {
   return /^\d{13}$/.test(t) ? new Date(Number(t)).toISOString() : null
 }
 
-const IP = /^(\d{1,3}\.){3}\d{1,3}$|^[\da-f]{0,4}(:[\da-f]{0,4}){2,7}$/i
+/** (`10:11:12` and the number of a network card look nearly like an address) */
+function isIp(s: string): boolean {
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(s)) return s.split('.').every(p => Number(p) < 256)
+  if (!/^[\da-f.]*:[\da-f:.]*$/i.test(s)) return false
+  try { return !!new URL(`http://[${s}]`) } catch { return false }
+}
+
+/** A whole number the database can keep, to its last digit; or nothing. */
+function whole(text: string): number | bigint | null {
+  const t = text.trim()
+  if (!/^[+-]?\d{1,19}$/.test(t)) return null
+  const n = BigInt(t.replace(/^\+/, ''))
+  if (BigInt.asIntN(64, n) !== n) return null
+  return Number.isSafeInteger(Number(n)) ? Number(n) : n
+}
 const TIMELY = /(^|[_@.])(time|date|timestamp|ts|at|when|created|updated)([_.]|$)|time$|date$/i
 
 /** What the values of a field are, looked at all together. */
@@ -272,8 +302,12 @@ export function typeOf(name: string, values: unknown[]): Type | null {
   const digits = every(isNumber)
   if (every(s => dateOf(s) !== null) && (!digits || TIMELY.test(name))) return 'date'
   // (numbers that begin with 0 are numbers of houses, phones and the like)
-  if (digits && !texts.some(s => /^[+-]?0\d/.test(s))) return every(s => /^[+-]?\d{1,18}$/.test(s.trim())) ? 'long' : 'double'
-  if (every(s => IP.test(s) && s.split('.').every(p => p.includes(':') || Number(p) < 256))) return 'ip'
+  if (digits && !texts.some(s => /^[+-]?0\d/.test(s))) {
+    if (every(s => whole(s) !== null)) return 'long'
+    // (the name of something in more digits than a number can have: a double would lose the last ones)
+    return all.every(v => typeof v !== 'number' && /^\s*[+-]?\d+\s*$/.test(String(v))) ? 'keyword' : 'double'
+  }
+  if (every(isIp)) return 'ip'
   const long = texts.reduce((n, s) => n + s.length, 0) / texts.length
   return long > 60 || /^(message|msg|text|body|description|comment|title|content)$/i.test(name) || texts.some(s => s.length > 250) ? 'text' : 'keyword'
 }
@@ -292,7 +326,7 @@ export function ready(doc: Doc, types: Map<string, Type | ''>): Doc {
     const type = types.get(k)
     if (type === '') continue
     const one = (x: unknown): unknown => {
-      if (typeof x === 'string' && type === 'long' && /^\s*[+-]?\d{1,18}\s*$/.test(x)) return Number.isSafeInteger(Number(x)) ? Number(x) : BigInt(x.trim().replace(/^\+/, ''))
+      if (typeof x === 'string' && type === 'long') return whole(x) ?? x
       if (typeof x === 'string' && type === 'double' && isNumber(x)) return Number(x)
       if (typeof x === 'string' && type === 'boolean' && /^(true|false)$/.test(x)) return x === 'true'
       if (type === 'date' && (typeof x === 'string' || typeof x === 'number')) return dateOf(String(x)) ?? x
@@ -303,13 +337,44 @@ export function ready(doc: Doc, types: Map<string, Type | ''>): Doc {
   return out
 }
 
-/** The text of a file, also of one that was packed with gzip. */
-export async function* textOf(file: Blob, name: string, onBytes: (n: number) => void = () => {}): AsyncGenerator<string> {
+/** How the letters of a file may be written. */
+export const ENCODINGS: [string, string][] = [['utf-8', 'UTF-8'], ['utf-16le', 'UTF-16'], ['utf-16be', 'UTF-16, big end first'], ['windows-1251', 'Windows Cyrillic'], ['koi8-r', 'KOI8-R'], ['ibm866', 'DOS Cyrillic'], ['windows-1252', 'Windows Western'], ['windows-1250', 'Windows Central European'], ['windows-1254', 'Windows Turkish'], ['gb18030', 'Chinese, simplified'], ['big5', 'Chinese, traditional'], ['shift_jis', 'Japanese'], ['euc-kr', 'Korean']]
+/** What stands for a letter that could not be read. */
+export const UNREAD = '\uFFFD'
+
+/** Finds out from the beginning how the letters are written. What is no UTF-8 is a guess, for someone to look at. */
+export async function encodingOf(file: Blob, name: string): Promise<string> {
+  const utf8 = new TextDecoder('utf-8', { fatal: true })
+  let read = 0
+  let is = 'utf-8'
+  const high: number[] = []
+  for await (const p of pieces(bytesOf(file, name, () => {}))) {
+    if (!read && p[0] === 0xFF && p[1] === 0xFE) return 'utf-16le'
+    if (!read && p[0] === 0xFE && p[1] === 0xFF) return 'utf-16be'
+    try { if (is) utf8.decode(p, { stream: true }) } catch { is = '' }
+    for (let i = 0; i < p.length; i++) if (p[i]! > 127) high.push(read + i)
+    read += p.length
+    if (read >= 512 << 10) break
+  }
+  if (is) return is
+  // (of the languages in Latin letters few have two of their own beside each other. In the others nearly all are)
+  const beside = high.filter((at, i) => high[i - 1] === at - 1).length
+  return beside > high.length / 2 ? 'windows-1251' : 'windows-1252'
+}
+
+/** The bytes of a file, unpacked. `onBytes`: how many of the file itself were read. */
+function bytesOf(file: Blob, name: string, onBytes: (n: number) => void): ReadableStream<Uint8Array<ArrayBuffer>> {
   let read = 0
   const counted = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({ transform(piece, out) { read += piece.length; onBytes(read); out.enqueue(piece) } })
   const bytes = file.stream().pipeThrough(counted)
-  const text = (/\.gz$/i.test(name) ? bytes.pipeThrough(new DecompressionStream('gzip')) : bytes).pipeThrough(new TextDecoderStream())
-  const reader = text.getReader()
+  return /\.gz$/i.test(name) ? bytes.pipeThrough(new DecompressionStream('gzip')) : bytes
+}
+
+/** The text of a file, also of one that was packed with gzip. */
+export const textOf = (file: Blob, name: string, onBytes: (n: number) => void = () => {}, encoding = 'utf-8') => pieces(bytesOf(file, name, onBytes).pipeThrough(new TextDecoderStream(encoding)))
+
+async function* pieces<T>(stream: ReadableStream<T>): AsyncGenerator<T> {
+  const reader = stream.getReader()
   try {
     for (;;) {
       const { done, value } = await reader.read()

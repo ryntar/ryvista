@@ -96,6 +96,11 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
             {"create": {"error": {"reason": "[1:7] failed to parse field [n]", "caused_by": {"reason": "no number"}}}},
         ]}))
         .into_response(),
+        "/closed/_bulk" | "/broken/_bulk" => {
+            axum::Json(json!({"errors": false, "items": [{"create": {}}]})).into_response()
+        }
+        "/closed/_refresh" => StatusCode::FORBIDDEN.into_response(),
+        "/broken/_refresh" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         p if p.ends_with("/_bulk") => bulk(&db, &body),
         p if m == Method::GET && p.ends_with("/_mapping") => StatusCode::NOT_FOUND.into_response(),
         "/ringing/_search" => axum::Json(json!({"hits": {"total": {"value": 132}}})).into_response(),
@@ -1172,6 +1177,12 @@ async fn a_file_only_adds_documents() {
     let lines = "{\"create\":{}}\n{\"n\":1}\n{\"create\":{}}\n{\"n\":\"x\"}\n";
     let wanted = [("POST /filled/_bulk", lines), ("POST /filled/_refresh", "")];
     assert_eq!(asked, wanted.map(|(p, b)| (p.to_string(), b.to_string())));
+    // what is written is written, also where the database does not show it at once
+    for (index, note) in [("closed", false), ("broken", true)] {
+        let (status, told) = ask(&c, &load, "", json!({"index": index, "docs": [{}], "last": true})).await;
+        assert_eq!((status, &told["written"]), (StatusCode::OK, &json!(1)), "{index}");
+        assert_eq!(told["note"].is_string(), note, "{told}");
+    }
     // longer than other requests may be, and never to another place
     let long = json!({"index": "filled", "docs": [{"n": "a".repeat(1 << 20)}], "last": false});
     assert_eq!(ask(&c, &load, "", long).await.0, StatusCode::OK);

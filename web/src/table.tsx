@@ -90,9 +90,12 @@ function Cell({ name, values }: { name: string; values: unknown[] }) {
 }
 
 function Summary({ hit }: { hit: Hit }) {
-  const parts = [...flatten(wholeOf(hit))].slice(0, 40)
+  const parts = [...flatten(wholeOf(hit), 40)]
   return <span class="clamp">{parts.map(([k, v]) => <span key={k}><i>{k}</i> {v.map(show).join(', ').slice(0, 300)} </span>)}</span>
 }
+
+/** The most values of one field that stand below each other. */
+const VALUES = 200
 
 function Whole({ hit, fields, onFilter, onColumn, columns, time, onAround }: RowProps) {
   const [tab, setTab] = useState<'fields' | 'json' | 'around'>('fields')
@@ -118,13 +121,13 @@ function Whole({ hit, fields, onFilter, onColumn, columns, time, onAround }: Row
               <tr key={name}>
                 <th>{name}</th>
                 <td class="do">{field && <button class="quiet" title={columns.includes(name) ? 'Remove the column' : 'Show as a column'} aria-label={`Column ${name}`} aria-pressed={columns.includes(name)} onClick={() => onColumn(name)}>▥</button>}</td>
-                <td>{values.map((v, i) => <div key={i} class="value">
+                <td>{values.slice(0, VALUES).map((v, i) => <div key={i} class="value">
                   {field && v !== null && <span class="do">
                     <button class="quiet" title="Only this value" aria-label={`Only ${name} ${show(v)}`} onClick={() => onFilter(only('is', field, v))}>+</button>
                     <button class="quiet" title="Without this value" aria-label={`Without ${name} ${show(v)}`} onClick={() => onFilter(only('is_not', field, v))}>−</button>
                   </span>}
                   <span>{show(v)}</span>
-                </div>)}</td>
+                </div>)}{values.length > VALUES && <span class="soft small">and {(values.length - VALUES).toLocaleString('en')} more, all of them under JSON</span>}</td>
               </tr>
             )
           })}

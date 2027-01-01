@@ -249,7 +249,11 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
       if (!signal?.aborted) {
         const found = r.hits?.hits ?? []
         pit.current = r.pit_id ?? pit.current
-        setHits(h => [...(h ?? []), ...found])
+        setHits(h => {
+          // (sorted by numbers of different kinds not every database ends a page exactly)
+          const names = new Set((h ?? []).map(nameOf))
+          return [...(h ?? []), ...found.filter(x => !names.has(nameOf(x)))]
+        })
         setCursor(found.length === PAGE ? { pit: r.pit_id ?? cursor.pit, after: found.at(-1)!.sort } : null)
       }
     } catch (e) {

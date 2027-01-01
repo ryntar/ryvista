@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks'
 import { api, type Scope, type Top } from './api.ts'
 import { COMPUTED, type Computed } from './computed.ts'
-import type { Field } from './fields.ts'
+import { valueOf, type Field } from './fields.ts'
 import { isNumber, short } from './panels.ts'
 import { moment } from './time.ts'
 import type { Filter } from './view.ts'
@@ -82,8 +82,7 @@ function Values(p: Props & { field: Field }) {
       {few && <ol>
         {(top.aggregations?.values?.buckets ?? []).map(b => {
           const share = has ? b.doc_count / has : 0
-          // (a boolean comes as 1 with "true" beside it)
-          const value = p.field.type === 'boolean' ? b.key_as_string === 'true' : b.key
+          const value = valueOf(p.field, b)
           const text = String(b.key_as_string ?? b.key)
           return (
             <li key={text} title={`${text}: ${number.format(b.doc_count)}`}>

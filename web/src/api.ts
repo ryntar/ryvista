@@ -17,7 +17,7 @@ export type Indices = {
   data_streams?: { name: string; timestamp_field?: string }[]
 }
 /** A field to sort by, as the database calls it. */
-export type Sort = { field: string; type: string; nanos?: boolean }
+export type Sort = { field: string; type: string; nanos?: boolean; uneven?: boolean }
 type Shards = { failed?: number; failures?: { reason?: { reason?: string } }[] }
 export type Found = { pit_id?: string; timed_out?: boolean; _shards?: Shards; hits?: { hits?: Hit[] } }
 /** Some documents drawn at random, with one field of each and its time. */
@@ -26,13 +26,13 @@ export type Counts<A> = { timed_out?: boolean; _shards?: Shards; hits?: { total?
 export type Bars = Counts<{ time: { buckets?: { key: number; doc_count: number }[] } }>
 export type Top = Counts<{
   unique?: { value: number }; stats?: { count: number; min: number | null; max: number | null; avg: number | null }; percentiles?: { values: { key: number; value: number | null }[] }
-  values: { buckets?: { key: string | number; key_as_string?: string; doc_count: number }[] }; with: { doc_count: number } }>
+  values: { buckets?: { key: string | number | bigint; key_as_string?: string; doc_count: number }[] }; with: { doc_count: number } }>
 
 type Value = { value?: number | null; values?: { value: number | null }[] }
 export type Point = { key: number; doc_count: number; m?: Value }
 type Numbers = { doc_count: number; m?: Value; m1?: Value; m2?: Value; m3?: Value; m4?: Value; m5?: Value }
-export type Cell = Numbers & { key?: string | number; key_as_string?: string }
-export type Part = Numbers & { key: string | number; key_as_string?: string; time?: { buckets?: Point[] }; and?: { buckets?: Cell[] } }
+export type Cell = Numbers & { key?: string | number | bigint; key_as_string?: string }
+export type Part = Numbers & { key: string | number | bigint; key_as_string?: string; time?: { buckets?: Point[] }; and?: { buckets?: Cell[] } }
 /** What a panel asks for. */
 export type Ask = {
   scope: Scope; metric: unknown; more?: unknown[]; over?: { interval_ms: number; time_zone: string }; split?: { field: string; size: number }
@@ -206,7 +206,7 @@ export const api = {
   esql: (db: string, query: string, time: NonNullable<Scope['time']> | undefined, s?: AbortSignal) => call<Answer>(at(db, 'esql'), { query, ...(time && { time }) }, s),
   managed: <T>(db: string, what: string) => call<T>(at(db, `manage/${what}`)),
   manage: (db: string, action: Action) => call(at(db, 'manage'), action),
-  load: (db: string, index: string, docs: unknown[], last: boolean, s?: AbortSignal) => call<{ written: number; failed: number; reasons: string[] }>(at(db, 'load'), { index, docs, last }, s),
+  load: (db: string, index: string, docs: unknown[], last: boolean, s?: AbortSignal) => call<{ written: number; failed: number; reasons: string[]; note?: string }>(at(db, 'load'), { index, docs, last }, s),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
   async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {
     const r = await fetch(`/api/${at(db, 'console')}`, {

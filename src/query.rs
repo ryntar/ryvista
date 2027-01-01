@@ -160,6 +160,9 @@ struct By {
     kind: String,
     #[serde(default)]
     nanos: bool,
+    /// Whole numbers in some of the indices, and others in others.
+    #[serde(default)]
+    uneven: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -485,6 +488,10 @@ impl Search {
                 // could not begin there)
                 if by.nanos {
                     value["numeric_type"] = "date_nanos".into();
+                }
+                // (else the place where a page ends loses its fraction in the indices with whole numbers)
+                if by.uneven {
+                    value["numeric_type"] = "double".into();
                 }
                 let mut sort = vec![one(&by.field, value)];
                 sort.extend(
@@ -1028,6 +1035,13 @@ impl Docs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_by_uneven_numbers() {
+        let by = json!({"scope": {"index": "a"}, "sort": {"field": "n", "type": "double", "uneven": true}});
+        let sort = &serde_json::from_value::<Search>(by).unwrap().body("x")["sort"];
+        assert_eq!(sort[0]["n"]["numeric_type"], "double");
+    }
 
     /// Nothing that is null may be among the values a page ends with: the next one begins there.
     #[test]

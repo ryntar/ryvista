@@ -124,10 +124,18 @@ impl Piece {
                 }
             }
         }
+        let mut out = json!({"written": count - failed, "failed": failed, "reasons": reasons});
         if self.last {
-            db.read(auth, Method::POST, &format!("/{index}/_refresh"), None).await?;
+            // (the documents are written by now, whatever comes of this. Who may write may often not do this, and the
+            // database does it on its own after a second)
+            let refresh = db.read(auth, Method::POST, &format!("/{index}/_refresh"), None).await;
+            if let Err(e) = refresh
+                && e.status != StatusCode::FORBIDDEN
+            {
+                out["note"] = format!("It may take a moment until all of them can be found: {}", e.message).into();
+            }
         }
-        Ok(json!({"written": count - failed, "failed": failed, "reasons": reasons}))
+        Ok(out)
     }
 }
 

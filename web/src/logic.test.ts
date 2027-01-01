@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { cell } from './csv.ts'
-import { flatten, readFields, timeField, usualColumns, show, valuesOf, type Field, wholeOf } from './fields.ts'
+import { flatten, readFields, sortOf, timeField, valueOf, usualColumns, show, valuesOf, type Field, wholeOf } from './fields.ts'
 import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
 import { drawn, indexOf, ordered } from './esql.ts'
@@ -120,6 +120,11 @@ test('values of a document', () => {
   assert.deepEqual(valuesOf(doc, 'a.b.c').sort(), [1, 2, 3, 4])
   assert.deepEqual(valuesOf(doc, 't'), [])
   assert.deepEqual([...flatten({ x: [1, 2], y: { z: 'q' } })], [['x', [1, 2]], ['y.z', ['q']]])
+  const long = Array.from({ length: 300_000 }, (_, i) => i)
+  const before = performance.now()
+  assert.equal(flatten({ x: long }).get('x')!.length, long.length)
+  assert.ok(performance.now() - before < 1000)
+  assert.deepEqual([...flatten({ a: long, b: { c: 1, d: 2 }, e: 3 }, 2)], [['a', [0, 1]], ['b.c', [1]]])
 })
 
 const hit = (id: number, at: number): Hit => ({ _index: 'i', _id: String(id), sort: [new Date(at).toISOString()] })
@@ -337,4 +342,17 @@ test('a formula as a measure', () => {
   assert.equal(missing({ ...EMPTY, op: 'formula' }), 'Write the formula')
   // parts of a formula cannot be put on each other
   assert.equal(tidy({ ...p, kind: 'bars', more: [] }).by, '')
+})
+
+test('one field with different types of one family', () => {
+  const of = (...types: string[]) => readFields({ fields: { a: Object.fromEntries(types.map(type => [type, { type, aggregatable: !/text/.test(type) }])) } })[0]!
+  assert.deepEqual([['long', 'float'], ['long', 'integer'], ['unsigned_long', 'long'], ['keyword', 'constant_keyword', 'wildcard'], ['text', 'match_only_text'], ['date', 'date_nanos'], ['long', 'keyword'], ['date', 'long'], ['wildcard']].map(t => { const f = of(...t); return [f.type, f.exact] }),
+    [['double', 'a'], ['long', 'a'], ['double', 'a'], ['keyword', 'a'], ['text', null], ['date', 'a'], ['mixed', null], ['mixed', null], ['wildcard', 'a']])
+  assert.deepEqual(sortOf([of('long', 'float')], 'a'), { field: 'a', type: 'double', uneven: true })
+  assert.deepEqual(sortOf([of('double')], 'a'), { field: 'a', type: 'double' })
+})
+
+test('a value for a filter is never more than JSON can say', () => {
+  const field = (type: string): Field => ({ name: 'a', type, exact: 'a', nanos: false })
+  assert.deepEqual([valueOf(field('long'), { key: 2n ** 60n }), valueOf(field('boolean'), { key: 1, key_as_string: 'true' }), valueOf(field('long'), { key: 5 }), valueOf(undefined, {})], ['1152921504606846976', true, 5, ''])
 })

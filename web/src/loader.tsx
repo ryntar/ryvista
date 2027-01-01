@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Own } from './api.ts'
 import { write } from './json.ts'
 import { isKibana } from './kibana.ts'
-import { ready, records, shapeOf, textOf, TYPES, typesOf, type Doc, type Shape, type Type } from './load.ts'
+import { ENCODINGS, encodingOf, ready, records, shapeOf, textOf, TYPES, typesOf, UNREAD, type Doc, type Shape, type Type } from './load.ts'
 import { readFields, timeField, type Field } from './fields.ts'
 import { bytes } from './overview.tsx'
 import type { Range } from './time.ts'
@@ -15,22 +15,20 @@ const SAMPLE = 1000
 const DOCS = 1000
 const LETTERS = 2 << 20
 
-type Sample = { shape: Shape; docs: Doc[]; bad: number; types: Map<string, Type | ''> }
-type State = { read: number; written: number; failed: number; bad: number; reasons: string[] }
+type Sample = { shape: Shape; docs: Doc[]; bad: number; why: string; types: Map<string, Type | ''> }
+type State = { read: number; written: number; failed: number; bad: number; reasons: string[]; /** Letters that could not be read. */ odd: boolean; note: string }
 export type Loaded = (index: string, range: Range | null) => void
 
 async function* one(text: string) { yield text }
 
 async function look(start: string, shape: Shape, whole: boolean): Promise<Sample> {
-  const docs: Doc[] = []
-  let bad = 0
-  for await (const r of records(one(start), shape)) {
-    if ('doc' in r) docs.push(r.doc); else bad++
-    if (docs.length >= SAMPLE) break
-  }
+  const all = []
+  for await (const r of records(one(start), shape)) if (all.push(r) >= SAMPLE) break
   // (the last one was cut off with the text)
-  if (!whole && docs.length > 1 && docs.length < SAMPLE) docs.pop()
-  return { shape, docs, bad, types: new Map(typesOf(docs)) }
+  if (!whole && all.length > 1 && all.length < SAMPLE) all.pop()
+  const docs = all.flatMap(r => ('doc' in r ? [r.doc] : []))
+  const why = all.flatMap(r => ('bad' in r ? [r.bad] : []))
+  return { shape, docs, bad: why.length, why: why[0] ?? '', types: new Map(typesOf(docs)) }
 }
 
 const example = (docs: Doc[], name: string) => {
@@ -42,7 +40,7 @@ const nameFor = (file: string) => file.toLowerCase().replace(/\.gz$/, '').replac
 
 /** A file becomes an index: what is in it, what the fields are, and then it goes into the database. */
 export function Loader({ db, file, onDone, onClose }: { db: string; file: File; onDone: Loaded; onClose: () => void }) {
-  const [start, setStart] = useState<{ text: string; whole: boolean } | null>(null)
+  const [start, setStart] = useState<{ text: string; whole: boolean; encoding: string } | null>(null)
   const [sample, setSample] = useState<Sample | null>(null)
   const [index, setIndex] = useState(nameFor(file.name))
   const [names, setNames] = useState<string[]>([])
@@ -54,20 +52,21 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => { dialog.current!.showModal(); return () => running.current?.abort() }, [])
   useEffect(() => { api.indices(db).then(i => setNames([...(i.indices ?? []), ...(i.aliases ?? []), ...(i.data_streams ?? [])].map(x => x.name)), () => {}) }, [db])
-  useEffect(() => {
-    const begin = async () => {
+  const begin = async (wanted?: string) => {
+      const encoding = wanted ?? await encodingOf(file, file.name)
       let text = ''
       let whole = true
-      for await (const p of textOf(file, file.name)) { text += p; if (text.length >= LOOK) { whole = false; break } }
+      for await (const p of textOf(file, file.name, undefined, encoding)) { text += p; if (text.length >= LOOK) { whole = false; break } }
       if (!text.trim()) throw new Error('This file is empty')
       if (text.slice(0, 2000).includes('\0')) throw new Error('This is no text. Ryvista reads CSV, JSON and logs, also packed as .gz. Save a spreadsheet as CSV first.')
-      setStart({ text, whole })
+      setStart({ text, whole, encoding })
       setSample(await look(text, shapeOf(text), whole))
-    }
-    begin().catch(e => setError((e as Error).message))
-  }, [file])
+      setError('')
+  }
+  const failed = (e: unknown) => setError((e as Error).message)
+  useEffect(() => { begin().catch(failed) }, [file])
 
-  const reshape = (shape: Shape) => void look(start!.text, shape, start!.whole).then(setSample)
+  const reshape = (shape: Shape) => void look(start!.text, shape, start!.whole).then(setSample, failed)
   const there = names.includes(index.trim())
   const good = !!sample?.docs.length && /^[^A-Z\\/*?"<>|\s,#:_+.-][^A-Z\\/*?"<>|\s,#:]*$/.test(index.trim())
 
@@ -76,7 +75,7 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
     let types = sample!.types
     const name = index.trim()
     const stop = (running.current = new AbortController())
-    const s: State = { read: 0, written: 0, failed: 0, bad: 0, reasons: [] }
+    const s: State = { read: 0, written: 0, failed: 0, bad: 0, reasons: [], odd: false, note: '' }
     const show = () => setState({ ...s, reasons: [...s.reasons] })
     setError('')
     show()
@@ -86,6 +85,7 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
       const r = await api.load(db, name, batch, last, stop.signal)
       s.written += r.written
       s.failed += r.failed
+      s.note = r.note ?? ''
       for (const reason of r.reasons) if (s.reasons.length < 5 && !s.reasons.includes(reason)) s.reasons.push(reason)
       batch = []
       letters = 0
@@ -99,7 +99,10 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
         types = new Map([...types].filter(([f, t]) => t === '' || own.get(f) === t))
       }
       const time = timeField([...types].filter(([, t]) => t === 'date').map(([name]): Field => ({ name, type: 'date', exact: name, nanos: false })), '')?.name
-      for await (const r of records(textOf(file, file.name, n => { s.read = n }), shape)) {
+      const watched = async function* () {
+        for await (const p of textOf(file, file.name, n => { s.read = n }, start!.encoding)) { s.odd ||= p.includes(UNREAD); yield p }
+      }
+      for await (const r of records(watched(), shape)) {
         if (stop.signal.aborted) break
         if ('bad' in r) { s.bad++; if (s.reasons.length < 5) s.reasons.push(`Not read: ${r.bad}`); continue }
         const doc = ready(r.doc, types)
@@ -130,6 +133,8 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
         {state ? <>
           <progress max={file.size} value={ended === 'Done' ? file.size : Math.min(state.read, file.size)} aria-label="How much of the file was read" />
           <p role="status"><b>{number.format(state.written)}</b> documents written{ended ? '' : `, ${bytes(state.read)} of ${bytes(file.size)} read`}{ended && ended !== 'Done' && <>. {ended}</>}</p>
+          {state.odd && <p class="warn-text small">Some letters could not be read and stand there as {UNREAD}: this file may have another encoding.</p>}
+          {state.note && <p class="warn-text small">{state.note}</p>}
           {state.failed + state.bad > 0 && <div class="small"><p class="warn-text">{number.format(state.failed + state.bad)} were left out:</p><ul class="log">{state.reasons.map(r => <li key={r}>{r}</li>)}</ul></div>}
           <div class="row">{busy ? <button type="button" class="second" onClick={() => running.current?.abort()}>Stop</button>
             : <><button type="button" class="primary" disabled={!state.written} onClick={finish}>Look at the documents</button><button type="button" class="link" onClick={() => dialog.current!.close()}>Close</button></>}</div>
@@ -139,8 +144,10 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
             reshape(v.startsWith('csv') ? { kind: 'csv', separator: v.slice(3), head: sample.shape.kind === 'csv' ? sample.shape.head : true } : { kind: v as 'text' })
           }}><option value="csv,">Table, with commas</option><option value="csv;">Table, with semicolons</option><option value={'csv\t'}>Table, with tabs</option><option value="csv|">Table, with |</option><option value="lines">JSON, a document on each line</option><option value="array">JSON, a list of documents</option><option value="text">Log or text, by its lines</option></select></label>
           {sample.shape.kind === 'csv' && <label class="check"><input type="checkbox" checked={sample.shape.head} onChange={e => reshape({ ...sample.shape, head: e.currentTarget.checked } as Shape)} />The first row has the names of the columns</label>}
+          <label>Letters are in <select value={start!.encoding} onChange={e => { begin(e.currentTarget.value).catch(failed) }}>{ENCODINGS.map(([e, name]) => <option key={e} value={e}>{name}</option>)}</select></label>
+          {start!.text.includes(UNREAD) ? <p class="warn-text small">Some letters cannot be read this way.</p> : !start!.encoding.startsWith('utf') && <p class="soft small">This is no UTF-8. Look at the examples: are the letters right?</p>}
           {!sample.docs.length ? <p class="error">No document could be read this way. Choose another kind.</p> : <>
-            {sample.bad > 0 && <p class="warn-text small">{number.format(sample.bad)} at the beginning could not be read, and would be left out.</p>}
+            {sample.bad > 0 && <p class="warn-text small">{number.format(sample.bad)} at the beginning could not be read, and would be left out: {sample.why}</p>}
             {!there && <div class="scroll fields-of"><table class="list"><thead><tr><th>Field</th><th>Is a</th><th>For example</th></tr></thead><tbody>
               {[...sample.types].map(([name, type]) => <tr key={name}><td>{name}</td>
                 <td><select aria-label={`Type of ${name}`} value={type} onChange={e => { const t = e.currentTarget.value as Type | ''; setSample(s => s && { ...s, types: new Map(s.types).set(name, t) }) }}>{TYPES.map(([t, words]) => <option key={t} value={t}>{words}</option>)}<option value="">left out</option></select></td>

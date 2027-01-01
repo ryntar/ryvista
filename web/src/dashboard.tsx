@@ -10,7 +10,7 @@ import { changed, colours, EMPTY, HEAT, measureName, metricOf, missing, nameOf, 
 import { SeriesChart, type Series } from './series.tsx'
 import { Heat, Pie, Rows, textOf, timeColumns } from './shapes.tsx'
 import { Text } from './text.tsx'
-import { timeField } from './fields.ts'
+import { timeField, valueOf } from './fields.ts'
 import { bounds, endOf, fill, moment, nearest, step } from './time.ts'
 import { encodeView, withFilter, type Filter, type View } from './view.ts'
 
@@ -135,8 +135,6 @@ function PanelView(p: Props) {
 }
 
 const exactOf = (fields: Field[], name: string) => fields.find(f => f.name === name)?.exact ?? name
-/** A value of a field as a filter takes it: a boolean comes as 1 with "true" beside it. */
-const valueOf = (field: Field | undefined, b: Cell) => (field?.type === 'boolean' ? b.key_as_string === 'true' : typeof b.key === 'bigint' ? String(b.key) : (b.key ?? ''))
 const agoOf = (b: Before, length: number) => ({ '': 0, same: length, day: DAY, week: 7 * DAY })[b]
 
 async function load(view: View, panel: Panel, fields: Field[], time: Field | null, signal: AbortSignal): Promise<Got> {
