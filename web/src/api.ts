@@ -8,7 +8,7 @@ import type { Saved } from './saved.ts'
 import type { Filter, View } from './view.ts'
 
 export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; manage?: boolean; product?: string; version?: string }
-export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; alerts: boolean; own: Own[] | null }
+export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; alerts: boolean; follows: boolean; own: Own[] | null }
 /** A database of the list people keep in the desktop program. Elsewhere there is no such list. */
 export type Own = { name: string; url: string; ca_cert?: string; manage?: boolean }
 export type Indices = {
@@ -67,6 +67,15 @@ export type Target = { name: string } & (
   | { kind: 'mail'; server: string; port: number; security: 'tls' | 'starttls' | 'none'; user: string; password: string; from: string; to: string }
   | { kind: 'web'; url: string; host?: string }
 )
+/** Files of this computer whose lines go into an index. */
+export type Follow = { on: boolean; db: string; path: string; index: string; from_start: boolean; keep_days?: number }
+export type Followed = {
+  follow: Follow; status: { error: string; more: number; plain: number; old: number; reasons: string[]; last: number }
+  files: { path: string; size: number; left: number; note: string }[]; count: number; left: number; written: number; failed: number
+}
+export type FollowList = { follows: Followed[]; changeable: boolean }
+/** What is at a path of this computer. */
+export type Looked = { usual?: string[]; path?: string; up?: string | null; folders?: string[]; entries?: { name: string; size: number; changed: number }[]; more?: number; files?: number; bytes?: number; docs?: Record<string, unknown>[]; note?: string }
 export type AlertList = { alerts: Alerted[]; targets: Target[]; changeable: boolean }
 
 /** A table, as ES|QL gives it. */
@@ -164,6 +173,11 @@ export const api = {
   alerts: () => call<AlertList>('alerts'),
   putAlert: (old: string | undefined, alert: Alert) => call('alerts', { old, new: alert }),
   removeAlert: (name: string) => call('alerts/remove', { name }),
+  follows: () => call<FollowList>('follow'),
+  putFollow: (f: Follow) => call('follow', f),
+  removeFollow: ({ db, path, index }: Follow) => call('follow/remove', { db, path, index }),
+  followAgain: ({ db, path, index }: Follow) => call('follow/again', { db, path, index }),
+  look: (path: string, s?: AbortSignal) => call<Looked>('follow/look', { path }, s),
   putTarget: (old: string | undefined, target: Target) => call('targets', { old, new: target }),
   tryTarget: (old: string | undefined, target: Target) => call('targets/try', { old, new: target }),
   removeTarget: (name: string) => call('targets/remove', { name }),

@@ -25,6 +25,7 @@ use crate::{
     config::{Database, Link},
     console,
     db::{self, Db, Error},
+    follow::{self, Follows},
     load::{self, Piece},
     manage::{self, Action},
     own::Own,
@@ -57,6 +58,7 @@ pub struct App {
     pub links: Vec<Link>,
     pub sessions: Sessions,
     pub alerts: Alerts,
+    pub follows: Follows,
 }
 
 /// Who is signed in where. Only in memory: a restart signs everyone out.
@@ -143,6 +145,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/databases/remove", post(remove_database))
         .route("/alerts", get(alerts::list).post(alerts::put))
         .route("/alerts/remove", post(alerts::remove))
+        .route("/follow", get(follow::list).post(follow::put))
+        .route("/follow/remove", post(follow::remove))
+        .route("/follow/again", post(follow::again))
+        .route("/follow/look", post(follow::look))
         .route("/targets", post(alerts::put_target))
         .route("/targets/remove", post(alerts::remove_target))
         .route("/targets/try", post(alerts::try_target))
@@ -355,7 +361,7 @@ async fn state(State(app): Shared) -> Json<Value> {
     let names: Vec<String> = app.databases.read().unwrap().iter().map(|d| d.name.clone()).collect();
     Json(
         json!({"version": env!("CARGO_PKG_VERSION"), "databases": names, "rows": query::ROWS, "ids": query::IDS,
-                "console": app.console, "links": app.links, "alerts": app.alerts.any(), "own": app.own.as_ref().map(Own::databases)}),
+                "console": app.console, "links": app.links, "alerts": app.alerts.any(), "follows": app.follows.any(), "own": app.own.as_ref().map(Own::databases)}),
     )
 }
 
@@ -446,6 +452,7 @@ async fn login(State(app): Shared, headers: HeaderMap, Body(l): Body<Login>) -> 
     }
     let id = app.sessions.add(session(&headers), &l.db, auth);
     app.alerts.signed_in(&l.db);
+    app.follows.signed_in(&l.db);
     Ok(([(header::SET_COOKIE, app.cookie(&id, IDLE.as_secs()))], Json(json!({}))).into_response())
 }
 

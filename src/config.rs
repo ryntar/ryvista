@@ -1,7 +1,7 @@
 //! What the program is told: flags and the config file.
 use std::{collections::HashSet, fs, net::SocketAddr, path::PathBuf};
 
-use crate::{alerts::Alert, query::Metric, send::Target};
+use crate::{alerts::Alert, follow::Follow, query::Metric, send::Target};
 use serde::{Deserialize, Serialize};
 
 pub const USAGE: &str = "\
@@ -41,6 +41,43 @@ struct File {
     alert: Vec<Watch>,
     #[serde(default)]
     send: Vec<toml::Table>,
+    #[serde(default)]
+    follow: Vec<Log>,
+    state: Option<PathBuf>,
+}
+
+/// A log that is followed, as it is written in the file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Log {
+    database: String,
+    path: String,
+    index: String,
+    /// What was in the files before is left out.
+    #[serde(default)]
+    only_new: bool,
+    /// Older documents are deleted.
+    keep: Option<String>,
+}
+
+impl Log {
+    fn follow(self) -> Result<Follow, String> {
+        const DAY: i64 = 86_400_000;
+        let keep = self.keep.as_deref().map(milliseconds).transpose()?;
+        if keep.is_some_and(|ms| ms < DAY || ms % DAY != 0) {
+            return Err("keep is for whole days, write 30d".into());
+        }
+        let f = Follow {
+            on: true,
+            db: self.database,
+            path: self.path,
+            index: self.index,
+            from_start: !self.only_new,
+            keep_days: keep.map(|ms| u32::try_from(ms / DAY).unwrap_or(u32::MAX)),
+        };
+        f.check()?;
+        Ok(f)
+    }
 }
 
 /// An alert as it is written in the file.
@@ -211,6 +248,9 @@ pub struct Config {
     pub links: Vec<Link>,
     pub alerts: Vec<Alert>,
     pub targets: Vec<Target>,
+    pub follows: Vec<Follow>,
+    /// Where it is written down how far the files were read.
+    pub state: Option<PathBuf>,
 }
 
 pub enum Args {
@@ -339,7 +379,30 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         }
         alerts.push(a);
     }
+    let mut follows: Vec<Follow> = Vec::new();
+    for l in file.follow {
+        let path = l.path.clone();
+        let wrong = |e: String| format!("follow {path:?}: {e}");
+        let f = l.follow().map_err(wrong)?;
+        if !names.contains(&f.db) {
+            return Err(wrong(format!("there is no database {:?}", f.db)));
+        }
+        if follows
+            .iter()
+            .any(|x| (&x.db, &x.path, &x.index) == (&f.db, &f.path, &f.index))
+        {
+            return Err(wrong("it is there twice".into()));
+        }
+        follows.push(f);
+    }
+    if !follows.is_empty() && file.state.is_none() {
+        return Err(
+            "to follow files, write state = \"a file\" at the top: Ryvista keeps there how far it has read".into(),
+        );
+    }
     Ok(Args::Run(Config {
+        follows,
+        state: file.state,
         alerts,
         targets,
         console: console && !file.no_console,
@@ -377,6 +440,32 @@ pub(crate) fn check(d: &mut Database) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_that_are_followed() {
+        let log = "[[follow]]\ndatabase = 'a'\npath = '/x/*.log'\nindex = 'logs-x'\n";
+        let all = |more: &str| {
+            file(&format!(
+                "state = '/x/s'\n[[database]]\nname = 'a'\nurl = 'http://a:1'\n{log}{more}"
+            ))
+        };
+        let f = all("keep = '30d'").unwrap().follows.remove(0);
+        assert_eq!((f.on, f.from_start, f.keep_days), (true, true, Some(30)));
+        assert!(!all("only_new = true").unwrap().follows[0].from_start);
+        for (wrong, why) in [
+            ("keep = '36h'", "whole days"),
+            ("only = true", "unknown field"),
+            (log, "twice"),
+            (&log.replace("'a'", "'b'"), "no database"),
+            (&log.replace("/x/", "x/"), "whole path"),
+            (&log.replace("logs-x", "Logs"), "small letters"),
+        ] {
+            let e = all(wrong).unwrap_err();
+            assert!(e.contains(why), "{wrong}: {e}");
+        }
+        let e = file(&format!("[[database]]\nname = 'a'\nurl = 'http://a:1'\n{log}")).unwrap_err();
+        assert!(e.contains("state ="), "{e}");
+    }
 
     #[test]
     fn links_of_the_config_file() {

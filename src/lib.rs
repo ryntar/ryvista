@@ -4,12 +4,15 @@ mod computed;
 pub mod config;
 pub mod console;
 pub mod db;
+pub mod follow;
 mod formula;
 mod keep;
 mod kql;
+mod lines;
 pub mod load;
 pub mod manage;
 pub mod own;
+mod places;
 pub mod query;
 pub mod send;
 pub mod server;
@@ -18,6 +21,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use alerts::Alerts;
 use db::Db;
+use follow::Follows;
 use own::Own;
 use server::App;
 
@@ -63,13 +67,14 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         links: c.links.clone(),
         sessions: Default::default(),
         alerts: Alerts::fixed(c.alerts.clone(), c.targets.clone(), c.url.clone()),
+        follows: Follows::fixed(c.follows.clone(), c.state.clone())?,
     })
 }
 
 const LOCAL: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
 /// For the window of the desktop program: one person, who keeps a list of databases.
-pub fn desktop(own: Own, alerts: Alerts) -> App {
+pub fn desktop(own: Own, alerts: Alerts, follows: Follows) -> App {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let app = App {
         databases: Default::default(),
@@ -82,6 +87,7 @@ pub fn desktop(own: Own, alerts: Alerts) -> App {
         links: Vec::new(),
         sessions: Default::default(),
         alerts,
+        follows,
     };
     app.reopen();
     app
@@ -94,17 +100,22 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let stopping = Arc::new(tokio::sync::Notify::new());
     let told = stopping.clone();
-    let watch = app.clone();
+    let (watch, follow, kept) = (app.clone(), app.clone(), app.clone());
     let graceful = axum::serve(listener, server::router(app)).with_graceful_shutdown(async move {
         stop.await;
         told.notify_one();
     });
-    tokio::select! {
+    let end = tokio::select! {
         r = graceful.into_future() => r,
         _ = alerts::run(watch) => unreachable!("alerts are checked for ever"),
+        _ = follow::run(follow) => unreachable!("files are followed for ever"),
         // (searches that are still running are not waited for any longer)
         _ = async { stopping.notified().await; tokio::time::sleep(Duration::from_secs(3)).await } => Ok(()),
+    };
+    if let Err(e) = kept.follows.save() {
+        eprintln!("ryvista: {e}");
     }
+    end
 }
 
 /// Opens an address in the browser of the system.

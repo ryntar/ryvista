@@ -199,7 +199,8 @@ impl Db {
     /// Sends many documents at once.
     pub async fn write(&self, auth: Option<&HeaderValue>, path: &str, lines: Vec<u8>) -> Result<Value, Error> {
         let (answer, _turn) = self.send(auth, Method::POST, path, Some(lines)).await?;
-        serde_json::from_slice(&small(answer).await?).map_err(|_| {
+        // (it says something of each document that it did not take)
+        serde_json::from_slice(&upto(answer, 16 * SMALL).await?).map_err(|_| {
             Error::new(
                 StatusCode::BAD_GATEWAY,
                 "The database gave no answer about the documents",

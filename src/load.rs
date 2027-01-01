@@ -81,16 +81,9 @@ impl Piece {
                     continue;
                 }
                 failed += 1;
-                let mut text = error["reason"].as_str().unwrap_or("no reason given").to_string();
-                if let Some(cause) = error["caused_by"]["reason"].as_str() {
-                    text = format!("{text}: {cause}");
-                }
-                // (each has the place in its own document in front)
-                let text = text
-                    .split_once("] failed to parse")
-                    .map_or(text.clone(), |(_, t)| format!("failed to parse{t}"));
+                let text = why_not(error);
                 if reasons.len() < REASONS && !reasons.contains(&text) {
-                    reasons.push(text.chars().take(300).collect());
+                    reasons.push(text);
                 }
             }
         }
@@ -99,6 +92,19 @@ impl Piece {
         }
         Ok(json!({"written": self.docs.len() - failed, "failed": failed, "reasons": reasons}))
     }
+}
+
+/// Why the database did not take a document.
+pub fn why_not(error: &Value) -> String {
+    let mut text = error["reason"].as_str().unwrap_or("no reason given").to_string();
+    if let Some(cause) = error["caused_by"]["reason"].as_str() {
+        text = format!("{text}: {cause}");
+    }
+    // (each has the place in its own document in front)
+    let text = text
+        .split_once("] failed to parse")
+        .map_or(text.clone(), |(_, t)| format!("failed to parse{t}"));
+    text.chars().take(300).collect()
 }
 
 #[cfg(test)]

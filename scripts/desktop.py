@@ -9,13 +9,17 @@ class Database(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path, now = self.path.split("?")[0], int(time.time() * 1000)
-        body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or "{}")
+        text = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
+        body = json.loads(text or "{}") if not path.endswith("_bulk") else {}
         hit = {"_index": "logs", "_id": "1", "sort": [now, 1], "_source": {"@timestamp": now, "level": "error", "message": "привет, \"мир\""}}
         answer = {"hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}, "_shards": {"failed": 0}, "timed_out": False, "pit_id": "p"}
         if "aggs" in body or "aggregations" in body:
             answer["aggregations"] = {"time": {"buckets": []}, "values": {"buckets": []}, "split": {"buckets": []}, "m": {"value": 1}}
         if path == "/":
             answer = {"version": {"number": "9.9.9"}}
+        elif path.endswith("_bulk"):
+            written.extend(json.loads(line) for line in text.splitlines()[1::2])
+            answer = {"errors": False, "items": []}
         elif path.startswith("/_resolve"):
             answer = {"indices": [{"name": "logs", "attributes": ["open"]}], "aliases": [], "data_streams": []}
         elif path.endswith("_field_caps"):
@@ -30,12 +34,13 @@ class Database(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    do_POST = do_DELETE = do_GET
+    do_POST = do_DELETE = do_PUT = do_GET
 
     def log_message(self, *_):
         pass
 
 
+written = []
 database = sys.argv[2] if len(sys.argv) > 2 else None
 if not database:
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Database)
@@ -44,7 +49,9 @@ if not database:
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
     folder = pathlib.Path(folder)
     (folder / "downloads").mkdir()
-    env = {**os.environ, "RYVISTA_CHECK": str(folder), "RYVISTA_CHECK_DATABASE": database}
+    log = folder / "shop.log"
+    log.write_text("2027-01-01T10:00:00Z ERROR it broke\n\tat a.b\n2027-01-01T10:00:01Z INFO done\n")
+    env = {**os.environ, "RYVISTA_CHECK": str(folder), "RYVISTA_CHECK_DATABASE": database, "RYVISTA_CHECK_LOG": str(log)}
     program = subprocess.Popen([sys.argv[1]], env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     stop = threading.Timer(90, program.kill)
     stop.start()
@@ -69,4 +76,6 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         sys.exit(f"failed: nobody was told of the alert; {end}")
     if end != "end" or [f.suffix for f in files] != [".csv", ".ndjson"] or [d["name"] for d in kept["databases"]] != ["mine"]:
         sys.exit(f"failed: {end}")
+if len(sys.argv) < 3 and [d["level"] for d in written] != ["error", "info"]:
+    sys.exit(f"failed: of the log file came {written}")
 print("the window works")

@@ -25,6 +25,39 @@ struct Database {
     asked: Arc<Mutex<Vec<(String, String)>>>,
     /// Told when a slow search was given up.
     given_up: Option<mpsc::UnboundedSender<()>>,
+    /// What was written, by its name.
+    kept: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
+    /// So many requests to write are refused.
+    busy: Arc<Mutex<u32>>,
+}
+
+/// Takes documents as a database does: none twice, no number that is a word, and sometimes nothing at all.
+fn bulk(db: &Database, body: &str) -> Response {
+    let mut busy = db.busy.lock().unwrap();
+    let lines: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let items: Vec<Value> = lines
+        .chunks(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let id = pair[0]["create"]["_id"].as_str().unwrap().to_string();
+            let mut kept = db.kept.lock().unwrap();
+            let there = kept.contains_key(&id);
+            let (status, why) = if *busy > 0 && i > 0 {
+                (429, "too much to do")
+            } else if there {
+                (409, "it is there already")
+            } else if pair[1]["n"].is_string() {
+                (400, "n is no number")
+            } else {
+                kept.insert(id, pair[1].clone());
+                return json!({"create": {"status": 201}});
+            };
+            json!({"create": {"status": status, "error": {"reason": why}}})
+        })
+        .collect();
+    *busy = busy.saturating_sub(1);
+    let errors = items.iter().any(|i| i["create"]["status"] != 201);
+    axum::Json(json!({"errors": errors, "items": items})).into_response()
 }
 
 const READER: &str = "Basic cmVhZGVyOnNlY3JldA==";
@@ -63,6 +96,8 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
             {"create": {"error": {"reason": "[1:7] failed to parse field [n]", "caused_by": {"reason": "no number"}}}},
         ]}))
         .into_response(),
+        p if p.ends_with("/_bulk") => bulk(&db, &body),
+        p if m == Method::GET && p.ends_with("/_mapping") => StatusCode::NOT_FOUND.into_response(),
         "/ringing/_search" => axum::Json(json!({"hits": {"total": {"value": 132}}})).into_response(),
         p if p.ends_with("/_pit") && m == Method::POST => axum::Json(json!({"id": "pit-1"})).into_response(),
         _ => axum::Json(json!({"hits": {"hits": []}})).into_response(),
@@ -453,7 +488,7 @@ async fn the_desktop_window_keeps_its_own_list() {
     let alerts = ryvista::alerts::Alerts::read(folder.join("alerts.json")).unwrap();
     let (key, port) = (own.key.clone(), own.port());
     assert!((20_000..32_000).contains(&port));
-    let app = Arc::new(ryvista::desktop(own, alerts));
+    let app = Arc::new(ryvista::desktop(own, alerts, Default::default()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
@@ -642,7 +677,7 @@ async fn alerts_ring_and_tell_everyone() {
     let (shown, mut window) = mpsc::unbounded_channel();
     alerts.tell = Some(Box::new(move |n| drop(shown.send(n.clone()))));
     let key = own.key.clone();
-    let app = Arc::new(ryvista::desktop(own, alerts));
+    let app = Arc::new(ryvista::desktop(own, alerts, Default::default()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/api", listener.local_addr().unwrap());
     tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
@@ -872,7 +907,7 @@ async fn an_alert_waits_for_the_sign_in() {
     let key = own.key.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/api", listener.local_addr().unwrap());
-    let app = Arc::new(ryvista::desktop(own, alerts));
+    let app = Arc::new(ryvista::desktop(own, alerts, Default::default()));
     tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
     let c = Client::builder().no_proxy().build().unwrap();
     let cookie = format!("ryvista-window={key}");
@@ -945,5 +980,152 @@ async fn a_file_only_adds_documents() {
     let asked: Vec<_> = db.asked.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
     for p in &asked {
         assert_eq!((p.matches('/').count(), p.contains('?')), (2, false), "{asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn log_files_are_followed() {
+    let db = Database::default();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", upstream.local_addr().unwrap());
+    let router = Router::new().fallback(database).with_state(db.clone());
+    tokio::spawn(async move { axum::serve(upstream, router).await });
+    let folder = std::env::temp_dir().join(format!("ryvista-follow-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("logs")).unwrap();
+    let log = folder.join("logs/shop.log");
+    let add = |text: &str| {
+        use std::io::Write;
+        let mut f = std::fs::File::options().create(true).append(true).open(&log).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    };
+    add("2027-01-01T10:00:00Z ERROR a\n\tat b\n{\"n\": \"x\", \"time\": \"2027-01-01T10:00:01Z\"}\n{\"n\": 2}\n");
+    let begin = async || {
+        let own = ryvista::own::Own::read(folder.join("desktop.json"), folder.join("files")).unwrap();
+        let alerts = ryvista::alerts::Alerts::read(folder.join("alerts.json")).unwrap();
+        let files = (folder.join("follow.json"), folder.join("places.json"));
+        let follows = ryvista::follow::Follows::read(files.0, files.1).unwrap();
+        let cookie = format!("ryvista-window={}", own.key);
+        let app = Arc::new(ryvista::desktop(own, alerts, follows));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api", listener.local_addr().unwrap());
+        let task = tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
+        (task, url, cookie)
+    };
+    let c = Client::builder().no_proxy().build().unwrap();
+    let (task, url, cookie) = begin().await;
+    let path = log.to_str().unwrap();
+    let follow = json!({"on": true, "db": "one", "path": path, "index": "logs-shop", "from_start": true});
+    let named = json!({"db": "one", "path": path, "index": "logs-shop"});
+    let post = async |path: &str, body: &Value| ask(&c, &format!("{url}/{path}"), &cookie, body.clone()).await;
+    let (_, seen) = post("follow/look", &json!({"path": path})).await;
+    assert_eq!(
+        (seen["files"].as_u64(), seen["docs"][0]["level"].as_str()),
+        (Some(1), Some("error"))
+    );
+    let (_, seen) = post("follow/look", &json!({"path": folder.join("logs")})).await;
+    assert_eq!(seen["entries"][0]["name"], "shop.log");
+    // only where changes were allowed
+    post("databases", &json!({"name": "one", "url": to})).await;
+    assert_eq!(post("follow", &follow).await.0, StatusCode::FORBIDDEN);
+    post(
+        "databases",
+        &json!({"old": "one", "name": "one", "url": to, "manage": true}),
+    )
+    .await;
+    // (the first answer takes one document and refuses the others)
+    *db.busy.lock().unwrap() = 1;
+    assert_eq!(post("follow", &follow).await.0, StatusCode::OK);
+    let until = async |n: usize| {
+        for _ in 0..150 {
+            if db.kept.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let kept: Vec<Value> = db.kept.lock().unwrap().values().cloned().collect();
+        assert_eq!(kept.len(), n, "{kept:?}");
+        kept
+    };
+    let kept = until(3).await;
+    let find = |text: &str| kept.iter().find(|d| d.to_string().contains(text)).unwrap();
+    assert_eq!(find("at b")["message"], "2027-01-01T10:00:00Z ERROR a\n\tat b");
+    // what does not fit is there as text, with its time
+    assert_eq!(find("10:00:01")["@timestamp"], "2027-01-01T10:00:01.000Z");
+    assert!(find("10:00:01")["message"].as_str().unwrap().contains("\"n\": \"x\""));
+    assert_eq!(find("\"n\":2")["ryvista"], json!({"follow": path, "file": path}));
+    let asked = db.asked.lock().unwrap().clone();
+    let made = asked.iter().find(|a| a.0 == "PUT /logs-shop").unwrap();
+    assert!(made.1.contains("\"date_detection\":false"));
+    let status = async |url: &str, cookie: &str| -> Value {
+        let r = c
+            .get(format!("{url}/follow"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        r.json().await.unwrap()
+    };
+    let now = &status(&url, &cookie).await["follows"][0];
+    assert_eq!(
+        (&now["written"], &now["left"], &now["status"]["error"]),
+        (&json!(3), &json!(0), &json!(""))
+    );
+    // a new start goes on where the last one ended
+    task.abort();
+    add("{\"n\": 3}\n");
+    let (_task, url, cookie) = begin().await;
+    until(4).await;
+    // from the beginning again: nothing is there twice, and what was deleted comes back
+    db.kept.lock().unwrap().pop_first();
+    let post = async |path: &str, body: &Value| ask(&c, &format!("{url}/{path}"), &cookie, body.clone()).await;
+    assert_eq!(post("follow/again", &named).await.0, StatusCode::OK);
+    until(4).await;
+    assert_eq!(post("follow/remove", &named).await.0, StatusCode::OK);
+    add("{\"n\": 4}\n");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    until(4).await;
+    assert_eq!(status(&url, &cookie).await["follows"], json!([]));
+    // a database with users: it waits for the sign-in, and then goes on at once
+    let guarded = Database {
+        users: true,
+        ..Default::default()
+    };
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", upstream.local_addr().unwrap());
+    let router = Router::new().fallback(database).with_state(guarded.clone());
+    tokio::spawn(async move { axum::serve(upstream, router).await });
+    post("databases", &json!({"name": "two", "url": to, "manage": true})).await;
+    post(
+        "follow",
+        &json!({"on": true, "db": "two", "path": path, "index": "a", "from_start": true}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let now = &status(&url, &cookie).await["follows"][0];
+    assert_eq!(now["status"]["error"], "Sign in to two first");
+    let sign_in = json!({"db": "two", "user": "reader", "password": "secret"});
+    assert_eq!(post("login", &sign_in).await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(guarded.kept.lock().unwrap().len(), 5);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A page of a server shows no files of it, and sets nothing.
+#[tokio::test]
+async fn files_of_a_server_are_its_own() {
+    let (url, c) = start(&Database::default(), &["--manage"]).await.unwrap();
+    for (path, body) in [
+        ("look", json!({"path": "/"})),
+        ("remove", json!({"db": "db", "path": "/a", "index": "a"})),
+        ("again", json!({"db": "db", "path": "/a", "index": "a"})),
+        (
+            "",
+            json!({"on": true, "db": "db", "path": "/a.log", "index": "a", "from_start": true}),
+        ),
+    ] {
+        let to = format!("{url}/api/follow/{path}");
+        let (status, _) = ask(&c, to.trim_end_matches('/'), "", body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
     }
 }

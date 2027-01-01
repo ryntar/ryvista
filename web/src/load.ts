@@ -137,7 +137,7 @@ export async function* records(pieces: AsyncIterable<string>, shape: Shape): Asy
   const logs = shape.kind === 'text' ? new Logs() : null
   let rest = ''
   const line = function* (l: string): Generator<Read> {
-    if (logs) yield* logs.take(l.replace(/\r$/, ''))
+    if (logs) yield* logs.take(l.replace(/\r$/, '').replace(COLOURS, ''))
     else if (l.trim()) yield object(l)
   }
   for await (const p of pieces) {
@@ -161,10 +161,13 @@ export function namesOf(row: string[]): string[] {
   })
 }
 
-// ---- lines of logs
+// ---- lines of logs (src/lines.rs does the same for files that are followed)
+
+/** What a terminal makes colours of. */
+const COLOURS = /\x1b\[[\d;]*[A-Za-z]?/g
 
 const ACCESS = /^(\S+) \S+ (\S+) \[([^\]]+)\] "(?:([A-Z]+) (\S+)(?: (HTTP\/[\d.]+))?|[^"]*)" (\d{3}) (\d+|-)(?: "([^"]*)" "([^"]*)")?/
-const LEVEL = /\b(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|CRITICAL|FATAL|PANIC)\b|(?:\blevel=|\[)(trace|debug|info|notice|warn|warning|error|err|critical|fatal|panic)\b/
+const LEVEL = /\b(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|CRITICAL|FATAL|PANIC)\b|(?:\blevel="?|\[)(trace|debug|info|notice|warn|warning|error|err|critical|fatal|panic)\b/
 
 /** Log lines as documents. A line that begins with a space, or has no time where others do, belongs to the one before: so a stack trace stays whole. */
 class Logs {
@@ -211,7 +214,7 @@ const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', '
 
 /** The time at the beginning of a log line. */
 function stampOf(line: string): string | null {
-  const m = /^[[(]?(\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?: ?(?:Z|[+-]\d\d:?\d\d))?|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{10}(?:\.\d+|\d{3})?(?=\s))/.exec(line)
+  const m = /^(?:(?:time|ts|timestamp)=)?[[("]?(\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d{1,9})?)?(?: ?(?:Z|UTC|GMT)(?![A-Za-z\d])| ?[+-]\d\d:?\d\d|[+-]\d\d(?!\d))?|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{10}(?:\.\d+|\d{3})?(?=\s))/.exec(line)
   return m && dateOf(m[1]!)
 }
 
@@ -223,15 +226,15 @@ const local = (y: number, mo: number, d: number, h: number, mi: number, s: numbe
 /** A time as the database takes it, or nothing. Without a zone it is a time of this computer. */
 export function dateOf(text: string): string | null {
   const t = text.trim()
-  let m = /^(\d{4})[-/](\d\d?)[-/](\d\d?)(?:[T ](\d\d?):(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?(?: ?(Z|UTC|[+-]\d\d:?\d\d))?)?$/.exec(t)
+  let m = /^(\d{4})[-/](\d\d?)[-/](\d\d?)(?:[T ](\d\d?):(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?(?: ?(Z|UTC|GMT|[+-]\d\d(?::?\d\d)?))?)?$/.exec(t)
   const zoned = (y: number, mo: number, d: number, h: number, mi: number, s: number, part: string, zone: string | undefined) => {
     const ms = Number(part.padEnd(3, '0').slice(0, 3))
     const rest = part.slice(3)
     if (!zone) return local(y, mo, d, h, mi, s, ms, rest)
     const at = new Date(Date.UTC(y, mo - 1, d, h, mi, s, ms))
     if (at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d || h > 23 || mi > 59) return null
-    const off = /^([+-])(\d\d):?(\d\d)$/.exec(zone)
-    const shift = off ? (off[1] === '-' ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3])) * 60_000 : 0
+    const off = /^([+-])(\d\d):?(\d\d)?$/.exec(zone)
+    const shift = off ? (off[1] === '-' ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3] ?? 0)) * 60_000 : 0
     return new Date(at.getTime() - shift).toISOString().replace('Z', `${rest}Z`)
   }
   // (a day alone is that day everywhere)

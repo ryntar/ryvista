@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::{future::pending, path::PathBuf, sync::Arc};
 
-use ryvista::{alerts::Alerts, own::Own, server};
+use ryvista::{alerts::Alerts, follow::Follows, own::Own, server};
 use tauri::{
     App, AppHandle, Manager, Url, UserAttentionType, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     async_runtime::{block_on, spawn},
@@ -29,7 +29,8 @@ fn main() {
             // as other programs of a Mac do: the window goes, the program stays and watches, and its icon brings it back
             if let WindowEvent::CloseRequested { api, .. } = event
                 && cfg!(target_os = "macos")
-                && window.state::<Arc<server::App>>().alerts.watching()
+                && let app = window.state::<Arc<server::App>>()
+                && (app.alerts.watching() || app.follows.running())
             {
                 api.prevent_close();
                 let _ = window.hide();
@@ -76,6 +77,7 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = w.request_user_attention(Some(UserAttentionType::Informational));
         }
     }));
+    let follows = Follows::read(settings.join("follow.json"), settings.join("follow-places.json"))?;
     let (key, port) = (own.key.clone(), own.port());
     let listener = block_on(async {
         match TcpListener::bind(("127.0.0.1", port)).await {
@@ -85,7 +87,7 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     let port = listener.local_addr()?.port();
-    let ryvista = Arc::new(ryvista::desktop(own, alerts));
+    let ryvista = Arc::new(ryvista::desktop(own, alerts, follows));
     app.manage(ryvista.clone());
     spawn(ryvista::serve(listener, ryvista, pending()));
 
@@ -129,7 +131,10 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                 #[cfg(feature = "check")]
                 {
                     let database = std::env::var("RYVISTA_CHECK_DATABASE").unwrap_or_default();
+                    let log = std::env::var("RYVISTA_CHECK_LOG").unwrap_or_default();
                     let script = include_str!("../check.js").replace("DATABASE", &database);
+                    // (with the marks around it, and two \\ for each \\ of Windows)
+                    let script = script.replace("'LOGFILE'", &format!("{log:?}"));
                     _window.eval(script).expect("the script runs");
                 }
             }

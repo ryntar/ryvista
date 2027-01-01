@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 import { dateOf, namesOf, ready, records, shapeOf, textOf, typeOf, typesOf, type Doc, type Shape } from './load.ts'
 
@@ -37,6 +38,11 @@ test('JSON, in lines and as a list', async () => {
   assert.deepEqual(await read('{\n "a": 1\n}\n{\n "a": 2\n}'), [{ a: 1 }, { a: 2 }])
   assert.deepEqual(await read('{"a":1}\nnonsense\n{"a":2}'), [{ a: 1 }, { bad: 'nonsense' }, { a: 2 }])
   assert.equal('bad' in (await read('[{"a":1},{"a":')).at(-1)!, true)
+})
+
+test('lines of logs, as the program reads them', async () => {
+  const cases = JSON.parse(readFileSync(new URL('./lines.json', import.meta.url), 'utf8')) as { text: string; docs: Doc[] }[]
+  for (const c of cases) assert.deepEqual(await read(c.text, { kind: 'text' }), c.docs)
 })
 
 test('logs', async () => {

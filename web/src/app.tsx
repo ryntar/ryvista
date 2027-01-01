@@ -9,6 +9,7 @@ import { DatabaseForm, Databases, keepLast, last, Steps } from './databases.tsx'
 import { Dashboard } from './dashboard.tsx'
 import { Esql } from './esql.tsx'
 import { Export } from './export.tsx'
+import { LogFiles, stuck, useFollows } from './follow.tsx'
 import { Importer } from './importer.tsx'
 import { LoadButton, type Loaded } from './loader.tsx'
 import { Similar } from './similar.tsx'
@@ -94,7 +95,8 @@ export function App() {
   }, [db, visit])
   const { page } = view
   const [alerts, askAlerts] = useAlerts(!!setup?.alerts, page === 'alerts')
-  const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : page === 'alerts' ? 'Alerts' : page === 'manage' ? 'Manage' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
+  const [follows, askFollows] = useFollows(!!setup?.follows, page === 'files')
+  const title = page === 'files' ? 'Log files' : page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : page === 'alerts' ? 'Alerts' : page === 'manage' ? 'Manage' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
   useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
 
   const [importing, setImporting] = useState<{ file?: File } | null>(null)
@@ -111,7 +113,7 @@ export function App() {
           ? <select aria-label="Database" value={db} onChange={e => change({ ...START, db: e.currentTarget.value })}>{setup.databases.map(d => <option key={d}>{d}</option>)}</select>
           : <span class="soft name">{db}</span>}
         {product && <span class="soft product">{product}</span>}
-        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => (p !== 'console' && p !== 'esql') || setup?.console).filter(([p]) => (p !== 'alerts' || setup?.alerts) && (p !== 'manage' || info.manage)).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}{p === 'alerts' && ringing(alerts) > 0 && <span class="badge" title="Alerts that ring or cannot be checked">{ringing(alerts)}</span>}</button>)}</nav>}
+        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => (p !== 'console' && p !== 'esql') || setup?.console).filter(([p]) => (p !== 'alerts' || setup?.alerts) && (p !== 'files' || setup?.follows) && (p !== 'manage' || info.manage)).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}{p === 'alerts' && ringing(alerts) > 0 && <span class="badge" title="Alerts that ring or cannot be checked">{ringing(alerts)}</span>}{p === 'files' && stuck(follows) > 0 && <span class="badge" title="Files that are not read">{stuck(follows)}</span>}</button>)}</nav>}
         <span class="space" />
         {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} desktop={!!own} onImport={() => setImporting({})} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
@@ -123,18 +125,19 @@ export function App() {
         : !setup || !info ? <main class="center"><p class="soft">Connecting…</p></main>
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
         : page === 'alerts' ? (alerts ? <Alerts list={alerts} onChange={askAlerts} change={change} /> : <main class="center"><p class="soft">{setup.alerts ? 'Loading…' : 'There are no alerts here.'}</p></main>)
+        : page === 'files' ? (follows ? <LogFiles list={follows} db={db} own={own} databases={setup.databases} onChange={askFollows} onAllowed={() => { setInfo({ ...info, manage: true }); void begin() }} change={change} /> : <main class="center"><p class="soft">{setup.follows ? 'Loading…' : 'No files are followed here.'}</p></main>)
         : page === 'manage' ? (info.manage ? <Manage key={`${db}/${visit}`} db={db} loader={loader} onSignIn={again} /> : <main class="center"><p class="soft">Changes are switched off for this database.{own && ' You can switch them on under "Databases".'}</p></main>)
         : page === 'overview' ? <Overview key={`${db}/${visit}`} db={db} onIndex={index => change({ ...START, db, index })} onSignIn={again} />
         : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
         : page === 'esql' ? (setup.console ? <Esql key={`${db}/${visit}`} view={view} change={change} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">ES|QL is switched off here.</p></main>)
-        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} />{loader && <p class="row load-row">{loader}<span class="soft small">CSV, JSON or a log: it becomes an index. You can also drop it here.</span></p>}<List links={setup.links} /></div></main>
+        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} />{loader && <p class="row load-row">{loader}<span class="soft small">CSV, JSON or a log: it becomes an index. You can also drop it here.</span></p>}{follows?.changeable && <p class="row load-row"><button type="button" class="second" onClick={() => change({ page: 'files' })}>Follow a log file</button><span class="soft small">Each line that comes can be searched at once.</span></p>}<List links={setup.links} /></div></main>
         : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} onImport={() => setImporting({})} />}
       {importing && info?.state === 'ready' && <Importer db={db} {...importing} onClose={() => setImporting(null)} onDone={hash => { setImporting(null); change(decodeView(hash)) }} />}
     </>
   )
 }
 
-const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['esql', 'ES|QL'], ['console', 'Console'], ['overview', 'Overview'], ['alerts', 'Alerts'], ['manage', 'Manage']]
+const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['esql', 'ES|QL'], ['console', 'Console'], ['overview', 'Overview'], ['alerts', 'Alerts'], ['files', 'Log files'], ['manage', 'Manage']]
 
 /** The fields of the index, which the search and the dashboard both need. */
 function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => void; onImport: () => void }) {
@@ -263,11 +266,13 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const following = view.live && !!time && !view.oldestFirst && !view.sort && 'last' in view.range
   const rows = useRef<Hit[]>([])
   rows.current = hits ?? []
+  const older = useRef(false)
+  older.current = !!cursor
   const ready = !busy && hits !== null && !error
   useEffect(() => {
     if (!following || !ready) return
     const stop = new AbortController()
-    const follower = new Follower(Date.now(), setup.ids, rows.current)
+    const follower = new Follower(Date.now(), setup.ids, rows.current, older.current)
     let timer = 0
     let looks = 0
     let drawn = 0

@@ -114,6 +114,19 @@ test('late documents are neither lost nor told twice', async () => {
   }
 })
 
+test('what was there before the live view is not new', async () => {
+  const now = Date.parse('2027-01-01T00:00:00Z')
+  const all = Array.from({ length: 50 }, (_, i) => ({ _index: 'i', _id: `${i}`, sort: [now - i * 100] }))
+  const look = async (more: boolean) => {
+    const f = new Follower(now, 1000, all.slice(5, 15), more)
+    const first = await f.look(now, async () => all)
+    const late = { _index: 'i', _id: 'late', sort: [now - 20_000] }
+    return [first.length, (await f.look(now + 2000, async () => [...all, late])).length, f.count]
+  }
+  assert.deepEqual(await look(true), [5, 1, 6])
+  assert.deepEqual(await look(false), [40, 1, 41])
+})
+
 test('the live view says when it cannot keep up', async () => {
   const { told, behind } = await follow(9000, 10)
   assert.equal(behind, true)

@@ -12,8 +12,8 @@ export type Filter =
   /** Messages of a kind, with * for what changes. `words`: the database keeps the words of the field, and not the whole. */
   | { op: 'like' | 'unlike'; field: string; pattern: string; words: boolean }
 
-export type Page = 'search' | 'dashboard' | 'console' | 'overview' | 'esql' | 'alerts' | 'manage'
-const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview', 'esql', 'alerts', 'manage']
+export type Page = 'search' | 'dashboard' | 'console' | 'overview' | 'esql' | 'alerts' | 'files' | 'manage'
+const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview', 'esql', 'alerts', 'files', 'manage']
 
 /** All that is being looked at. It is kept in the address, so that a link shows the same to someone else. */
 export type View = {

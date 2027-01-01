@@ -1,0 +1,12 @@
+[
+  {"text": "2027-01-01T10:00:00.123456Z ERROR it broke\njava.lang.Oops: x\n\tat a.b(C.java:1)\n\n2027-01-01 10:00:01,5 +0600 [warning] slow\r\n",
+   "docs": [{"@timestamp": "2027-01-01T10:00:00.123456Z", "level": "error", "message": "2027-01-01T10:00:00.123456Z ERROR it broke\njava.lang.Oops: x\n\tat a.b(C.java:1)"}, {"@timestamp": "2027-01-01T04:00:01.500Z", "level": "warn", "message": "2027-01-01 10:00:01,5 +0600 [warning] slow"}]},
+  {"text": "1.2.3.4 - - [01/Jan/2027:12:00:00 +0600] \"GET /a?b=1 HTTP/1.1\" 200 512 \"-\" \"curl/8\"\n::1 - ann [01/Jan/2027:12:00:01 +0600] \"\\x16\\x03\" 400 -\n",
+   "docs": [{"@timestamp": "2027-01-01T06:00:00.000Z", "message": "1.2.3.4 - - [01/Jan/2027:12:00:00 +0600] \"GET /a?b=1 HTTP/1.1\" 200 512 \"-\" \"curl/8\"", "client_ip": "1.2.3.4", "status": "200", "method": "GET", "path": "/a?b=1", "bytes": "512", "user_agent": "curl/8"}, {"@timestamp": "2027-01-01T06:00:01.000Z", "message": "::1 - ann [01/Jan/2027:12:00:01 +0600] \"\\x16\\x03\" 400 -", "client_ip": "::1", "user": "ann", "status": "400"}]},
+  {"text": "2027-01-01 10:00:00.123 UTC [1] LOG:  ready\n2027-01-01 10:00:00+03 mac installd: done\n2027-01-01 10:00:00-0330 x\n",
+   "docs": [{"@timestamp": "2027-01-01T10:00:00.123Z", "message": "2027-01-01 10:00:00.123 UTC [1] LOG:  ready"}, {"@timestamp": "2027-01-01T07:00:00.000Z", "message": "2027-01-01 10:00:00+03 mac installd: done"}, {"@timestamp": "2027-01-01T13:30:00.000Z", "message": "2027-01-01 10:00:00-0330 x"}]},
+  {"text": "time=\"2027-01-01T10:00:00Z\" level=warning msg=\"slow\"\nts=2027-01-01T10:00:01Z level=\"error\" msg=x\n",
+   "docs": [{"@timestamp": "2027-01-01T10:00:00.000Z", "level": "warn", "message": "time=\"2027-01-01T10:00:00Z\" level=warning msg=\"slow\""}, {"@timestamp": "2027-01-01T10:00:01.000Z", "level": "error", "message": "ts=2027-01-01T10:00:01Z level=\"error\" msg=x"}]},
+  {"text": "\u001b[2m2027-01-01T10:00:00.5Z\u001b[0m \u001b[32m INFO\u001b[0m started\n1767323472.25 DEBUG_x and INFORMATION\n1767323472250 PANIC\n",
+   "docs": [{"@timestamp": "2027-01-01T10:00:00.500Z", "level": "info", "message": "2027-01-01T10:00:00.5Z  INFO started"}, {"@timestamp": "2026-01-02T03:11:12.250Z", "message": "1767323472.25 DEBUG_x and INFORMATION"}, {"@timestamp": "2026-01-02T03:11:12.250Z", "level": "fatal", "message": "1767323472250 PANIC"}]}
+]

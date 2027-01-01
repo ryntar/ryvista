@@ -33,6 +33,7 @@ megabytes of memory, no internet and no server needed. It only reads, unless you
 * **Dashboards** of numbers, lines, bars, parts of the whole, heat maps, tables, maps, top values and text: counts, averages, sums,
   percentiles, different values and formulas, as `count(level: error) / count() * 100`, also beside the time before. Fields to choose from stand above them, and a panel can look at
   another index. Ryvista suggests the first panels from the fields of your index.
+* **Log files of your computer**: choose a file or a folder, and every line that comes can be searched a moment later.
 * **Dashboards from Kibana**: choose the file that Kibana exports, and see what came over and what could not.
 * **Maps** of where documents are. The outlines of the countries are in the program; there are no streets.
 * **ES|QL**: questions in the language of the database, as a table and a chart.
@@ -143,6 +144,32 @@ to = "ann@example.com, ben@example.com"
 name = "chat"
 kind = "web"                       # Slack, Mattermost, Discord, or anything that takes JSON
 url_file = "/etc/ryvista/hook"
+```
+
+## Following log files
+
+Without a program that collects logs: Ryvista reads the files itself. In its window open "Log files" and choose a file, a folder, or write a
+name with a star, like `/var/log/*.log`. You see what the first lines become before anything is written. JSON in lines keeps its fields; of other lines
+Ryvista finds the time and the level, a stack trace stays with the line it belongs to, and the lines of a web server get the address, the path and
+the status. Files that are packed, and folders inside of the folder, are left out.
+
+* A file that gets another name, or is copied and emptied, is read to its end, and the new one goes on.
+* Each line is there once, also after Ryvista or the database was stopped in the middle of it. What is written while Ryvista is closed is
+  read at the next start. Lost is only what is deleted or packed before Ryvista has read it.
+* A line the index does not take as it is, because a field has another type there, can still be found as text.
+* Documents can be kept for some days only. Then those from these files are deleted when they are older, and no others.
+
+On a server the files stand in the config file, and the page shows how far they are:
+
+```toml
+state = "/var/lib/ryvista/files.json"   # at the top: Ryvista writes there how far it has read
+
+[[follow]]
+database = "shop"                       # its user has to be allowed to make the index and to write into it
+path = "/var/log/shop/*.log"
+index = "logs-shop"
+keep = "30d"                            # for ever, when it is left out
+# only_new = true                       # leaves out what was in the files before
 ```
 
 ## Changing things in the database

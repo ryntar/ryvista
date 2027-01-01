@@ -23,7 +23,12 @@ export class Follower {
   private last: number
   private limit: number
 
-  constructor(now: number, limit: number, known: Hit[] = []) {
+  /** What is not newer than this was there before, below the rows that were shown. */
+  private before = -Infinity
+
+  /** `more`: there are older documents than the known ones. */
+  constructor(now: number, limit: number, known: Hit[] = [], more = false) {
+    if (more && known.length) this.before = Math.min(...known.map(timeOf))
     this.last = now
     this.limit = limit
     for (const h of known) this.seen.set(nameOf(h), timeOf(h))
@@ -44,7 +49,7 @@ export class Follower {
         const name = nameOf(h)
         if (this.seen.has(name)) continue
         this.seen.set(name, timeOf(h))
-        fresh.push(h)
+        if (timeOf(h) > this.before) fresh.push(h)
       }
       page++
       const full = hits.length >= this.limit
@@ -62,6 +67,7 @@ export class Follower {
       }
       to = next
     }
+    this.before = -Infinity
     this.count += fresh.length
     this.last = now
     for (const [name, time] of this.seen) if (time < now - 2 * BACK) this.seen.delete(name)
