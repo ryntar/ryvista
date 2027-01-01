@@ -164,7 +164,14 @@ the status. Files that are packed, and folders inside of the folder, are left ou
 * Each line is there once, also after Ryvista or the database was stopped in the middle of it. What is written while Ryvista is closed is
   read at the next start. Lost is only what is deleted or packed before Ryvista has read it.
 * A line the index does not take as it is, because a field has another type there, can still be found as text.
-* Documents can be kept for some days only. Then those from these files are deleted when they are older, and no others.
+* Documents can be kept for some days only. Then those from these files are deleted when they are older, and no others: a document
+  has the path in `ryvista.follow`, and in `ryvista.source` a number of this Ryvista, as another computer may have the same path.
+* When the file in which Ryvista keeps how far it has read is broken, it is set aside as `….broken`, and only what comes from then on is read:
+  Ryvista says so, as all the lines before would be there twice. To read them all the same, choose "Read from the beginning again", or on a
+  server follow the files into a new index.
+* A link is followed when root, the owner of the file it leads to, or the user of Ryvista made it. Any other one is left out and told, as
+  whoever may write into the folder could have files shown that only Ryvista can read.
+* Letters have to be UTF-8. Ryvista tells when they are not.
 
 On a server the files stand in the config file, and the page shows how far they are:
 

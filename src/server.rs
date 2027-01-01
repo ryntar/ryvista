@@ -18,6 +18,7 @@ use axum::{
 use futures_util::StreamExt;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     alerts::{self, Alerts},
@@ -38,6 +39,10 @@ const WINDOW: &str = "ryvista-window";
 /// A session ends after this time without a request.
 const IDLE: Duration = Duration::from_secs(12 * 3600);
 const SESSIONS: usize = 10_000;
+/// Names whose wrong passwords are counted, for how long, and how many wait for one name at the same time.
+const NAMES: usize = 10_000;
+const FORGOTTEN: Duration = Duration::from_secs(900);
+const PLACES: usize = 20;
 /// The longest request of a page: the names of 500 documents.
 const REQUEST: usize = 512 << 10;
 /// The longest one of someone who has not signed in.
@@ -61,6 +66,10 @@ pub struct App {
     pub console: bool,
     pub links: Vec<Link>,
     pub sessions: Sessions,
+    /// Who tries to sign in.
+    pub guesses: Guesses,
+    /// Answers with formulas that are taken apart at the same time.
+    pub formulas: Semaphore,
     pub alerts: Alerts,
     pub follows: Follows,
 }
@@ -122,6 +131,15 @@ impl Sessions {
         s.logins.get(db).cloned()
     }
 
+    /// The same database has another name.
+    fn rename(&self, old: &str, new: &str) {
+        for s in self.0.lock().unwrap().values_mut() {
+            if let Some(login) = s.logins.remove(old) {
+                s.logins.insert(new.into(), login);
+            }
+        }
+    }
+
     /// Nobody is signed in to this database any longer.
     fn forget(&self, db: &str) {
         for s in self.0.lock().unwrap().values_mut() {
@@ -140,6 +158,86 @@ impl Sessions {
     }
 }
 
+/// A database and a name in it.
+type Who = (String, String);
+
+/// Passwords that were wrong. Who guesses waits longer and longer, and nobody is locked out.
+pub struct Guesses {
+    all: Mutex<HashMap<Who, Guess>>,
+    /// So many passwords are checked at the same time, of all people.
+    checks: Semaphore,
+}
+
+#[derive(Clone)]
+struct Guess {
+    wrong: u32,
+    last: Instant,
+    /// Those that wait for this name.
+    waiting: Arc<Semaphore>,
+}
+
+impl Default for Guesses {
+    fn default() -> Self {
+        Self {
+            all: Default::default(),
+            checks: Semaphore::new(4),
+        }
+    }
+}
+
+impl Guesses {
+    /// So long after the last wrong password the next one is looked at.
+    fn pause(wrong: u32) -> Duration {
+        match wrong {
+            0..3 => Duration::ZERO,
+            n => Duration::from_millis(500 << (n - 3).min(5)).min(Duration::from_secs(10)),
+        }
+    }
+
+    /// Waits as long as this name has to. The permit is one of the places for it.
+    async fn turn(&self, who: &Who) -> Result<Option<OwnedSemaphorePermit>, Error> {
+        let Some(g) = self.all.lock().unwrap().get(who).cloned() else {
+            return Ok(None);
+        };
+        let Ok(place) = g.waiting.try_acquire_owned() else {
+            let text = "Very many passwords are being tried for this name. Try it again in a moment";
+            return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, text));
+        };
+        tokio::time::sleep(Self::pause(g.wrong)).await;
+        Ok(Some(place))
+    }
+
+    fn right(&self, who: &Who) {
+        self.all.lock().unwrap().remove(who);
+    }
+
+    fn wrong(&self, who: &Who) {
+        let mut all = self.all.lock().unwrap();
+        if !all.contains_key(who) && all.len() >= NAMES {
+            all.retain(|_, g| g.last.elapsed() < FORGOTTEN);
+            if all.len() >= NAMES
+                && let Some(oldest) = all.iter().min_by_key(|(_, g)| g.last).map(|(w, _)| w.clone())
+            {
+                all.remove(&oldest);
+            }
+        }
+        let g = all.entry(who.clone()).or_insert_with(|| Guess {
+            wrong: 0,
+            last: Instant::now(),
+            waiting: Arc::new(Semaphore::new(PLACES)),
+        });
+        if g.last.elapsed() > FORGOTTEN {
+            g.wrong = 0;
+        }
+        (g.wrong, g.last) = (g.wrong.saturating_add(1), Instant::now());
+        // (the first, the second, the fourth … : the log does not grow with every guess)
+        if g.wrong.is_power_of_two() {
+            let (db, name) = (&who.0, who.1.chars().take(100).collect::<String>());
+            eprintln!("ryvista: wrong password for {name:?} in {db:?}, {} so far", g.wrong);
+        }
+    }
+}
+
 pub fn router(app: Arc<App>) -> Router {
     // what people keep in the window of the desktop program. Anyone else is refused before the request is read
     let kept = Router::new()
@@ -150,6 +248,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/follow", post(follow::put))
         .route("/follow/remove", post(follow::remove))
         .route("/follow/again", post(follow::again))
+        .route("/follow/older", post(follow::count_older))
         .route("/follow/look", post(follow::look))
         .route("/targets", post(alerts::put_target))
         .route("/targets/remove", post(alerts::remove_target))
@@ -552,12 +651,21 @@ async fn login(State(app): Shared, headers: HeaderMap, Body(l): Body<Login>) -> 
     } else {
         db::api_key(&l.api_key)?
     };
-    match db
+    // (a key is too long to be guessed)
+    let who = l.api_key.trim().is_empty().then(|| (l.db.clone(), l.user.clone()));
+    let _try = match &who {
+        Some(who) => Some(app.guesses.turn(who).await?),
+        None => None,
+    };
+    let turn = app.guesses.checks.acquire().await.expect("it is never closed");
+    let said = db
         .read(Some(&auth), Method::GET, "/_security/_authenticate", None)
-        .await
-    {
-        Ok(_) => {}
+        .await;
+    drop(turn);
+    match said {
+        Ok(_) => who.iter().for_each(|who| app.guesses.right(who)),
         Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+            who.iter().for_each(|who| app.guesses.wrong(who));
             // (slow enough to make guessing hopeless, on top of what the database does)
             tokio::time::sleep(Duration::from_millis(500)).await;
             return Err(Error::new(StatusCode::FORBIDDEN, "The database does not accept this"));
@@ -626,22 +734,55 @@ async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Val
     config::check(&mut d)?;
     // (says what is wrong with the certificate before anything is kept)
     Db::new(&d)?;
+    let was = own.databases().into_iter().find(|x| Some(&x.name) == p.old.as_ref());
+    let name = d.name.clone();
+    let same = |x: &Database| (&x.url, &x.ssh, &x.ca_cert) == (&d.url, &d.ssh, &d.ca_cert);
+    let same = was.as_ref().is_some_and(same);
     own.put(p.old.as_deref(), d)?;
-    // (the password was for the address as it was)
-    for name in [Some(p.name.trim()), p.old.as_deref()].into_iter().flatten() {
-        app.sessions.forget(name);
+    if let Some(was) = was.filter(|x| x.name != name) {
+        // what looks into it or writes into it knows it by its name
+        let rename = |old: &str, new: &str| {
+            let alerts = app.alerts.rename_database(old, new);
+            alerts.and_then(|()| app.follows.rename_database(old, new))
+        };
+        if let Err(e) = rename(&was.name, &name) {
+            let _ = rename(&name, &was.name);
+            let _ = own.put(Some(&name), was);
+            return Err(e);
+        }
+        app.sessions.rename(&was.name, &name);
+    }
+    if !same {
+        // (the password was for the address as it was)
+        app.sessions.forget(&name);
     }
     app.reopen();
     Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]
-struct Named {
+struct Gone {
     name: String,
+    /// Someone was told what looks into it, and wants that to go too.
+    #[serde(default)]
+    with_all: bool,
 }
 
-async fn remove_database(State(app): Shared, Body(r): Body<Named>) -> Result<Json<Value>, Error> {
-    own(&app)?.remove(&r.name)?;
+async fn remove_database(State(app): Shared, Body(r): Body<Gone>) -> Result<Json<Value>, Error> {
+    let own = own(&app)?;
+    let (alerts, files) = (app.alerts.of_database(&r.name), app.follows.of_database(&r.name));
+    if !r.with_all && !(alerts.is_empty() && files.is_empty()) {
+        let (a, f) = (
+            alerts.iter().map(|n| format!("the alert {n:?}")),
+            files.iter().map(|n| format!("the log files {n}")),
+        );
+        let all: Vec<String> = a.chain(f).collect();
+        let text = format!("It is used by {}", all.join(", "));
+        return Err(Error::new(StatusCode::CONFLICT, text));
+    }
+    app.alerts.remove_database(&r.name)?;
+    app.follows.remove_database(&r.name)?;
+    own.remove(&r.name)?;
     app.sessions.forget(&r.name);
     app.reopen();
     Ok(Json(json!({})))
@@ -718,24 +859,28 @@ async fn spread(Reader { db, auth }: Reader, Body(r): Body<Spread>) -> Answer {
         .await
 }
 
-async fn places(Reader { db, auth }: Reader, Body(r): Body<Places>) -> Answer {
+async fn places(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<Places>) -> Answer {
     let path = query::counts(&r.scope)?;
     let body = Some(r.scope.dressed(r.body()?)?);
     match r.last()? {
         None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
         Some(last) => {
+            // (such an answer is taken apart here, and takes many times its length)
+            let _turn = app.formulas.acquire().await.expect("it is never closed");
             let v = db.read_long(auth.as_ref(), Method::POST, &path, body).await?;
             Ok(Json(last(v)).into_response())
         }
     }
 }
 
-async fn chart(Reader { db, auth }: Reader, Body(r): Body<Chart>) -> Answer {
+async fn chart(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<Chart>) -> Answer {
     let path = query::counts(&r.scope)?;
     let body = Some(r.scope.dressed(r.body()?)?);
     match r.last()? {
         None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
         Some(last) => {
+            // (such an answer is taken apart here, and takes many times its length)
+            let _turn = app.formulas.acquire().await.expect("it is never closed");
             let v = db.read_long(auth.as_ref(), Method::POST, &path, body).await?;
             Ok(Json(last(v)).into_response())
         }
@@ -824,7 +969,7 @@ async fn computed(Reader { db, auth }: Reader, Body(r): Body<Trying>) -> Result<
         query::index_path(&r.scope.index)?
     );
     let v = db
-        .read(
+        .read_long(
             auth.as_ref(),
             Method::POST,
             &path,
@@ -832,10 +977,16 @@ async fn computed(Reader { db, auth }: Reader, Body(r): Body<Trying>) -> Result<
         )
         .await?;
     let all = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
+    // (only to look at)
+    let cut = |v: &Value| match v {
+        Value::String(s) if s.len() > 1000 => s.chars().take(300).chain(['…']).collect::<String>().into(),
+        v => v.clone(),
+    };
     let values = all
         .iter()
         .map(|h| &h["fields"][&r.computed.name][0])
-        .filter(|v| !v.is_null());
+        .filter(|v| !v.is_null())
+        .map(cut);
     Ok(Json(json!({"type": kind, "values": values.collect::<Vec<_>>()})))
 }
 

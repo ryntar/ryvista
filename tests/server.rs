@@ -31,6 +31,8 @@ struct Database {
     busy: Arc<Mutex<u32>>,
     /// How many documents are found in `counted`.
     count: Arc<Mutex<u32>>,
+    /// A request that is longer is refused, as by a proxy. 0: none is.
+    most: Arc<Mutex<usize>>,
 }
 
 /// Takes documents as a database does: none twice, no number that is a word, and sometimes nothing at all.
@@ -103,7 +105,15 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
         }
         "/closed/_refresh" => StatusCode::FORBIDDEN.into_response(),
         "/broken/_refresh" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        p if p.ends_with("/_bulk") && (1..body.len()).contains(&*db.most.lock().unwrap()) => {
+            StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        }
         p if p.ends_with("/_bulk") => bulk(&db, &body),
+        "/there/_mapping" if m == Method::GET => {
+            let known = json!({"properties": {"follow": {"type": "text"}}});
+            axum::Json(json!({"there": {"mappings": {"properties": {"ryvista": known}}}})).into_response()
+        }
+        p if p.ends_with("/_count") => axum::Json(json!({"count": 7})).into_response(),
         p if m == Method::GET && p.ends_with("/_mapping") => StatusCode::NOT_FOUND.into_response(),
         "/counted/_search" => {
             axum::Json(json!({"hits": {"total": {"value": *db.count.lock().unwrap()}}})).into_response()
@@ -161,7 +171,7 @@ async fn only_reading_requests_reach_the_database() {
     for (path, body) in [
         ("fields", json!({"index": "logs-*"})),
         ("search", json!({"scope": scope})),
-        ("drawn", json!({"scope": scope, "field": "message"})),
+        ("drawn", json!({"scope": scope, "field": "message", "size": 1000})),
         (
             "computed",
             json!({"scope": scope, "computed": {"name": "x", "formula": "ms / 2", "from": [["ms", "number"]]}}),
@@ -1383,7 +1393,8 @@ async fn log_files_are_followed() {
     // what does not fit is there as text, with its time
     assert_eq!(find("10:00:01")["@timestamp"], "2027-01-01T10:00:01.000Z");
     assert!(find("10:00:01")["message"].as_str().unwrap().contains("\"n\": \"x\""));
-    assert_eq!(find("\"n\":2")["ryvista"], json!({"follow": path, "file": path}));
+    let from = &find("\"n\":2")["ryvista"];
+    assert_eq!((&from["follow"], &from["file"]), (&json!(path), &json!(path)));
     let asked = db.asked.lock().unwrap().clone();
     let made = asked.iter().find(|a| a.0 == "PUT /logs-shop").unwrap();
     assert!(made.1.contains("\"date_detection\":false"));
@@ -1606,4 +1617,274 @@ async fn a_database_behind_a_server() {
     assert!(!ours("-0"));
     assert!(ends().len() >= 3 && ends().iter().all(|f| !f.exists()), "{:?}", ends());
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The program of the window with a folder of its own, and a database it may change.
+struct Window {
+    folder: std::path::PathBuf,
+    db: Database,
+    client: Client,
+    url: String,
+    cookie: String,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Window {
+    async fn new(name: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!("ryvista-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("logs")).unwrap();
+        let mut w = Self {
+            folder,
+            db: Database::default(),
+            client: {
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                Client::builder().no_proxy().build().unwrap()
+            },
+            url: String::new(),
+            cookie: String::new(),
+            task: None,
+        };
+        w.begin().await;
+        let to = w.upstream().await;
+        w.post("databases", json!({"name": "one", "url": to, "manage": true}))
+            .await;
+        w
+    }
+
+    async fn upstream(&self) -> String {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!("http://{}", upstream.local_addr().unwrap());
+        let router = Router::new().fallback(database).with_state(self.db.clone());
+        tokio::spawn(async move { axum::serve(upstream, router).await });
+        to
+    }
+
+    /// Starts the program, as if it had been closed.
+    async fn begin(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+        let file = |n: &str| self.folder.join(n);
+        let own = ryvista::own::Own::read(file("desktop.json"), file("files")).unwrap();
+        let alerts = ryvista::alerts::Alerts::read(file("alerts.json")).unwrap();
+        let follows = ryvista::follow::Follows::read(file("follow.json"), file("places.json")).unwrap();
+        self.cookie = format!("ryvista-window={}", own.key);
+        let app = Arc::new(ryvista::desktop(own, alerts, follows));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.url = format!("http://{}/api", listener.local_addr().unwrap());
+        self.task = Some(tokio::spawn(async move {
+            let _ = ryvista::serve(listener, app, std::future::pending()).await;
+        }));
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        ask(&self.client, &format!("{}/{path}", self.url), &self.cookie, body).await
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let r = self
+            .client
+            .get(format!("{}/{path}", self.url))
+            .header("cookie", &self.cookie);
+        r.send().await.unwrap().json().await.unwrap()
+    }
+
+    fn log(&self, name: &str) -> String {
+        self.folder.join("logs").join(name).to_str().unwrap().into()
+    }
+
+    fn add(&self, name: &str, text: &str) {
+        use std::io::Write;
+        let mut f = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.log(name))
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn follow(&self, name: &str, index: &str) -> Value {
+        json!({"on": true, "db": "one", "path": self.log(name), "index": index, "from_start": true})
+    }
+
+    /// Waits until so many documents were written, and sees that no more come.
+    async fn until(&self, n: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            if self.db.kept.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let kept: Vec<Value> = self.db.kept.lock().unwrap().values().cloned().collect();
+        assert_eq!(kept.len(), n);
+        kept
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn numbered(from: usize, to: usize) -> String {
+    (from..to).map(|n| format!("{{\"n\": {n}}}\n")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_known_again() {
+    let mut w = Window::new("known").await;
+    w.add("a.log", &numbered(0, 3));
+    w.post("follow", w.follow("a.log", "logs")).await;
+    w.until(3).await;
+    // followed no longer, and once more
+    let named = json!({"db": "one", "path": w.log("a.log"), "index": "logs"});
+    assert_eq!(w.post("follow/remove", named.clone()).await.0, StatusCode::OK);
+    w.add("a.log", &numbered(3, 4));
+    w.begin().await;
+    assert_eq!(w.post("follow", w.follow("a.log", "logs")).await.0, StatusCode::OK);
+    w.until(4).await;
+    // the same under another name of the database, for an alert too
+    let alert = json!({"name": "a", "on": true, "db": "one", "index": "logs", "time_field": "@timestamp",
+        "metric": {"op": "count"},
+        "last_ms": 60_000, "every_ms": 600_000, "above": true, "limit": 5, "send": []});
+    let (status, said) = w.post("alerts", json!({"new": alert})).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let to = w.get("state").await["own"][0]["url"].clone();
+    let two = json!({"old": "one", "name": "two", "url": to, "manage": true});
+    assert_eq!(w.post("databases", two).await.0, StatusCode::OK);
+    w.add("a.log", &numbered(4, 5));
+    w.until(5).await;
+    assert_eq!(w.get("follow").await["follows"][0]["follow"]["db"], "two");
+    assert_eq!(w.get("alerts").await["alerts"][0]["alert"]["db"], "two");
+    // it does not go without a word about what needs it
+    let (status, said) = w.post("databases/remove", json!({"name": "two"})).await;
+    let said = said["error"].as_str().unwrap().to_string();
+    assert!(
+        status == StatusCode::CONFLICT && said.contains("the alert \"a\"") && said.contains("a.log"),
+        "{said}"
+    );
+    assert_eq!(w.get("state").await["own"][0]["name"], "two");
+    let (status, _) = w
+        .post("databases/remove", json!({"name": "two", "with_all": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(w.get("follow").await["follows"], json!([]));
+    assert_eq!(w.get("alerts").await["alerts"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_file_of_places_is_told_and_nothing_is_there_twice() {
+    let mut w = Window::new("broken").await;
+    w.add("a.log", &numbered(0, 3));
+    w.post("follow", w.follow("a.log", "logs")).await;
+    w.until(3).await;
+    w.task.take().unwrap().abort();
+    std::fs::write(w.folder.join("places.json"), "{broken").unwrap();
+    w.begin().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    w.add("a.log", &numbered(3, 4));
+    w.until(4).await;
+    assert_eq!(w.get("follow").await["follows"][0]["lost"], true);
+    assert!(w.folder.join("places.broken").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_takes_little_at_once() {
+    let w = Window::new("little").await;
+    *w.db.most.lock().unwrap() = 5_000;
+    let long = format!("{{\"n\": 1, \"t\": \"{}\"}}\n", "x".repeat(6_000));
+    w.add("a.log", &(numbered(0, 50) + &long + &numbered(51, 60)));
+    w.post("follow", w.follow("a.log", "logs")).await;
+    w.until(59).await;
+    let f = &w.get("follow").await["follows"][0];
+    assert_eq!(
+        (&f["written"], &f["failed"], &f["left"]),
+        (&json!(59), &json!(1), &json!(0))
+    );
+    assert!(f["status"]["reasons"][0].as_str().unwrap().contains("at once"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_these_files_wrote_is_too_old() {
+    let w = Window::new("old").await;
+    let today = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    w.add("a.log", &format!("{today} INFO a\n"));
+    let mut f = w.follow("a.log", "there");
+    f["keep_days"] = json!(1);
+    w.post("follow", f).await;
+    let source = w.until(1).await[0]["ryvista"]["source"].as_str().unwrap().to_string();
+    assert_eq!(source.len(), 20);
+    let asked = w.db.asked.lock().unwrap().clone();
+    let body = |path: &str| asked.iter().find(|a| a.0 == path).unwrap().1.clone();
+    // an index that is there learns what it does not know
+    let learned: Value = serde_json::from_str(&body("PUT /there/_mapping")).unwrap();
+    let fields = learned["properties"]["ryvista"]["properties"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(fields.keys().collect::<Vec<_>>(), ["file", "source"]);
+    let deleted = body("POST /there/_delete_by_query");
+    for part in [&source, "ryvista.source.keyword", "ryvista.follow.keyword", "now-1d"] {
+        assert!(deleted.contains(part), "{deleted}");
+    }
+    // and the same question is asked before someone decides
+    let older = json!({"db": "one", "path": w.log("a.log"), "index": "there", "days": 1});
+    assert_eq!(w.post("follow/older", older).await.1, json!({"count": 7}));
+    let counted = w.db.asked.lock().unwrap().last().unwrap().clone();
+    assert_eq!(counted, ("POST /there/_count".into(), deleted));
+}
+
+/// Who guesses waits longer and longer. Who knows the password gets in all the same, and the count begins anew.
+#[tokio::test]
+async fn passwords_are_not_guessed_quickly() {
+    let db = Database {
+        users: true,
+        ..Default::default()
+    };
+    let (url, c) = start(&db, &[]).await.unwrap();
+    let to = format!("{url}/api/login");
+    let login = |user: &str, password: &str| json!({"db": "db", "user": user, "password": password});
+    let wrong = login("reader", "x");
+    let tries = async || {
+        let tries = futures_util::future::join_all((0..4).map(|_| ask(&c, &to, "", wrong.clone())));
+        assert!(tries.await.iter().all(|t| t.0 == StatusCode::FORBIDDEN));
+    };
+    tries().await;
+    assert_eq!(ask(&c, &to, "", login("reader", "secret")).await.0, StatusCode::OK);
+    let began = std::time::Instant::now();
+    assert_eq!(ask(&c, &to, "", login("reader", "secret")).await.0, StatusCode::OK);
+    assert!(began.elapsed() < Duration::from_millis(500));
+    tries().await;
+    let began = std::time::Instant::now();
+    let many = futures_util::future::join_all((0..60).map(|_| ask(&c, &to, "", wrong.clone())));
+    // another name is not held up
+    let other = async {
+        ask(&c, &to, "", login("other", "x")).await;
+        began.elapsed()
+    };
+    let (many, other) = tokio::join!(many, other);
+    let refused = many.iter().filter(|t| t.0 == StatusCode::TOO_MANY_REQUESTS).count();
+    assert!(refused >= 30, "{refused}");
+    assert!(other < Duration::from_secs(1), "{other:?}");
+    assert!(began.elapsed() > Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn one_panel_does_not_ask_for_millions_of_numbers() {
+    let (url, c) = start(&Database::default(), &[]).await.unwrap();
+    let chart = |bars: i64, size: usize| {
+        let scope = json!({"index": "a", "time": {"field": "t", "from": 0, "to": bars * 1000}});
+        json!({"scope": scope, "over": {"interval_ms": 1000, "time_zone": "UTC"}, "split": {"field": "a", "size": size},
+            "metric": {"op": "avg", "field": "n"}, "more": [{"op": "max", "field": "n"}]})
+    };
+    let to = format!("{url}/api/db/db/chart");
+    assert_eq!(ask(&c, &to, "", chart(500, 50)).await.0, StatusCode::OK);
+    let (status, said) = ask(&c, &to, "", chart(900, 50)).await;
+    assert!(
+        status == 400 && said["error"].as_str().unwrap().contains("too many numbers"),
+        "{said}"
+    );
 }

@@ -70,8 +70,8 @@ export type Target = { name: string } & (
 /** Files of this computer whose lines go into an index. */
 export type Follow = { on: boolean; db: string; path: string; index: string; from_start: boolean; keep_days?: number }
 export type Followed = {
-  follow: Follow; status: { error: string; more: number; plain: number; old: number; reasons: string[]; last: number }
-  files: { path: string; size: number; left: number; note: string }[]; count: number; left: number; written: number; failed: number
+  follow: Follow; status: { error: string; more: number; links: number; plain: number; old: number; reasons: string[]; last: number }
+  files: { path: string; size: number; left: number; note: string }[]; count: number; left: number; written: number; failed: number; lost: boolean
 }
 export type FollowList = { follows: Followed[]; changeable: boolean }
 /** What is at a path of this computer. */
@@ -111,9 +111,12 @@ export type Managed = {
 
 export class Refused extends Error {
   readonly status: number
-  constructor(status: number, message: string) {
+  /** The answer was longer than what is passed on. */
+  readonly cut: boolean
+  constructor(status: number, message: string, cut = false) {
     super(message)
     this.status = status
+    this.cut = cut
   }
 }
 
@@ -133,7 +136,7 @@ async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepa
   }
   const text = await r.text().catch(e => {
     if (signal?.aborted) throw e
-    throw new Refused(0, 'The answer broke off. It may be longer than 32 MB: choose a shorter time or fewer rows.')
+    throw new Refused(0, 'The answer broke off. It may be longer than 32 MB: choose a shorter time or fewer rows.', true)
   })
   let v: unknown
   try {
@@ -162,7 +165,8 @@ export const api = {
   info: (db: string) => call<Info>(at(db, 'info')),
   login: (body: { db: string; user?: string; password?: string; api_key?: string }) => call('login', body),
   putDatabase: (d: Own & { old?: string }) => call('databases', d),
-  removeDatabase: (name: string) => call('databases/remove', { name }),
+  /** `withAll`: also the alerts and log files that need it. Without this they are named, and nothing is removed. */
+  removeDatabase: (name: string, withAll = false) => call('databases/remove', { name, with_all: withAll }),
   /** The desktop program puts a file into the folder for downloads, and says where. */
   async file(name: string, data: Blob) {
     const r = await fetch(`/api/file/${encodeURIComponent(name)}`, { method: 'POST', headers: { 'x-ryvista': '1' }, body: data })
@@ -178,8 +182,7 @@ export const api = {
   putFollow: (f: Follow, deleteOlder = false) => call('follow', { ...f, ...(deleteOlder && { delete_older: true }) }),
   /** How many documents of these files are older than so many days. */
   async olderThan(f: Follow, days: number, s?: AbortSignal) {
-    const scope = { index: f.index, query: '', filters: [{ op: 'is' as const, field: 'ryvista.follow', value: f.path }], time: { field: '@timestamp', nanos: false, from: -62_135_596_800_000, to: Date.now() - days * 86_400_000 } }
-    return (await this.values(f.db, scope, 'ryvista.follow', s, 1)).hits?.total?.value ?? 0
+    return (await call<{ count: number }>('follow/older', { db: f.db, path: f.path, index: f.index, days }, s)).count
   },
   removeFollow: ({ db, path, index }: Follow) => call('follow/remove', { db, path, index }),
   followAgain: ({ db, path, index }: Follow) => call('follow/again', { db, path, index }),
@@ -217,7 +220,13 @@ export const api = {
     return { status: Number(r.headers.get('x-status')), text }
   },
   ids: (db: string, scope: Scope, s?: AbortSignal) => call<Found>(at(db, 'ids'), scope, s),
-  drawn: (db: string, scope: Scope, field: string, s?: AbortSignal) => call<Some>(at(db, 'drawn'), { scope, field }, s),
+  /** Documents drawn at random, with one field: fewer of them when they are so long that the answer breaks off. */
+  async drawn(db: string, scope: Scope, field: string, s?: AbortSignal): Promise<Some> {
+    for (const size of [10_000, 1000, 100]) {
+      try { return await call<Some>(at(db, 'drawn'), { scope, field, size }, s) } catch (e) { if (!(e instanceof Refused && e.cut) || size === 100) throw e }
+    }
+    throw new Error('not reached')
+  },
   docs: (db: string, index: string, docs: Name[], computed: Computed[], s?: AbortSignal) => call<Found>(at(db, 'docs'), { index, docs, computed: sent(computed) }, s),
   /** What a field would be, in some of the newest documents. */
   computed: (db: string, scope: Scope, computed: Computed, s?: AbortSignal) => call<{ type: string; values: unknown[] }>(at(db, 'computed'), { scope, computed: sent([computed])[0] }, s),

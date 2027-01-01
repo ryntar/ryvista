@@ -14,7 +14,7 @@ type Props = { view: View; stamp: string; fields: Field[]; time: Field | null; o
 /** Messages that say the same, each kind once: how many there are, and when. */
 export function Similar({ view, stamp, fields, time, onField, onFilter, onError }: Props) {
   const field = view.group === '-' || !fields.some(f => f.name === view.group) ? messageField(fields) : view.group
-  const [found, setFound] = useState<{ lines: Line[]; total: number; part: boolean; from: number; to: number; field: string } | null>(null)
+  const [found, setFound] = useState<{ lines: Line[]; read: number; total: number; part: boolean; from: number; to: number; field: string } | null>(null)
   const [rare, setRare] = useState(false)
   const [all, setAll] = useState(false)
   const [open, setOpen] = useState('')
@@ -23,7 +23,7 @@ export function Similar({ view, stamp, fields, time, onField, onFilter, onError 
     const stop = new AbortController()
     const now = Date.now()
     api.drawn(view.db, scope(view, time, now), field, stop.signal).then((r: Some) => {
-      setFound({ lines: linesOf(r.hits?.hits ?? [], field, time?.name ?? ''), total: r.hits?.total?.value ?? 0, part: !!(r.timed_out || r._shards?.failed), field, ...bounds(view.range, now) })
+      setFound({ lines: linesOf(r.hits?.hits ?? [], field, time?.name ?? ''), read: r.hits?.hits?.length ?? 0, total: r.hits?.total?.value ?? 0, part: !!(r.timed_out || r._shards?.failed), field, ...bounds(view.range, now) })
     }).catch(e => { if (!stop.signal.aborted) onError(e) })
     return () => stop.abort()
   }, [stamp, field, time])
@@ -32,7 +32,8 @@ export function Similar({ view, stamp, fields, time, onField, onFilter, onError 
 
   if (!field) return <p class="soft empty">There is no text in these documents that could be compared.</p>
   if (!found) return <p class="soft empty">Reading the messages…</p>
-  const drawn = found.lines.length
+  // (also those without this field: the rest of the documents has as many of them)
+  const drawn = found.read
   const whole = drawn >= found.total
   // (of very many documents some were drawn, and the counts are what that means for all)
   const count = (n: number) => (whole || drawn === 0 ? number.format(n) : `≈ ${number.format(Number(((n / drawn) * found.total).toPrecision(2)))}`)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { api, type Own } from './api.ts'
+import { api, Refused, type Own } from './api.ts'
 
 type Done = (name: string) => void
 
@@ -7,6 +7,16 @@ type Done = (name: string) => void
 export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Done; onCancel?: () => void }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [needed, setNeeded] = useState('')
+  const remove = async (withAll: boolean) => {
+    setBusy(true)
+    setError('')
+    try { await api.removeDatabase(old!.name, withAll); onDone('') } catch (e) {
+      if (e instanceof Refused && e.status === 409) setNeeded(e.message)
+      else setError((e as Error).message)
+      setBusy(false)
+    }
+  }
   const run = async (what: Promise<unknown>, name: string) => {
     setBusy(true)
     setError('')
@@ -38,10 +48,11 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
       <label class="check"><input type="checkbox" name="manage" defaultChecked={!!old?.manage} />I want to change things in it too: indices, backups, users. Without this Ryvista only reads.</label>
       <p class="soft small">When the database has users, you sign in next. Ryvista does not keep your password.</p>
       {error && <p class="error" role="alert">{error}</p>}
+      {needed && <div role="alert"><p>{needed}.</p><p class="row"><button type="button" class="primary bad" disabled={busy} onClick={() => void remove(true)}>Remove all of it</button><button type="button" class="link" onClick={() => setNeeded('')}>Leave it as it is</button></p></div>}
       <div class="row">
         <button class="primary" disabled={busy}>{old ? 'Save' : 'Add'}</button>
         {onCancel && <button type="button" class="link" onClick={onCancel}>Cancel</button>}<span class="space" />
-        {old && <button type="button" class="link danger" disabled={busy} onClick={() => run(api.removeDatabase(old.name), '')}>Remove from the list</button>}
+        {old && <button type="button" class="link danger" disabled={busy} onClick={() => void remove(false)}>Remove from the list</button>}
       </div>
     </form>
   )

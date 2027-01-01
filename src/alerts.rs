@@ -504,6 +504,39 @@ impl Alerts {
         Ok(())
     }
 
+    /// The alerts that look into a database.
+    pub fn of_database(&self, db: &str) -> Vec<String> {
+        let kept = self.kept.lock().unwrap();
+        kept.alerts
+            .iter()
+            .filter(|a| a.db == db)
+            .map(|a| a.name.clone())
+            .collect()
+    }
+
+    /// A database has another name: nothing else changes.
+    pub fn rename_database(&self, old: &str, new: &str) -> Result<(), Error> {
+        if self.of_database(old).is_empty() {
+            return Ok(());
+        }
+        self.change(|k| {
+            for a in k.alerts.iter_mut().filter(|a| a.db == old) {
+                a.db = new.into();
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove_database(&self, db: &str) -> Result<(), Error> {
+        if self.of_database(db).is_empty() {
+            return Ok(());
+        }
+        self.change(|k| {
+            k.alerts.retain(|a| a.db != db);
+            Ok(())
+        })
+    }
+
     /// Someone signed in to this database: what could not be checked is checked at once.
     pub fn signed_in(&self, db: &str) {
         let kept = self.kept.lock().unwrap();

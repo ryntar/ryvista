@@ -2,6 +2,7 @@
 pub mod alerts;
 mod computed;
 pub mod config;
+mod connections;
 pub mod console;
 pub mod db;
 pub mod follow;
@@ -19,7 +20,7 @@ pub mod send;
 pub mod server;
 pub mod ssh;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 
 use alerts::Alerts;
 use db::Db;
@@ -71,6 +72,8 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         console: c.console,
         links: c.links.clone(),
         sessions: Default::default(),
+        guesses: Default::default(),
+        formulas: tokio::sync::Semaphore::new(2),
         alerts: Alerts::fixed(c.alerts.clone(), c.targets.clone(), c.url.clone()),
         follows: Follows::fixed(c.follows.clone(), c.state.clone())?,
     })
@@ -91,6 +94,8 @@ pub fn desktop(own: Own, alerts: Alerts, follows: Follows) -> App {
         console: true,
         links: Vec::new(),
         sessions: Default::default(),
+        guesses: Default::default(),
+        formulas: tokio::sync::Semaphore::new(2),
         alerts,
         follows,
     };
@@ -103,25 +108,17 @@ pub async fn serve(
     app: Arc<App>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let stopping = Arc::new(tokio::sync::Notify::new());
-    let told = stopping.clone();
     let (watch, follow, kept) = (app.clone(), app.clone(), app.clone());
-    let graceful = axum::serve(listener, server::router(app)).with_graceful_shutdown(async move {
-        stop.await;
-        told.notify_one();
-    });
-    let end = tokio::select! {
-        r = graceful.into_future() => r,
+    tokio::select! {
+        () = connections::run(listener, server::router(app), stop) => {}
         _ = alerts::run(watch) => unreachable!("alerts are checked for ever"),
         _ = follow::run(follow) => unreachable!("files are followed for ever"),
-        // (searches that are still running are not waited for any longer)
-        _ = async { stopping.notified().await; tokio::time::sleep(Duration::from_secs(3)).await } => Ok(()),
-    };
+    }
     kept.close();
     if let Err(e) = kept.follows.save() {
         eprintln!("ryvista: {e}");
     }
-    end
+    Ok(())
 }
 
 /// Opens an address in the browser of the system.

@@ -6,7 +6,7 @@
 //! time, after a connection that broke or a program that was stopped, is there already.
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -41,9 +41,11 @@ const WAIT: Duration = Duration::from_secs(30);
 /// How often old documents are deleted, and the index is looked at.
 const CLEAN: Duration = Duration::from_secs(3600);
 const CHECK: Duration = Duration::from_secs(60);
-/// Documents of one request.
-const DOCS: usize = 1000;
-/// So many pieces of a file are read before the others have their turn.
+/// The most bytes of one request. A proxy in front of the database may take less: then half of it is tried, and so on.
+const ROOM: usize = 4 << 20;
+/// What is known of files that are followed no longer is kept so long.
+const LEFT: i64 = 365 * 86_400_000;
+/// So many pieces of a file are read before the others have their turn, and fewer when the database is slow.
 const TURN: usize = 16;
 const REASONS: usize = 5;
 /// Files the page shows.
@@ -95,6 +97,8 @@ struct Status {
     error: String,
     /// More files fit than are followed.
     more: usize,
+    /// Links that lead to files of someone else.
+    links: usize,
     /// Documents the database took only as a line of text, and why.
     plain: u64,
     reasons: Vec<String>,
@@ -104,11 +108,18 @@ struct Status {
     last: i64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// What waits until nobody reads, as each task has its places for itself while it runs.
 enum Wish {
-    Forget,
+    /// Followed no longer.
+    Leave,
+    /// Followed once more: from the beginning, or from now on.
+    Back(bool),
     Again,
+    /// It has another key now.
+    Move(String),
 }
+
+type Wishes = Vec<(String, Wish)>;
 
 #[derive(Default)]
 pub struct Follows {
@@ -120,8 +131,7 @@ pub struct Follows {
     places: Mutex<HashMap<String, Places>>,
     now: Mutex<HashMap<String, Status>>,
     dirty: AtomicBool,
-    /// What waits until nobody reads: places that are forgotten, or begin anew.
-    wishes: Mutex<Vec<(String, Wish)>>,
+    wishes: Mutex<Wishes>,
     changed: Notify,
 }
 
@@ -138,12 +148,24 @@ impl Follows {
     }
 
     fn of(path: Option<PathBuf>, state: Option<PathBuf>, kept: Vec<Follow>) -> Result<Self, String> {
-        let mut places: HashMap<String, Places> = match &state {
-            Some(state) => keep::read(state)?,
-            None => HashMap::new(),
+        let read: Option<HashMap<String, Places>> = match &state {
+            Some(state) => keep::whole(state)?,
+            None => Some(HashMap::new()),
         };
+        let lost = read.is_none();
+        let mut places = read.unwrap_or_default();
+        for f in &kept {
+            let p = places.entry(f.key()).or_default();
+            p.lost |= lost;
+            if p.left.is_some() {
+                p.back(f.from_start);
+            }
+        }
         let keys: HashSet<String> = kept.iter().map(Follow::key).collect();
-        places.retain(|k, _| keys.contains(k));
+        for (_, p) in places.iter_mut().filter(|(k, _)| !keys.contains(*k)) {
+            p.left.get_or_insert_with(now);
+        }
+        places.retain(|_, p| p.left.is_none_or(|t| now() - t < LEFT));
         let all = Self {
             path,
             state,
@@ -183,34 +205,72 @@ impl Follows {
             .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, text))
     }
 
-    fn change(&self, f: impl FnOnce(&mut Vec<Follow>) -> Result<(), String>) -> Result<(), Error> {
+    /// Changes the list, and with it what is known of the files.
+    fn change(&self, f: impl FnOnce(&mut Vec<Follow>) -> Result<Wishes, String>) -> Result<(), Error> {
         let path = self.changeable()?;
         let mut kept = self.kept.lock().unwrap();
         let mut next = kept.clone();
-        f(&mut next)?;
+        let wishes = f(&mut next)?;
         keep::write(path, &next, false)?;
         *kept = next;
+        // (before the list can be read by anyone else)
+        self.wishes.lock().unwrap().extend(wishes);
         drop(kept);
         self.changed.notify_one();
         Ok(())
     }
 
-    /// Only when no task is running: each has the places for itself while it reads.
-    fn grant(&self) {
+    /// Does what was waiting, and gives the files that are followed now. Only when no task is running.
+    fn begin(&self) -> Vec<Follow> {
+        let kept = self.kept.lock().unwrap();
         let mut places = self.places.lock().unwrap();
         for (key, wish) in self.wishes.lock().unwrap().drain(..) {
-            match places.get_mut(&key) {
-                Some(p) if wish == Wish::Again => p.again(),
-                _ => drop(places.remove(&key)),
-            }
             self.now.lock().unwrap().remove(&key);
             self.dirty.store(true, Ordering::Relaxed);
+            let Some(mut p) = places.remove(&key) else { continue };
+            let mut to = key;
+            match wish {
+                Wish::Leave => p.left = Some(now()),
+                Wish::Back(from_start) if p.left.is_some() => p.back(from_start),
+                Wish::Back(_) => {}
+                Wish::Again => p.again(),
+                Wish::Move(key) => to = key,
+            }
+            places.insert(to, p);
         }
+        kept.iter().filter(|f| f.on).cloned().collect()
     }
 
-    fn wish(&self, key: String, wish: Wish) {
-        self.wishes.lock().unwrap().push((key, wish));
-        self.changed.notify_one();
+    /// What is read into a database.
+    pub fn of_database(&self, db: &str) -> Vec<String> {
+        let kept = self.kept.lock().unwrap();
+        kept.iter().filter(|f| f.db == db).map(|f| f.path.clone()).collect()
+    }
+
+    /// A database has another name: nothing else changes.
+    pub fn rename_database(&self, old: &str, new: &str) -> Result<(), Error> {
+        if self.of_database(old).is_empty() {
+            return Ok(());
+        }
+        self.change(|all| {
+            let mut wishes = Vec::new();
+            for f in all.iter_mut().filter(|f| f.db == old) {
+                let key = f.key();
+                f.db = new.into();
+                wishes.push((key, Wish::Move(f.key())));
+            }
+            Ok(wishes)
+        })
+    }
+
+    pub fn remove_database(&self, db: &str) -> Result<(), Error> {
+        if self.of_database(db).is_empty() {
+            return Ok(());
+        }
+        self.change(|all| {
+            let gone = all.extract_if(.., |f| f.db == db);
+            Ok(gone.map(|f| (f.key(), Wish::Leave)).collect())
+        })
     }
 
     /// Writes down how far the files were read.
@@ -235,15 +295,7 @@ impl Follows {
 
 pub async fn run(app: Arc<App>) {
     loop {
-        let all: Vec<Follow> = app
-            .follows
-            .kept
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|f| f.on)
-            .cloned()
-            .collect();
+        let all = app.follows.begin();
         let mut tasks = JoinSet::new();
         for f in all {
             tasks.spawn(one(app.clone(), f));
@@ -258,7 +310,6 @@ pub async fn run(app: Arc<App>) {
         }
         // (what was being sent is sent again, and is there once all the same)
         tasks.shutdown().await;
-        app.follows.grant();
     }
 }
 
@@ -266,25 +317,37 @@ pub async fn run(app: Arc<App>) {
 async fn one(app: Arc<App>, f: Follow) {
     let key = f.key();
     let mut wait = EVERY;
-    let mut checked: Option<Instant> = None;
-    let mut cleaned: Option<Instant> = None;
+    let mut done = Done {
+        checked: None,
+        cleaned: None,
+        room: ROOM,
+    };
     loop {
-        let pass = pass(&app, &f, &key, &mut checked, &mut cleaned).await;
-        let error = pass.err().unwrap_or_default();
+        // (each round looks at the files again: what comes into one does not wait until another was read to its end)
+        let error = loop {
+            match round(&app, &f, &key, &mut done).await {
+                Ok(true) => {}
+                Ok(false) => break String::new(),
+                Err(e) => break e,
+            }
+        };
         wait = if error.is_empty() { EVERY } else { (wait * 2).min(WAIT) };
         app.follows.status(&key, |s| s.error = error);
         tokio::time::sleep(wait).await;
     }
 }
 
-/// Reads and sends everything that is there now.
-async fn pass(
-    app: &App,
-    f: &Follow,
-    key: &str,
-    checked: &mut Option<Instant>,
-    cleaned: &mut Option<Instant>,
-) -> Result<(), String> {
+/// What a task remembers from one round to the next.
+struct Done {
+    /// When the index was looked at, and when old documents were deleted.
+    checked: Option<Instant>,
+    cleaned: Option<Instant>,
+    /// So many bytes the database takes at once.
+    room: usize,
+}
+
+/// Reads and sends some of what is there now. True when there is more.
+async fn round(app: &App, f: &Follow, key: &str, done: &mut Done) -> Result<bool, String> {
     let text = |e: Error| match e.status {
         StatusCode::UNAUTHORIZED if app.own.is_some() => format!("Sign in to {} first", f.db),
         StatusCode::UNAUTHORIZED => format!("{} needs a user in the config file", f.db),
@@ -292,25 +355,31 @@ async fn pass(
     };
     let pattern = f.check()?;
     let mut places = app.follows.places.lock().unwrap().get(key).cloned().unwrap_or_default();
-    let from_start = f.from_start;
+    let new = places.source.is_empty();
+    if new {
+        places.source = crate::random()[..20].into();
+    }
+    // (when nobody knows how far they were read, all of it would be there twice)
+    let from_start = f.from_start && !places.lost;
     // (a disk may be far away, and slow)
     let looked = blocking(move || {
         let r = places.look(&pattern, from_start, now());
         (places, r)
     });
     let (mut places, looked) = looked.await;
-    let (came, more) = looked?;
-    app.follows.status(key, |s| s.more = more);
+    let looked = looked?;
+    app.follows
+        .status(key, |s| (s.more, s.links) = (looked.more, looked.links));
     app.follows.places.lock().unwrap().insert(key.into(), places.clone());
-    if came {
+    if looked.came || new {
         // the names of the documents have to be known before the first of them is sent
         app.follows.dirty.store(true, Ordering::Relaxed);
         app.follows.save()?;
     }
     let due = |t: &Option<Instant>, every| t.is_none_or(|t| t.elapsed() >= every);
     let reading = places.files.iter().any(|t| t.left() > 0);
-    if !reading && !(f.keep_days.is_some() && due(cleaned, CLEAN)) {
-        return Ok(());
+    if !reading && !(f.keep_days.is_some() && due(&done.cleaned, CLEAN)) {
+        return Ok(false);
     }
     let db = app.at_work(&f.db).map_err(text)?;
     if app.own.is_some() && !db.manage {
@@ -321,87 +390,85 @@ async fn pass(
     }
     let auth = app.own.as_ref().and_then(|_| app.sessions.any(&f.db));
     let auth = auth.as_ref();
-    if let Some(days) = f.keep_days.filter(|_| due(cleaned, CLEAN)) {
-        *cleaned = Some(Instant::now());
+    if let Some(days) = f.keep_days.filter(|_| due(&done.cleaned, CLEAN)) {
+        done.cleaned = Some(Instant::now());
         // (an index that is not there yet has nothing old)
-        match clean(&db, auth, f, days).await {
+        match clean(&db, auth, f, &places.source, days).await {
             Err(e) if e.status != StatusCode::NOT_FOUND => return Err(text(e)),
             _ => {}
         }
     }
-    loop {
-        let mut more = false;
-        for i in 0..places.files.len() {
-            for turn in 0..=TURN {
-                if turn == TURN {
-                    more = true;
+    let mut more = false;
+    for i in 0..places.files.len() {
+        let began = Instant::now();
+        for turn in 0..=TURN {
+            if turn == TURN || turn > 0 && began.elapsed() > EVERY {
+                more = true;
+                break;
+            }
+            let mut file = places.files[i].clone();
+            let (file, read) = blocking(move || {
+                let r = file.read();
+                (file, r)
+            })
+            .await;
+            places.files[i] = file;
+            let mut piece = match read {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                // (the others go on, and this one is tried again)
+                Err(e) => {
+                    places.files[i].trouble = e;
                     break;
                 }
-                let mut file = places.files[i].clone();
-                let (file, read) = blocking(move || {
-                    let r = file.read();
-                    (file, r)
-                })
-                .await;
-                places.files[i] = file;
-                let mut piece = match read {
-                    Ok(Some(p)) => p,
-                    Ok(None) => break,
-                    // (the others go on, and this one is tried again)
-                    Err(e) => {
-                        places.files[i].trouble = e;
-                        break;
-                    }
-                };
-                places.files[i].trouble.clear();
-                let all = piece.docs.len();
-                if let Some(days) = f.keep_days {
-                    let oldest = lines::moment(now() - i64::from(days) * 86_400_000);
-                    piece.docs.retain(|r| r.at >= oldest);
-                }
-                let old = (all - piece.docs.len()) as u64;
-                if due(checked, CHECK) {
-                    ensure(&db, auth, &f.index).await.map_err(text)?;
-                    *checked = Some(Instant::now());
-                }
-                if places.files[i].starts(&piece) {
-                    app.follows.put(key, &places);
-                    app.follows.save()?;
-                }
-                let (path, token) = (places.files[i].path.clone(), places.files[i].token.clone());
-                let sent = match send(&db, auth, f, &path, &token, &piece).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        // (the index may be gone)
-                        *checked = None;
-                        return Err(text(e));
-                    }
-                };
-                let n = piece.docs.len() as u64;
-                places.written += n - sent.failed;
-                places.failed += sent.failed;
-                places.files[i].done(piece);
-                app.follows.put(key, &places);
-                app.follows.status(key, |s| {
-                    s.error.clear();
-                    s.plain += sent.plain;
-                    s.old += old;
-                    if n > 0 {
-                        s.last = now();
-                    }
-                    for r in sent.reasons {
-                        if s.reasons.len() < REASONS && !s.reasons.contains(&r) {
-                            s.reasons.push(r);
-                        }
-                    }
-                });
+            };
+            places.files[i].trouble.clear();
+            let all = piece.docs.len();
+            if let Some(days) = f.keep_days {
+                let oldest = lines::moment(now() - i64::from(days) * 86_400_000);
+                piece.docs.retain(|r| r.at >= oldest);
             }
-        }
-        app.follows.places.lock().unwrap().insert(key.into(), places.clone());
-        if !more {
-            return Ok(());
+            let old = (all - piece.docs.len()) as u64;
+            if due(&done.checked, CHECK) {
+                ensure(&db, auth, &f.index).await.map_err(text)?;
+                done.checked = Some(Instant::now());
+            }
+            if places.files[i].starts(&piece) {
+                app.follows.put(key, &places);
+                app.follows.save()?;
+            }
+            let (path, token) = (places.files[i].path.clone(), places.files[i].token.clone());
+            let from = json!({"follow": f.path, "file": path.to_string_lossy(), "source": places.source});
+            let sent = match send(&db, auth, &f.index, from, &token, &piece, &mut done.room).await {
+                Ok(s) => s,
+                Err(e) => {
+                    // (the index may be gone)
+                    done.checked = None;
+                    return Err(text(e));
+                }
+            };
+            let n = piece.docs.len() as u64;
+            places.written += n - sent.failed;
+            places.failed += sent.failed;
+            places.files[i].done(piece);
+            app.follows.put(key, &places);
+            app.follows.status(key, |s| {
+                s.error.clear();
+                s.plain += sent.plain;
+                s.old += old;
+                if n > 0 {
+                    s.last = now();
+                }
+                for r in sent.reasons {
+                    if s.reasons.len() < REASONS && !s.reasons.contains(&r) {
+                        s.reasons.push(r);
+                    }
+                }
+            });
         }
     }
+    app.follows.places.lock().unwrap().insert(key.into(), places);
+    Ok(more)
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -410,15 +477,33 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("reading a file does not panic")
 }
 
-/// Makes the index when it is not there.
+/// Makes the index when it is not there. One that is there learns the fields that say where a document is from: the database
+/// would make texts of them, which are found by their words only.
 async fn ensure(db: &Db, auth: Option<&HeaderValue>, index: &str) -> Result<(), Error> {
     let index = own_index(index)?;
-    let there = format!("/{index}/_mapping?filter_path=*.mappings.dynamic");
+    let there = format!("/{index}/_mapping?filter_path=*.mappings.dynamic,*.mappings.properties.ryvista.properties");
+    // (a user may write documents and not be allowed to ask for this, or to change it)
+    let allowed = |r: Result<Value, Error>| match r {
+        Err(e) if e.status == StatusCode::FORBIDDEN => Ok(Value::Null),
+        r => r,
+    };
     match db.read(auth, Method::GET, &there, None).await {
         Err(e) if e.status == StatusCode::NOT_FOUND => {}
-        // (a user may write documents and not be allowed to ask for this)
-        Err(e) if e.status == StatusCode::FORBIDDEN => return Ok(()),
-        r => return r.map(drop),
+        r => {
+            let known = allowed(r)?;
+            let has = |m: &Value, field: &str| !m["mappings"]["properties"]["ryvista"]["properties"][field].is_null();
+            let mut new = lines::from_where();
+            // (the type of one that is there stays)
+            new.retain(|name, _| known.as_object().is_some_and(|all| !all.values().all(|m| has(m, name))));
+            if !new.is_empty() {
+                let new = json!({"properties": {"ryvista": {"properties": new}}});
+                allowed(
+                    db.read(auth, Method::PUT, &format!("/{index}/_mapping"), Some(new))
+                        .await,
+                )?;
+            }
+            return Ok(());
+        }
     }
     match db
         .read(auth, Method::PUT, &format!("/{index}"), Some(lines::mapping()))
@@ -435,16 +520,24 @@ async fn ensure(db: &Db, auth: Option<&HeaderValue>, index: &str) -> Result<(), 
     }
 }
 
-/// Deletes what these files wrote, and nobody else, when it is too old.
-async fn clean(db: &Db, auth: Option<&HeaderValue>, f: &Follow, days: u32) -> Result<(), Error> {
+/// What these files wrote, and nobody else, and is older than so many days. Another computer may have files with the same path
+/// and the same index: so the number has to be there too.
+fn older(f: &Follow, source: &str, days: u32) -> Value {
+    // (the second name is there when the database made a text of it, in an index that was there before)
+    let is = |field: &str, value: &str| json!({"bool": {"should": [{"term": {field: value}}, {"term": {format!("{field}.keyword"): value}}]}});
+    json!({"query": {"bool": {"filter": [
+        is("ryvista.follow", &f.path),
+        is("ryvista.source", source),
+        {"range": {"@timestamp": {"lt": format!("now-{days}d")}}},
+    ]}}})
+}
+
+async fn clean(db: &Db, auth: Option<&HeaderValue>, f: &Follow, source: &str, days: u32) -> Result<(), Error> {
     let path = format!(
         "/{}/_delete_by_query?conflicts=proceed&wait_for_completion=false",
         own_index(&f.index)?
     );
-    let query = json!({"query": {"bool": {"filter": [
-        {"term": {"ryvista.follow": f.path}},
-        {"range": {"@timestamp": {"lt": format!("now-{days}d")}}},
-    ]}}});
+    let query = older(f, source, days);
     db.read(auth, Method::POST, &path, Some(query)).await.map(drop)
 }
 
@@ -459,14 +552,14 @@ struct Sent {
 async fn send(
     db: &Db,
     auth: Option<&HeaderValue>,
-    f: &Follow,
-    path: &Path,
+    index: &str,
+    from: Value,
     token: &str,
     piece: &Piece,
+    room: &mut usize,
 ) -> Result<Sent, Error> {
-    let from = json!({"follow": f.path, "file": path.to_string_lossy()});
     let mut sent = Sent::default();
-    for docs in piece.docs.chunks(DOCS) {
+    for docs in piece.docs.chunks(lines::DOCS) {
         // (with the line in it: another line in the same place is another document)
         let id = |r: &lines::Record| format!("{token}-{:x}-{:x}", piece.from + r.start as u64, r.sum as u32);
         let whole = docs.iter().map(|r| {
@@ -474,7 +567,7 @@ async fn send(
             doc.insert("ryvista".into(), from.clone());
             (id(r), doc)
         });
-        let refused = bulk(db, auth, &f.index, whole).await?;
+        let refused = bulk(db, auth, index, whole, room).await?;
         if refused.is_empty() {
             continue;
         }
@@ -488,7 +581,7 @@ async fn send(
             doc.insert("ryvista".into(), from.clone());
             (id(r), doc)
         });
-        let lost = bulk(db, auth, &f.index, plain).await?;
+        let lost = bulk(db, auth, index, plain, room).await?;
         sent.failed += lost.len() as u64;
         sent.plain += (refused.len() - lost.len()) as u64;
         for (_, why) in refused {
@@ -506,14 +599,47 @@ async fn bulk(
     auth: Option<&HeaderValue>,
     index: &str,
     docs: impl Iterator<Item = (String, Map<String, Value>)>,
+    room: &mut usize,
 ) -> Result<Vec<(usize, String)>, Error> {
-    let mut body = Vec::new();
+    let (mut body, mut ends) = (Vec::new(), vec![0]);
     for (id, doc) in docs {
         serde_json::to_writer(&mut body, &json!({"create": {"_id": id}})).expect("plain data");
         body.push(b'\n');
         serde_json::to_writer(&mut body, &doc).expect("plain data");
         body.push(b'\n');
+        ends.push(body.len());
     }
+    let (mut refused, mut first) = (Vec::new(), 0);
+    while first + 1 < ends.len() {
+        // as many as there is room for, and one at least
+        let fit = ends[first + 1..]
+            .iter()
+            .take_while(|e| **e - ends[first] <= *room)
+            .count();
+        let last = first + fit.max(1);
+        let part = &body[ends[first]..ends[last]];
+        match part_of_bulk(db, auth, index, part.to_vec()).await {
+            Ok(r) => refused.extend(r.into_iter().map(|(i, why)| (first + i, why))),
+            Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE && last - first > 1 => {
+                *room = part.len() / 2;
+                continue;
+            }
+            Err(e) if e.status == StatusCode::PAYLOAD_TOO_LARGE => {
+                refused.push((first, "It is longer than what the database takes at once".into()));
+            }
+            Err(e) => return Err(e),
+        }
+        first = last;
+    }
+    Ok(refused)
+}
+
+async fn part_of_bulk(
+    db: &Db,
+    auth: Option<&HeaderValue>,
+    index: &str,
+    body: Vec<u8>,
+) -> Result<Vec<(usize, String)>, Error> {
     let filter = "errors,items.*.status,items.*.error.reason,items.*.error.caused_by.reason";
     let answer = db
         .write(
@@ -554,15 +680,16 @@ pub async fn list(State(app): Shared, headers: HeaderMap) -> Json<Value> {
         let p = places.get(&key);
         let there = || p.into_iter().flat_map(Places::there);
         let mut files: Vec<_> = there().collect();
-        files.sort_by_key(|t| (t.note.is_empty() && t.trouble.is_empty(), std::cmp::Reverse(t.left())));
+        files.sort_by_key(|t| (t.said().is_empty(), std::cmp::Reverse(t.left())));
         let files: Vec<Value> = files[..files.len().min(SHOWN)]
             .iter()
-            .map(|t| json!({"path": t.path, "size": t.len, "left": t.left(), "note": if t.note.is_empty() { &t.trouble } else { &t.note }}))
+            .map(|t| json!({"path": t.path, "size": t.len, "left": t.left(), "note": t.said()}))
             .collect();
         let status = now.get(&key).cloned().unwrap_or_default();
         json!({"follow": f, "status": status, "files": files, "count": there().count(),
             "left": there().map(places::Place::left).sum::<u64>(),
-            "written": p.map_or(0, |p| p.written), "failed": p.map_or(0, |p| p.failed)})
+            "written": p.map_or(0, |p| p.written), "failed": p.map_or(0, |p| p.failed),
+            "lost": p.is_some_and(|p| p.lost)})
     };
     let follows: Vec<Value> = (all.iter())
         .filter(|f| app.own.is_some() || app.with(&f.db, &headers).is_ok())
@@ -624,9 +751,13 @@ pub async fn put(State(app): Shared, Body(p): Body<Put>) -> Reply {
                 );
             }
             Some(x) => *x = f,
-            None => all.push(f),
+            None => {
+                let wish = (f.key(), Wish::Back(f.from_start));
+                all.push(f);
+                return Ok(vec![wish]);
+            }
         }
-        Ok(())
+        Ok(vec![])
     })?;
     Ok(Json(json!({})))
 }
@@ -635,17 +766,46 @@ pub async fn put(State(app): Shared, Body(p): Body<Put>) -> Reply {
 pub async fn remove(State(app): Shared, Body(n): Body<Named>) -> Reply {
     app.follows.change(|all| {
         all.retain(|f| f.key() != n.key());
-        Ok(())
+        Ok(vec![(n.key(), Wish::Leave)])
     })?;
-    app.follows.wish(n.key(), Wish::Forget);
     Ok(Json(json!({})))
 }
 
 /// Reads the files from their beginning, for an index that was deleted. Documents that are there stay as they are.
 pub async fn again(State(app): Shared, Body(n): Body<Named>) -> Reply {
-    app.follows.change(|_| Ok(()))?;
-    app.follows.wish(n.key(), Wish::Again);
+    app.follows.change(|_| Ok(vec![(n.key(), Wish::Again)]))?;
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub struct Older {
+    #[serde(flatten)]
+    of: Named,
+    days: u32,
+}
+
+/// How many documents would be deleted if they were kept for so many days: by the same question that deletes them.
+pub async fn count_older(State(app): Shared, headers: HeaderMap, Body(o): Body<Older>) -> Reply {
+    app.follows.changeable()?;
+    let key = o.of.key();
+    let kept = app
+        .follows
+        .kept
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|f| f.key() == key)
+        .cloned();
+    let source = app.follows.places.lock().unwrap().get(&key).map(|p| p.source.clone());
+    let (Some(f), Some(source)) = (kept, source) else {
+        return Err(Error::new(StatusCode::NOT_FOUND, "These files are not followed"));
+    };
+    let (db, auth) = app.with(&f.db, &headers)?;
+    let path = format!("/{}/_count", own_index(&f.index)?);
+    let answer = db
+        .read(auth.as_ref(), Method::POST, &path, Some(older(&f, &source, o.days)))
+        .await?;
+    Ok(Json(json!({"count": answer["count"]})))
 }
 
 #[derive(Deserialize)]

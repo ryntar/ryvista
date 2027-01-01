@@ -46,7 +46,7 @@ export function LogFiles({ list, db, own, databases, onChange, onAllowed, change
   )
 }
 
-function One({ follow: f, status: s, files, count: n, left, written, failed, changeable, onPut, onRemove, onAgain, onOpen }: Followed & { changeable: boolean; onPut: (f: Follow, deleteOlder?: boolean) => void; onRemove: () => void; onAgain: () => void; onOpen: () => void }) {
+function One({ follow: f, status: s, files, count: n, left, written, failed, lost, changeable, onPut, onRemove, onAgain, onOpen }: Followed & { changeable: boolean; onPut: (f: Follow, deleteOlder?: boolean) => void; onRemove: () => void; onAgain: () => void; onOpen: () => void }) {
   const [open, setOpen] = useState(false)
   const [shorter, setShorter] = useState<number | undefined>()
   const size = files.reduce((all, x) => all + x.size, 0)
@@ -62,11 +62,13 @@ function One({ follow: f, status: s, files, count: n, left, written, failed, cha
       {f.on && s.error ? <p class="error">{s.error}</p> : f.on && !n ? <p class="soft">There is no such file yet. It is read as soon as it is there.</p> : null}
       {f.on && behind && size > 0 && <progress max={size} value={size - left} aria-label="How much was read" />}
       <p><b>{count(written, 'document')}</b> <span class="soft">written{s.last > 0 && `, the last at ${on(s.last)}`}{behind && `, ${bytes(left)} to go`}</span></p>
+      {lost && <p class="error">The file with how far Ryvista has read was broken, so only what comes from now on is read. {changeable ? 'To have the rest too, read them from the beginning again: lines that are there already are then there twice, and those are not deleted after some days.' : 'To have the rest too, follow them into a new index.'}</p>}
       {failed > 0 && <p class="error">{count(failed, 'line')} could not be written.</p>}
       {s.plain > 0 && <p class="soft small">{count(s.plain, 'line')} did not fit the fields of the index, and can be found as text only.</p>}
       {s.old > 0 && <p class="soft small">{count(s.old, 'line')} left out: older than {count(f.keep_days ?? 0, 'day')}.</p>}
       {(failed > 0 || s.plain > 0) && s.reasons.length > 0 && <details class="small"><summary>Why</summary><ul class="log">{s.reasons.map(r => <li key={r}>{r}</li>)}</ul></details>}
       {s.more > 0 && <p class="error">{count(s.more, 'older file')} more fit, and are not followed: these are too many.</p>}
+      {s.links > 0 && <p class="error">{count(s.links, 'link')} left out: neither the owner of the file nor the user of Ryvista made {s.links === 1 ? 'it' : 'them'}.</p>}
       {files.filter(x => x.note).slice(0, 3).map(x => <p key={x.path} class="soft small">{lastPart(x.path)}: {x.note}</p>)}
       <p class="row small"><button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Less' : 'More'}</button><span class="space" />
         {open && changeable && <><button class="link" title="For an index that was deleted. What is there already stays as it is" onClick={onAgain}>Read from the beginning again</button><button class="link danger" onClick={onRemove}>Follow no longer</button></>}</p>

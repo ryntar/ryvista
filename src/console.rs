@@ -107,6 +107,10 @@ pub fn check(method: &str, path: &str, body: Option<&Value>) -> Result<(Method, 
     {
         return Err("Write the names of parameters without %".into());
     }
+    if params.contains(';') {
+        // (Elasticsearch takes it for an &)
+        return Err("Write ; in a parameter as %3B".into());
+    }
     if has("scroll") {
         return Err("A scroll stays open in the database. Use search_after in the body instead".into());
     }
@@ -196,6 +200,7 @@ mod tests {
             ("POST", "_query/async"),
             ("GET", "a/_search?scroll=1m"),
             ("GET", "a/_search?size=1&scroll=1m"),
+            ("GET", "a/_search?size=1;scroll=1m"),
             ("GET", "a/_search?scr%6fll=1m"),
             ("GET", "_security/user"),
             ("GET", "_search/../_flush"),

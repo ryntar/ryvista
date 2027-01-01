@@ -30,6 +30,8 @@ const QUIET: Duration = Duration::from_millis(1500);
 const LAST: Duration = Duration::from_secs(10);
 /// A file that is gone is looked for in the whole folder for a minute: names may have changed while the folder was read.
 const SOUGHT: i64 = 60_000;
+/// So many zeros in front of a text are a hole: a program went on at its old place in a file that was emptied.
+const HOLE: usize = 64;
 /// And it is remembered for a week.
 const REMEMBERED: i64 = 7 * 86_400_000;
 const PACKED: [&str; 9] = ["gz", "zip", "bz2", "xz", "zst", "lz4", "7z", "tgz", "br"];
@@ -73,6 +75,12 @@ pub struct Place {
     /// What the system calls the copies of this file that were seen, each with nothing of its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     copies: Vec<String>,
+    /// What is in the file now is left out: only what comes is read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skip: bool,
+    /// The file is known to have nothing but zeros up to here.
+    #[serde(skip)]
+    zeros: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -88,6 +96,33 @@ pub struct Places {
     pub written: u64,
     #[serde(default)]
     pub failed: u64,
+    /// What the documents say of where they come from: another computer may have the same path and the same index.
+    #[serde(default)]
+    pub source: String,
+    /// When these files were followed the last time, if they are not any longer. What is known of them is kept for a while:
+    /// without it each line would be there twice when someone follows them again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<i64>,
+    /// Nobody knows how far these files were read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
+}
+
+/// What fits a pattern.
+struct Seen {
+    files: Vec<Found>,
+    /// So many more than are followed.
+    more: usize,
+    /// Links that are not trusted.
+    links: usize,
+}
+
+/// What a look at the files has found.
+pub struct Look {
+    /// There are files that were not known.
+    pub came: bool,
+    pub more: usize,
+    pub links: usize,
 }
 
 /// A piece of a file as documents.
@@ -110,19 +145,44 @@ struct Found {
 }
 
 impl Found {
-    fn of(path: PathBuf) -> io::Result<Self> {
+    /// None: a link that is not trusted. It leads to a file only when who made it may decide that: root, whom the file
+    /// belongs to, or the user of this program. Else whoever may write into the folder could have any file shown that this
+    /// program can read. (Linux has the same rule for /tmp, `protected_symlinks`.)
+    fn of(path: PathBuf) -> io::Result<Option<Self>> {
+        // (the file first and the link after it: who changes them in between gets nothing. And what is read later has to
+        // have the number of this file)
         let m = fs::metadata(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let link = fs::symlink_metadata(&path)?;
+            let trusted = if link.is_symlink() {
+                let me = rustix::process::geteuid().as_raw();
+                trusts(link.uid(), m.uid(), me)
+            } else {
+                id_of(&link) == id_of(&m)
+            };
+            if !trusted {
+                return Ok(None);
+            }
+        }
         if !m.is_file() {
             return Err(io::Error::other("This is no file"));
         }
         let changed = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        Ok(Self {
+        Ok(Some(Self {
             path,
             id: id_of(&m),
             len: m.len(),
             changed: changed.map_or(0, |t| t.as_millis() as i64),
-        })
+        }))
     }
+}
+
+/// Whether a link made by one user may lead to a file of another, for a program that runs as `me`.
+#[cfg(unix)]
+fn trusts(link: u32, file: u32, me: u32) -> bool {
+    link == 0 || link == me || link == file
 }
 
 #[cfg(unix)]
@@ -194,16 +254,22 @@ impl Pattern {
         Some(self.folder.join(name))
     }
 
-    /// The files that fit, the newest first, and how many more there are than are followed.
-    fn files(&self) -> Result<(Vec<Found>, usize), String> {
+    /// The files that fit, the newest first.
+    fn files(&self) -> Result<Seen, String> {
         if let Some(path) = self.single() {
-            return match Found::of(path) {
-                Ok(f) => Ok((vec![f], 0)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound && self.folder.is_dir() => Ok((vec![], 0)),
-                Err(e) => Err(told(&e)),
+            let files = match Found::of(path) {
+                Ok(Some(f)) => vec![f],
+                Ok(None) => return Err("This is a link, and neither you nor the owner of the file made it. Write the path of the file itself".into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && self.folder.is_dir() => vec![],
+                Err(e) => return Err(told(&e)),
             };
+            return Ok(Seen {
+                files,
+                more: 0,
+                links: 0,
+            });
         }
-        let mut all: Vec<Found> = self.list(|name| self.fits(name))?;
+        let (mut all, links) = self.list(|name| self.fits(name))?;
         // (a name that leads to another file of the folder is the same file)
         if cfg!(unix) {
             all.sort_by(|a, b| (&a.id, &a.path).cmp(&(&b.id, &b.path)));
@@ -212,21 +278,29 @@ impl Pattern {
         all.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path)));
         let more = all.len().saturating_sub(MOST);
         all.truncate(MOST);
-        Ok((all, more))
+        Ok(Seen {
+            files: all,
+            more,
+            links,
+        })
     }
 
-    fn list(&self, wanted: impl Fn(&str) -> bool) -> Result<Vec<Found>, String> {
+    /// Files of the folder, and how many links were left out.
+    fn list(&self, wanted: impl Fn(&str) -> bool) -> Result<(Vec<Found>, usize), String> {
         let wrong = |e: io::Error| format!("{}: {}", self.folder.display(), told(&e));
-        let mut all = Vec::new();
+        let (mut all, mut links) = (Vec::new(), 0);
         for entry in fs::read_dir(&self.folder).map_err(wrong)? {
             let entry = entry.map_err(wrong)?;
-            if wanted(&entry.file_name().to_string_lossy())
-                && let Ok(f) = Found::of(entry.path())
-            {
-                all.push(f);
+            if !wanted(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            match Found::of(entry.path()) {
+                Ok(Some(f)) => all.push(f),
+                Ok(None) => links += 1,
+                Err(_) => {}
             }
         }
-        Ok(all)
+        Ok((all, links))
     }
 }
 
@@ -309,6 +383,41 @@ impl Place {
             gone: false,
             root: String::new(),
             copies: Vec::new(),
+            skip: false,
+            zeros: 0,
+        }
+    }
+
+    /// From here on only what comes.
+    fn at_end(&mut self) {
+        self.skip = false;
+        self.again();
+        self.offset = self.len;
+        self.mark = File::open(&self.path)
+            .and_then(|mut f| mark_of(&mut f, self.len))
+            .unwrap_or(0);
+    }
+
+    /// Goes over zeros the file begins with, when something comes after them. False when nothing does so far.
+    fn over_zeros(&mut self, file: &mut File) -> io::Result<bool> {
+        let mut begin = [0; HOLE];
+        file.seek(SeekFrom::Start(0))?;
+        if file.read(&mut begin)? < HOLE || begin != [0; HOLE] {
+            return Ok(true);
+        }
+        let mut piece = vec![0; PIECE];
+        file.seek(SeekFrom::Start(self.zeros))?;
+        loop {
+            let n = file.read(&mut piece)?;
+            if n == 0 {
+                return Ok(false);
+            }
+            if let Some(at) = piece[..n].iter().position(|b| *b != 0) {
+                let at = self.zeros + at as u64;
+                (self.offset, self.mark, self.zeros) = (at, mark_of(file, at)?, 0);
+                return Ok(true);
+            }
+            self.zeros += n as u64;
         }
     }
 
@@ -362,7 +471,7 @@ impl Place {
         }
         // (as it is now: when `f` was looked at a moment ago, it could not have more)
         match Found::of(self.path.clone()) {
-            Ok(now) if now.id == self.id && now.len >= self.len => {
+            Ok(Some(now)) if now.id == self.id && now.len >= self.len => {
                 let of = |path: &Path| File::open(path).and_then(|mut file| mark_of(&mut file, f.len));
                 f.len <= now.len && matches!((of(&f.path), of(&self.path)), (Ok(a), Ok(b)) if a == b)
             }
@@ -404,6 +513,10 @@ impl Place {
         if id_of(&file.metadata().map_err(wrong)?) != self.id {
             return Ok(None);
         }
+        let first = self.offset == 0;
+        if first && !self.over_zeros(&mut file).map_err(wrong)? {
+            return Ok(None);
+        }
         let still = self.still.map_or(Duration::ZERO, |t| t.elapsed());
         let before = self.offset.min(MARK);
         let mut most = PIECE;
@@ -424,7 +537,7 @@ impl Place {
                 return Ok(None);
             }
             let bytes = &all[before..];
-            if self.offset == 0 && bytes.iter().take(MARK as usize).any(|b| *b == 0) {
+            if first && bytes.iter().take(MARK as usize).any(|b| *b == 0) {
                 self.note = "This is no text".into();
                 return Ok(None);
             }
@@ -480,18 +593,28 @@ impl Place {
     /// From the beginning again. The documents keep their names, so none is there twice.
     fn again(&mut self) {
         (self.offset, self.mark, self.head, self.lines) = (0, 0, (0, 0), Lines::default());
+        self.zeros = 0;
         self.note.clear();
+    }
+
+    /// What someone should know of this file.
+    pub fn said(&self) -> &str {
+        match (self.note.as_str(), self.trouble.as_str()) {
+            ("", "") if self.lines.odd => "Some letters cannot be read: this file is not written in UTF-8",
+            ("", trouble) => trouble,
+            (note, _) => note,
+        }
     }
 }
 
 impl Places {
-    /// Looks at what is there now. True when files came that were not known.
-    pub fn look(&mut self, p: &Pattern, from_start: bool, now: i64) -> Result<(bool, usize), String> {
-        let (mut files, more) = p.files()?;
+    /// Looks at what is there now.
+    pub fn look(&mut self, p: &Pattern, from_start: bool, now: i64) -> Result<Look, String> {
+        let Seen { mut files, more, links } = p.files()?;
         let fitting = files.len();
         // files that had a name that fits are read to their end
         for t in self.files.iter().filter(|t| !t.root.is_empty() && !t.gone) {
-            if let Ok(f) = Found::of(t.path.clone())
+            if let Ok(Some(f)) = Found::of(t.path.clone())
                 && !files.iter().any(|x| x.path == f.path)
             {
                 files.push(f);
@@ -517,7 +640,7 @@ impl Places {
             self.search = Some(now + SOUGHT);
         }
         if self.search.is_some_and(|until| now < until) && !self.files.is_empty() {
-            for f in p.list(|name| !packed(name))? {
+            for f in p.list(|name| !packed(name))?.0 {
                 if !files.iter().any(|x| x.path == f.path) {
                     files.push(f);
                     taken.push(false);
@@ -540,6 +663,9 @@ impl Places {
                 t.root = t.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             }
             t.now_in(&files[n], now);
+        }
+        for t in self.files.iter_mut().filter(|t| t.skip && !t.gone) {
+            t.at_end();
         }
         let mut new = Vec::new();
         for (n, f) in files.iter().enumerate() {
@@ -573,10 +699,7 @@ impl Places {
             let mut t = Place::new(f, 0);
             t.root = root;
             if !self.started && !from_start {
-                t.offset = f.len;
-                t.mark = File::open(&f.path)
-                    .and_then(|mut x| mark_of(&mut x, f.len))
-                    .unwrap_or(0);
+                t.at_end();
             }
             t.now_in(f, now);
             new.push(t);
@@ -590,14 +713,24 @@ impl Places {
         }
         self.started = true;
         self.files.retain(|t| !t.gone || now - t.seen < REMEMBERED);
-        Ok((came, more))
+        Ok(Look { came, more, links })
     }
 
     /// Everything from the beginning. Files that are gone are forgotten.
     pub fn again(&mut self) {
         self.files.retain(|t| !t.gone);
         self.files.iter_mut().for_each(Place::again);
-        (self.written, self.failed) = (0, 0);
+        (self.written, self.failed, self.lost) = (0, 0, false);
+    }
+
+    /// Someone follows these files again.
+    pub fn back(&mut self, from_start: bool) {
+        self.left = None;
+        if from_start {
+            return self.again();
+        }
+        self.started = false;
+        self.files.iter_mut().for_each(|t| t.skip = true);
     }
 
     /// Those that are there.
@@ -607,7 +740,7 @@ impl Places {
 
     /// What the page shows before a file is followed: how many files fit, their bytes, and the first documents.
     pub fn preview(p: &Pattern) -> Result<(usize, u64, Vec<Record>, String), String> {
-        let (files, more) = p.files()?;
+        let Seen { files, more, .. } = p.files()?;
         let bytes = files.iter().map(|f| f.len).sum();
         let (mut docs, mut note) = (Vec::new(), String::new());
         for f in files.iter().filter(|f| f.len > 0).take(5) {
@@ -615,6 +748,9 @@ impl Places {
             let read = File::open(&f.path).and_then(|x| x.take(64 << 10).read_to_end(&mut head));
             match read {
                 Err(e) => note = told(&e),
+                Ok(_) if head.len() >= HOLE && head[..HOLE] == [0; HOLE] => {
+                    note = "This file begins with a hole, which is left out".into();
+                }
                 Ok(_) if head.iter().take(MARK as usize).any(|b| *b == 0) => note = "This is no text".into(),
                 Ok(n) => {
                     let end = if (n as u64) < f.len { End::Open } else { End::Last };
@@ -926,6 +1062,86 @@ mod tests {
         }
         assert_eq!(bytes, (11 << 20) + 3);
         assert_eq!(t.files.iter().filter(|t| t.note == "This is no text").count(), 1);
+    }
+
+    /// A program that does not add to the end of its file goes on at its old place when the file is emptied.
+    #[test]
+    fn a_hole_in_front_of_the_text() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("*.log");
+        let text = lines(0, 20);
+        f.add("a.log", &text);
+        assert_eq!(take(&mut t, &p), all(0, 20));
+        fs::copy(f.0.join("a.log"), f.0.join("a.log.1")).unwrap();
+        let file = File::options().write(true).open(f.0.join("a.log")).unwrap();
+        file.set_len(0).unwrap();
+        // (so far there is nothing but the hole, and it may be a file that was made this long before it is used)
+        file.set_len(3 << 20).unwrap();
+        assert_eq!(take(&mut t, &p), all(0, 0));
+        f.add("a.log", &lines(20, 30));
+        assert_eq!(take(&mut t, &p), all(20, 30));
+        f.add("a.log", &lines(30, 31));
+        assert_eq!(take(&mut anew(&t), &p), [30]);
+        assert!(t.files.iter().all(|t| t.said().is_empty()));
+    }
+
+    #[test]
+    fn followed_no_longer_and_then_again() {
+        for from_start in [true, false] {
+            let (f, mut t) = (Folder::new(), Places::default());
+            let p = f.pattern("*.log");
+            f.add("a.log", &lines(0, 20));
+            assert_eq!(take(&mut t, &p), all(0, 20));
+            let token = t.files[0].token.clone();
+            f.add("a.log", &lines(20, 25));
+            f.add("b.log", &lines(40, 45));
+            t.left = Some(1);
+            let mut t = anew(&t);
+            t.back(from_start);
+            t.look(&p, from_start, 1).unwrap();
+            let mut got = take(&mut t, &p);
+            got.sort_unstable();
+            let wanted = [all(0, 25), all(40, 45)].concat();
+            assert_eq!(got, if from_start { wanted } else { vec![] });
+            f.add("a.log", &lines(25, 26));
+            assert_eq!(take(&mut t, &p), [25]);
+            assert!(t.files.iter().any(|t| t.token == token) && t.left.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_where_their_maker_may_read() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let other = Folder::new();
+        other.add("x", &lines(0, 5));
+        std::os::unix::fs::symlink(other.0.join("x"), f.0.join("a.log")).unwrap();
+        std::os::unix::fs::symlink(other.0.join("none"), f.0.join("b.log")).unwrap();
+        // (made by this user: as kubernetes does it with /var/log/containers)
+        let p = f.pattern("*.log");
+        assert_eq!(take(&mut t, &p), all(0, 5));
+        assert_eq!(t.look(&p, true, 1).unwrap().links, 0);
+        for (link, file, me, yes) in [
+            (0, 5, 7, true),
+            (7, 5, 7, true),
+            (5, 5, 7, true),
+            (6, 5, 7, false),
+            (6, 0, 0, false),
+        ] {
+            assert_eq!(trusts(link, file, me), yes, "{link} {file} {me}");
+        }
+    }
+
+    #[test]
+    fn letters_that_are_no_utf8_are_told() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        fs::write(f.0.join("a.log"), b"\xcf\xf0\xe8\n").unwrap();
+        let p = f.pattern("a.log");
+        t.look(&p, true, 1).unwrap();
+        t.files[0].still = Instant::now().checked_sub(LAST);
+        let piece = t.files[0].read().unwrap().unwrap();
+        t.files[0].done(piece);
+        assert!(t.files[0].said().contains("UTF-8"));
     }
 
     #[test]

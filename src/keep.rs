@@ -9,15 +9,28 @@ use serde::{Serialize, de::DeserializeOwned};
 
 /// What the file has, or nothing yet.
 pub fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
-    match fs::read(path) {
-        Ok(text) => Ok(serde_json::from_slice(&text).unwrap_or_else(|_| {
+    Ok(whole(path)?.unwrap_or_default())
+}
+
+/// The same, and None when there is a file nobody can read any longer.
+pub fn whole<T: DeserializeOwned + Default>(path: &Path) -> Result<Option<T>, String> {
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(T::default())),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    Ok(serde_json::from_slice(&text)
+        .inspect_err(|e| {
             // (nothing is thrown away: someone may want to mend it)
-            let _ = fs::rename(path, path.with_extension("broken"));
-            T::default()
-        })),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+            let kept = path.with_extension("broken");
+            let _ = fs::rename(path, &kept);
+            eprintln!(
+                "ryvista: {} is broken ({e}). It is {} now",
+                path.display(),
+                kept.display()
+            );
+        })
+        .ok())
 }
 
 /// The old file stays whole until the new one is. `private`: no other user of the computer can read it.

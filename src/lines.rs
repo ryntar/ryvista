@@ -7,15 +7,22 @@ use serde_json::{Map, Value, json};
 
 /// A document that grows longer than this is cut: a file without an end to it must not become one.
 const LONGEST: usize = 100_000;
+/// So many documents of a piece are made at once, and the rest of it later: a short line takes hundreds of times its own length.
+pub const DOCS: usize = 1000;
 
 /// What is known of a file from the lines before.
 #[derive(Clone, Default, Debug)]
 pub struct Lines {
     /// Lines begin with a time: one without it belongs to the line before.
     timed: bool,
-    /// The time of the last line that had one.
-    at: Option<String>,
+    /// The time of the last line that had one, and when the file had been written then.
+    at: Option<(String, String)>,
+    /// There were letters that are no UTF-8.
+    pub odd: bool,
 }
+
+/// A line without a time has that of the line before it, when it came no later than this after it.
+const TOGETHER: i64 = 2_000;
 
 #[derive(Debug, PartialEq)]
 pub struct Record {
@@ -42,12 +49,16 @@ pub enum End {
 
 impl Lines {
     /// The documents of a piece, and how much of it they take. `written`: the time for lines that say none.
-    pub fn read(&mut self, piece: &[u8], end: End, written: &str) -> (Vec<Record>, usize) {
+    pub fn read(&mut self, piece: &[u8], mut end: End, written: &str) -> (Vec<Record>, usize) {
         let mut out: Vec<Record> = Vec::new();
         // the document that the next line may belong to
         let mut open: Option<(usize, u64, String, Option<String>)> = None;
         let mut i = 0;
         while i < piece.len() {
+            if out.len() >= DOCS {
+                end = End::Open;
+                break;
+            }
             let start = i;
             let line = match piece[i..].iter().position(|b| *b == b'\n') {
                 Some(n) => &piece[i..i + n],
@@ -55,6 +66,7 @@ impl Lines {
                 None => break,
             };
             i = (i + line.len() + 1).min(piece.len());
+            self.odd |= std::str::from_utf8(line).is_err();
             let (sum, line) = (number(line), clean(line));
             if line.trim_start().starts_with('{')
                 && let Ok(doc) = serde_json::from_str::<Map<String, Value>>(&line)
@@ -68,7 +80,7 @@ impl Lines {
             }
             if let Some((doc, at)) = access(&line) {
                 self.close(&mut open, &mut out, written);
-                (self.timed, self.at) = (true, Some(at.clone()));
+                (self.timed, self.at) = (true, Some((at.clone(), written.into())));
                 out.push(Record {
                     start,
                     sum,
@@ -126,10 +138,14 @@ impl Lines {
     }
 
     fn time(&mut self, stamp: Option<String>, written: &str) -> String {
-        if stamp.is_some() {
-            self.at = stamp;
+        if let Some(at) = stamp {
+            self.at = Some((at, written.into()));
         }
-        self.at.clone().unwrap_or_else(|| written.into())
+        let ms = |t: &str| DateTime::parse_from_rfc3339(t).map_or(0, |t| t.timestamp_millis());
+        match &self.at {
+            Some((at, then)) if then == written || ms(written) - ms(then) <= TOGETHER => at.clone(),
+            _ => written.into(),
+        }
     }
 
     fn object(&mut self, start: usize, mut doc: Map<String, Value>, line: String, written: &str) -> Record {
@@ -509,6 +525,15 @@ pub fn date_of(text: &str) -> Option<String> {
         })
 }
 
+/// The fields that say which files, which of them, and of which computer.
+pub fn from_where() -> Map<String, Value> {
+    let word = crate::load::Kind::Keyword.mapping();
+    ["file", "follow", "source"]
+        .map(|n| (n.into(), word.clone()))
+        .into_iter()
+        .collect()
+}
+
 /// What the index of a log is made with. The rest the database finds out from the documents.
 pub fn mapping() -> Value {
     use crate::load::Kind;
@@ -521,8 +546,7 @@ pub fn mapping() -> Value {
     ] {
         fields.insert(name.into(), kind.mapping());
     }
-    let word = Kind::Keyword.mapping();
-    fields.insert("ryvista".into(), json!({"properties": {"file": word, "follow": word}}));
+    fields.insert("ryvista".into(), json!({"properties": from_where()}));
     // (a text that looks like a time in the first document would refuse every other one)
     json!({"mappings": {"date_detection": false, "properties": fields}})
 }
@@ -552,6 +576,35 @@ mod tests {
             let wanted = c["docs"].as_array().unwrap();
             assert_eq!(&found, wanted, "{}", c["text"]);
         }
+    }
+
+    #[test]
+    fn a_line_without_a_time_does_not_get_an_old_one() {
+        let mut l = Lines::default();
+        let mut read = |text: &str, written: &str| {
+            let at = l.read(text.as_bytes(), End::Last, written).0;
+            at.into_iter().map(|r| r.at).collect::<Vec<_>>()
+        };
+        let old = "2026-12-01T00:00:00.000Z";
+        assert_eq!(read("2026-12-01T00:00:00Z INFO started\n", NOW), [old]);
+        // what was there with it belongs to it, and what came much later does not
+        assert_eq!(read("disk is full\n", NOW), [old]);
+        assert_eq!(read("disk is full\n", "2027-01-01T00:00:01.500Z"), [old]);
+        let later = "2027-01-01T00:00:04.000Z";
+        assert_eq!(read("disk is full\n", later), [later]);
+    }
+
+    #[test]
+    fn many_short_lines_are_read_in_parts() {
+        let text = "1\n".repeat(2 * DOCS + 7);
+        let (mut l, mut from, mut all) = (Lines::default(), 0, Vec::new());
+        while from < text.len() {
+            let (docs, used) = l.read(&text.as_bytes()[from..], End::Last, NOW);
+            assert!(docs.len() <= DOCS + 1 && used > 0);
+            all.extend(docs.iter().map(|d| from + d.start));
+            from += used;
+        }
+        assert_eq!(all, (0..2 * DOCS + 7).map(|n| 2 * n).collect::<Vec<_>>());
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub const IDS: usize = 10_000;
 /// How moments are written in an answer: to the nanosecond, and as text, which no number of JavaScript cuts short.
 const DATE: &str = "strict_date_optional_time_nanos";
 const BARS: i64 = 1_000;
+/// The most numbers a database works out for one panel: the values of a field, times the bars, times what is measured.
+const NUMBERS: usize = 50_000;
 /// How long the database may work on one search.
 pub const TIMEOUT: &str = "20s";
 pub const KEEP: &str = "2m";
@@ -136,6 +138,8 @@ pub enum Filter {
 pub struct Drawn {
     pub scope: Scope,
     field: String,
+    /// How many documents. Of long ones fewer fit into an answer.
+    size: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -434,7 +438,7 @@ impl Drawn {
             fields.push(json!({"field": t.field, "format": "epoch_millis"}));
         }
         json!({
-            "size": IDS,
+            "size": self.size.clamp(1, IDS),
             "_source": false,
             "fields": fields,
             "query": {"function_score": {"query": self.scope.query(), "random_score": {}, "boost_mode": "replace"}},
@@ -945,6 +949,22 @@ impl Chart {
             let name = format!("m{}", i + 1);
             numbers.extend(m.aggs(&name, &self.scope.computed)?);
         }
+        let mut all = numbers.len().max(1);
+        all *= self.split.as_ref().map_or(1, |s| s.size.clamp(1, 50));
+        all *= match &self.and {
+            Some(And::Most { size, .. }) => (*size).clamp(1, 50),
+            Some(And::These { values, .. }) => values.len(),
+            None => 1,
+        };
+        if let (Some(over), Some(Time { from, to: Some(to), .. })) = (&self.over, &self.scope.time) {
+            all *= (to.saturating_sub(*from) / over.interval_ms.max(1)).clamp(1, BARS) as usize;
+        }
+        if all > NUMBERS {
+            return Err(
+                "This panel asks for too many numbers at once: take a shorter time, fewer values or fewer numbers"
+                    .into(),
+            );
+        }
         let mut aggs = numbers.clone();
         if let Some(over) = &self.over {
             let bars = self.scope.bars(over.interval_ms, &over.time_zone)?;
@@ -1007,7 +1027,7 @@ pub fn trying(scope: &Scope, new: &Computed) -> Result<Value, String> {
     all.retain(|c| c.name != new.name);
     all.push(new.clone());
     let mut body = json!({
-        "size": 50,
+        "size": 20,
         "query": scope.query(),
         "_source": false,
         "fields": [new.name],

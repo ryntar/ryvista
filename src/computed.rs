@@ -102,7 +102,9 @@ const HELPERS: &[(&str, &str)] = &[
     ),
     (
         "join",
-        "String join(String a, String b) { return a == null || b == null ? null : a + b; }",
+        // (a field may be joined with itself, and the next one with that: each step would make it so many times longer)
+        "String cut(String s) { return s.length() > 10000 ? s.substring(0, 10000) : s; } \
+         String join(String a, String b) { return a == null || b == null ? null : cut(cut(a) + cut(b)); }",
     ),
     (
         "same",
