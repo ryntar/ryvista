@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::kql;
+
 /// The most rows of one answer.
 pub const ROWS: usize = 500;
 /// The most names of documents the live view asks for at once (the default `index.max_result_window`).
@@ -248,9 +250,11 @@ impl Scope {
         }
         let text = self.query.trim();
         if !text.is_empty() && text != "*" {
-            must.push(json!({"query_string": {
-                "query": text, "default_operator": "AND", "lenient": true, "analyze_wildcard": true
-            }}));
+            must.push(kql::read(text).unwrap_or_else(|| {
+                json!({"query_string": {
+                    "query": text, "default_operator": "AND", "lenient": true, "analyze_wildcard": true
+                }})
+            }));
         }
         for f in &self.filters {
             match f {

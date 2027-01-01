@@ -4,6 +4,7 @@ pub mod config;
 pub mod console;
 pub mod db;
 mod keep;
+mod kql;
 pub mod load;
 pub mod manage;
 pub mod own;

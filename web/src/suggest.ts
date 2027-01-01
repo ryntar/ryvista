@@ -6,8 +6,8 @@ export type Wanted = { kind: 'field'; from: number; text: string } | { kind: 'va
 export function wantedAt(text: string, at: number, fields: Field[]): Wanted | null {
   const before = text.slice(0, at)
   // (within quotes there is nothing to complete, except the value they are around)
-  const value = /(?:^|[\s(+\-!])([\w.@-]+):("?)([^\s"():<>=*[\]{}]*)$/.exec(before)
-  if (value) {
+  const value = /(?:^|[\s(+\-!])([\w.@-]+)\s?:(?:\s?|\s?\((?:[^()"]*\s)?)("?)([^\s"():<>=*[\]{}]*)$/.exec(before)
+  if (value && !/^(and|or|not)$/i.test(value[3]!)) {
     const field = fields.find(f => f.name === value[1])
     if (!field?.exact || field.type === 'date') return null
     return { kind: 'value', from: at - value[3]!.length - value[2]!.length, text: value[3]!, field }

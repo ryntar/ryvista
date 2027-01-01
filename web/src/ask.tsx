@@ -117,7 +117,7 @@ function QueryInput(p: Props & { text: string; onText: (t: string) => void; onSe
       <input
         ref={input} type="text" inputMode="search" enterKeyHint="search" spellcheck={false} autocomplete="off" autocapitalize="off" role="combobox" aria-label="Search" aria-autocomplete="list"
         aria-expanded={choices.length > 0} aria-controls={id} aria-activedescendant={at >= 0 ? `${id}-${at}` : undefined}
-        placeholder="Search: timeout, level:error, status:>=500, &quot;card expired&quot;" value={p.text}
+        placeholder="Search: timeout, level: error and status >= 500, &quot;card expired&quot;" value={p.text}
         onInput={e => { p.onText(e.currentTarget.value); look() }} onKeyDown={key} onBlur={leave} onClick={look}
       />
       {choices.length > 0 && <ul class="choices" id={id} role="listbox">{choices.map((c, i) => (
