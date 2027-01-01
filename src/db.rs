@@ -2,7 +2,6 @@
 use std::{
     collections::HashMap,
     fs,
-    net::SocketAddr,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -52,7 +51,7 @@ pub struct Db {
 
 enum Way {
     Straight(Arc<Client>),
-    /// The client is a new one for each tunnel, which has another port each time.
+    /// The client is a new one for each tunnel, whose end is in another place each time.
     Through(Box<(Settings, ssh::Way<Client>)>),
 }
 
@@ -68,7 +67,7 @@ struct Settings {
 
 impl Settings {
     /// The address and the certificate stay those of the database, also when the connection is made to a tunnel.
-    fn client(&self, tunnel: Option<SocketAddr>) -> Result<Client, String> {
+    fn client(&self, tunnel: Option<&ssh::End>) -> Result<Client, String> {
         let mut http = reqwest::Client::builder()
             // (a redirect or a proxy would take the password to another address)
             .redirect(reqwest::redirect::Policy::none())
@@ -80,10 +79,16 @@ impl Settings {
         if let Some(certs) = &self.certs {
             http = http.tls_certs_only(certs.clone());
         }
+        #[cfg_attr(unix, allow(unused_mut))]
         let mut url = self.url.clone();
+        #[cfg(unix)]
         if let Some(at) = tunnel {
+            http = http.unix_socket(at.socket.as_path());
+        }
+        #[cfg(not(unix))]
+        if let Some(ssh::End { port: at }) = tunnel {
             match url.domain().map(String::from) {
-                Some(name) => http = http.resolve(&name, at),
+                Some(name) => http = http.resolve(&name, *at),
                 None => url.set_ip_host(at.ip()).expect("it has a host"),
             }
             url.set_port(Some(at.port())).expect("it has a host");

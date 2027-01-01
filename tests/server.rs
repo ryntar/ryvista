@@ -1374,7 +1374,7 @@ a = sys.argv[1:]
 open(sys.argv[0] + ".log", "a").write(" ".join(a) + chr(10))
 if a[-1] == "locked":
     sys.exit("me@locked: Permission denied (publickey).")
-host, port, to, to_port = a[a.index("-L") + 1].split(":")
+at, to, to_port = a[a.index("-L") + 1].split(":")
 def copy(x, y):
     try:
         while data := x.recv(65536):
@@ -1382,7 +1382,9 @@ def copy(x, y):
     except OSError:
         pass
     y.close()
-l = socket.create_server((host, int(port)))
+l = socket.socket(socket.AF_UNIX)
+l.bind(at)
+l.listen()
 while True:
     c, _ = l.accept()
     d = socket.create_connection((to, int(to_port)))
@@ -1444,6 +1446,16 @@ async fn a_database_behind_a_server() {
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(log[0].ends_with("-- ssh://me@web:2222") && log[0].contains("BatchMode=yes"));
     assert!(log[0].contains(&format!(":127.0.0.1:{port} ")), "{log:?}");
+    // nobody else gets to the end of it on this computer
+    let ends = || -> Vec<std::path::PathBuf> {
+        let all = started().into_iter().filter_map(|l| {
+            let at = l.split_once("-L ")?.1.split_once(':')?.0.to_string();
+            Some(std::path::Path::new(&at).parent()?.to_path_buf())
+        });
+        all.collect()
+    };
+    let mode = std::fs::metadata(&ends()[0]).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
     let (status, v) = info("shut").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     let why = v["error"].as_str().unwrap();
@@ -1466,5 +1478,6 @@ async fn a_database_behind_a_server() {
     program.wait().unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!ours("-0"));
+    assert!(ends().len() >= 3 && ends().iter().all(|f| !f.exists()), "{:?}", ends());
     std::fs::remove_dir_all(&folder).unwrap();
 }

@@ -220,8 +220,10 @@ connection breaks, the next request opens a new one. When Ryvista ends, the tunn
 
 * Nobody is asked for anything: the key has to be in the agent of ssh or without a passphrase, and you have to have been on the server
   once, so that its own key is known. Otherwise Ryvista says what ssh said.
-* Like every tunnel of ssh it has a port on your computer, which other programs and users of this computer can find while it is open.
-* With an address of numbers and `https`, the certificate has to be for `127.0.0.1` too. With a name it is checked as always.
+* Other users of your computer cannot use the tunnel. On Windows they can: there it is a port, as with every tunnel of ssh, and with
+  an address of numbers and `https` the certificate has to be for `127.0.0.1` too.
+* After a failure it waits before the next try, up to a minute: servers shut out who knocks too often. Saving the database in the
+  list tries at once.
 
 In the config file it is `ssh = "user@server"` in the entry of a database, and on the command line
 `ryvista --ssh user@server http://localhost:9200`. The Docker image has no `ssh` in it.

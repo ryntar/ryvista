@@ -1,8 +1,11 @@
 //! Databases that are reached through a server: the `ssh` of the system keeps a tunnel to it, with the keys, the names
 //! and the known servers its user has already. Nothing of this is read or kept here.
+#[cfg(not(unix))]
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     io::ErrorKind,
-    net::{Ipv4Addr, SocketAddr},
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -10,14 +13,15 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    net::{TcpListener, TcpStream},
     process::{Child, Command},
 };
 
 /// So long a tunnel may take to open: a server behind another one needs some seconds.
 const OPEN: Duration = Duration::from_secs(20);
-/// After a failure everyone is told the same for a while: a page asks several things at once.
+/// After a failure everyone is told the same for a while: a page asks several things at once. Each failure after another
+/// doubles it, up to a minute: servers shut out who knocks too often.
 const AGAIN: Duration = Duration::from_secs(3);
+const AGAIN_MOST: Duration = Duration::from_secs(60);
 /// What ssh says is kept up to here.
 const SAID: usize = 4 << 10;
 
@@ -47,12 +51,77 @@ pub fn server(text: &str) -> Result<String, String> {
     })
 }
 
+/// The end of a tunnel on this computer: a socket in a folder of its own, where no other user gets in and no other program
+/// can be in its place.
+#[cfg(unix)]
+pub struct End {
+    folder: PathBuf,
+    pub socket: PathBuf,
+}
+
+#[cfg(unix)]
+impl End {
+    async fn new() -> Result<Self, String> {
+        use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
+        let usual = std::env::temp_dir();
+        // (the path of a socket has room for about 100 bytes, and ssh gives a meaning to `%`, `$` and `:`)
+        let plain = |t: &str| t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c));
+        let fits = usual.is_absolute() && usual.to_str().is_some_and(plain);
+        let folder = if fits { usual } else { "/tmp".into() };
+        let folder = folder.join(format!("ryvista-{}", &crate::random()[..16]));
+        // (this fails when there is something of this name)
+        let made = DirBuilder::new().mode(0o700).create(&folder);
+        made.map_err(|e| format!("{}: {e}", folder.display()))?;
+        let socket = folder.join("s");
+        Ok(Self { folder, socket })
+    }
+
+    fn forward(&self, to: &str) -> String {
+        format!("{}:{to}", self.socket.display())
+    }
+
+    async fn ready(&self, _: &Mutex<Said>) -> bool {
+        tokio::net::UnixStream::connect(&self.socket).await.is_ok()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for End {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_dir(&self.folder);
+    }
+}
+
+/// The ssh of Windows can only open a port.
+#[cfg(not(unix))]
+pub struct End {
+    pub port: SocketAddr,
+}
+
+#[cfg(not(unix))]
+impl End {
+    async fn new() -> Result<Self, String> {
+        let free = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await;
+        let port = free.and_then(|l| l.local_addr()).map_err(|e| e.to_string())?;
+        Ok(Self { port })
+    }
+
+    fn forward(&self, to: &str) -> String {
+        format!("{}:{to}", self.port)
+    }
+
+    /// Only ssh itself can say that the port is its own: another program may have been faster, and would get the password.
+    async fn ready(&self, said: &Mutex<Said>) -> bool {
+        said.lock().unwrap().listens.contains(&self.port.port())
+    }
+}
+
 /// A running ssh. It ends when this is dropped.
 pub struct Tunnel {
     child: Child,
     _guard: Option<Child>,
-    /// The end of it on this computer.
-    pub at: SocketAddr,
+    at: End,
     said: Arc<Mutex<Said>>,
 }
 
@@ -60,9 +129,35 @@ pub struct Tunnel {
 struct Said {
     text: String,
     at: Option<Instant>,
+    /// The port it wants to open on this computer, and those that it has.
+    tries: Option<u16>,
+    #[cfg_attr(unix, allow(dead_code))]
+    listens: Vec<u16>,
 }
 
 impl Said {
+    fn add(&mut self, line: &str) {
+        if let Some(note) = line.strip_prefix("debug1: ") {
+            // (the first line comes before it tries, and only the second one says that it has the port)
+            if let Some(port) = note.strip_prefix("Local forwarding listening on 127.0.0.1 port ") {
+                self.tries = port.trim().trim_end_matches('.').parse().ok();
+            } else if note.starts_with("channel ") && note.contains(": new ") && note.contains("port listener") {
+                self.listens.extend(self.tries.take());
+            }
+            return;
+        }
+        self.tries = None;
+        if line.trim().is_empty() {
+            return;
+        }
+        self.text.push_str(line);
+        if self.text.len() > SAID {
+            let from = (self.text.len() - SAID / 2..).find(|&i| self.text.is_char_boundary(i));
+            self.text.drain(..from.unwrap_or(0));
+        }
+        self.at = Some(Instant::now());
+    }
+
     fn last(&self) -> Option<&str> {
         self.text.lines().map(str::trim).rfind(|l| !l.is_empty())
     }
@@ -79,7 +174,8 @@ pub struct Way<T> {
 enum Now<T> {
     None,
     Open(Box<Tunnel>, Arc<T>),
-    Failed(Instant, String),
+    /// When, why, and how long nobody tries again.
+    Failed(Instant, String, Duration),
 }
 
 impl<T> Way<T> {
@@ -89,20 +185,22 @@ impl<T> Way<T> {
     }
 
     /// What was made for the open tunnel. Opens one when there is none, or when the last one broke.
-    pub async fn open(&self, make: impl FnOnce(SocketAddr) -> Result<T, String>) -> Result<Arc<T>, String> {
+    pub async fn open(&self, make: impl FnOnce(&End) -> Result<T, String>) -> Result<Arc<T>, String> {
         let mut now = self.now.lock().await;
+        let mut wait = AGAIN;
         match &mut *now {
             Now::Open(t, made) => {
                 if t.runs() {
                     return Ok(made.clone());
                 }
             }
-            Now::Failed(at, why) if at.elapsed() < AGAIN => return Err(why.clone()),
-            _ => {}
+            Now::Failed(at, why, wait) if at.elapsed() < *wait => return Err(why.clone()),
+            Now::Failed(_, _, last) => wait = (*last * 2).min(AGAIN_MOST),
+            Now::None => {}
         }
         *now = Now::None;
         let opened = match Tunnel::open(&self.server, &self.to).await {
-            Ok(t) => make(t.at).map(|made| (t, Arc::new(made))),
+            Ok(t) => make(&t.at).map(|made| (t, Arc::new(made))),
             Err(e) => Err(e),
         };
         match opened {
@@ -111,7 +209,7 @@ impl<T> Way<T> {
                 Ok(made)
             }
             Err(e) => {
-                *now = Now::Failed(Instant::now(), e.clone());
+                *now = Now::Failed(Instant::now(), e.clone(), wait);
                 Err(e)
             }
         }
@@ -120,11 +218,15 @@ impl<T> Way<T> {
     /// What ssh said of a request that got no answer: whether the server reaches the database is only known to it.
     pub async fn said(&self) -> Option<String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let now = self.now.lock().await;
-        let Now::Open(t, _) = &*now else { return None };
+        let mut now = self.now.lock().await;
+        let Now::Open(t, _) = &mut *now else { return None };
+        let ended = !t.runs();
         let said = t.said.lock().unwrap();
         let fresh = said.at.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-        said.last().filter(|_| fresh).map(|l| format!("{}: {l}", self.server))
+        // (it also speaks of other things, like the tunnels of its own settings)
+        said.last()
+            .filter(|l| fresh && (ended || l.contains("open failed")))
+            .map(|l| format!("{}: {l}", self.server))
     }
 
     /// The end of the program.
@@ -141,15 +243,17 @@ impl Tunnel {
     }
 
     async fn open(server: &str, to: &str) -> Result<Self, String> {
-        // (the system says which port is free; should another program be faster, ssh ends and says so)
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
-        let at = free.and_then(|l| l.local_addr()).map_err(|e| e.to_string())?;
+        let at = End::new().await?;
         let mut command = Command::new("ssh");
-        command.args(["-N", "-T", "-L", &format!("{at}:{to}")]);
+        command.args(["-N", "-T", "-L", &at.forward(to)]);
         for option in [
             // (there is nobody to ask for a password or about an unknown server)
             "BatchMode=yes",
-            "ExitOnForwardFailure=yes",
+            // (its settings may have tunnels of their own, and those are open already when its user is on that server)
+            "ExitOnForwardFailure=no",
+            "ClearAllForwardings=no",
+            // (on Windows what is said about the port is needed)
+            if cfg!(unix) { "LogLevel=INFO" } else { "LogLevel=DEBUG1" },
             "ConnectTimeout=10",
             // a broken connection ends in half a minute, and the next request opens a new one
             "ServerAliveInterval=10",
@@ -179,7 +283,7 @@ impl Tunnel {
         let said = Arc::new(Mutex::new(Said::default()));
         let mut listening = tokio::spawn(listen(child.stderr.take().expect("it was asked for"), said.clone()));
         let mut tunnel = Self {
-            _guard: guard(&child),
+            _guard: guard(&child, &at),
             child,
             at,
             said,
@@ -192,11 +296,16 @@ impl Tunnel {
                 let said = tunnel.said.lock().unwrap();
                 return Err(explain(server, said.last().unwrap_or("ssh ended and did not say why")));
             }
-            if TcpStream::connect(at).await.is_ok() && tunnel.runs() {
+            if tunnel.at.ready(&tunnel.said).await && tunnel.runs() {
                 return Ok(tunnel);
             }
             if Instant::now() > end {
-                return Err(format!("ssh {server}: no connection after {} seconds", OPEN.as_secs()));
+                let said = tunnel.said.lock().unwrap();
+                let why = said.last().map(|l| format!(": {l}")).unwrap_or_default();
+                return Err(format!(
+                    "ssh {server}: no connection after {} seconds{why}",
+                    OPEN.as_secs()
+                ));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -205,16 +314,17 @@ impl Tunnel {
 
 /// Keeps the last of what ssh writes, and never lets it wait.
 async fn listen(mut from: impl AsyncRead + Unpin, said: Arc<Mutex<Said>>) {
-    let mut piece = [0u8; 1024];
+    let (mut piece, mut line) = ([0u8; 1024], Vec::new());
     while let Ok(n @ 1..) = from.read(&mut piece).await {
-        let mut s = said.lock().unwrap();
-        s.text.push_str(&String::from_utf8_lossy(&piece[..n]));
-        if s.text.len() > SAID {
-            let from = (s.text.len() - SAID / 2..).find(|&i| s.text.is_char_boundary(i));
-            s.text.drain(..from.unwrap_or(0));
+        for part in piece[..n].split_inclusive(|&b| b == b'\n') {
+            line.extend_from_slice(part);
+            if line.ends_with(b"\n") || line.len() > SAID / 2 {
+                said.lock().unwrap().add(&String::from_utf8_lossy(&line));
+                line.clear();
+            }
         }
-        s.at = Some(Instant::now());
     }
+    said.lock().unwrap().add(&String::from_utf8_lossy(&line));
 }
 
 fn explain(server: &str, said: &str) -> String {
@@ -231,9 +341,14 @@ fn explain(server: &str, said: &str) -> String {
 /// Nothing can be done any more when this program is killed, and ssh would go on for ever. So a small process waits for the
 /// end of its input, which comes with the end of this program however that happens.
 #[cfg(unix)]
-fn guard(of: &Child) -> Option<Child> {
+fn guard(of: &Child, at: &End) -> Option<Child> {
     Command::new("/bin/sh")
-        .args(["-c", "read _; kill \"$0\"", &of.id()?.to_string()])
+        .args([
+            "-c",
+            "read _; kill \"$0\"; rm -f \"$1/s\"; rmdir \"$1\"",
+            &of.id()?.to_string(),
+        ])
+        .arg(&at.folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -243,7 +358,7 @@ fn guard(of: &Child) -> Option<Child> {
 }
 
 #[cfg(not(unix))]
-fn guard(_: &Child) -> Option<Child> {
+fn guard(_: &Child, _: &End) -> Option<Child> {
     None
 }
 
@@ -295,5 +410,25 @@ mod tests {
         let said = Arc::new(Mutex::new(Said::default()));
         listen("длинно ".repeat(10_000).as_bytes(), said.clone()).await;
         assert!(said.lock().unwrap().text.len() <= SAID);
+        listen("so\n".repeat(10_000).as_bytes(), said.clone()).await;
+        assert!(said.lock().unwrap().text.len() <= SAID);
+    }
+
+    /// What Windows waits for.
+    #[tokio::test]
+    async fn whose_port_it_is() {
+        let said = Arc::new(Mutex::new(Said::default()));
+        let text = "debug1: Local connections to 127.0.0.1:5001 forwarded to remote address localhost:9200\r\n\
+                    debug1: Local forwarding listening on 127.0.0.1 port 5001.\r\n\
+                    debug1: channel 0: new port-listener [port listener] (inactive timeout: 0.000000)\r\n\
+                    debug1: Local forwarding listening on 127.0.0.1 port 5695.\r\n\
+                    bind [127.0.0.1]:5695: Address already in use\r\n\
+                    debug1: Local forwarding listening on ::1 port 5002.\r\n\
+                    debug1: channel 1: new [port listener]\r\n\
+                    channel_setup_fwd_listener_tcpip: cannot listen to port: 5695\r\n";
+        listen(text.as_bytes(), said.clone()).await;
+        let said = said.lock().unwrap();
+        assert_eq!(said.listens, [5001]);
+        assert!(said.last().unwrap().ends_with("port: 5695"));
     }
 }
