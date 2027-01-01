@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Follow, type Followed, type FollowList, type Looked, type Own } from './api.ts'
 import type { Change } from './ask.tsx'
+import { beside } from './dialog.ts'
 import { write } from './json.ts'
 import { bytes } from './overview.tsx'
 import { moment } from './time.ts'
@@ -139,7 +140,7 @@ function FollowForm(p: { db: string; own: Own[] | null; databases: string[]; onA
     } catch (e) { setError((e as Error).message); setBusy(false) }
   }
   return (
-    <dialog ref={dialog} class="wide-form" onClose={p.onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} class="wide-form" onClose={p.onClose} {...beside}>
       <form class="panel-form follow" onSubmit={send}>
         <h1>Follow a log file</h1>
         <label>File or folder <input type="text" required autofocus spellcheck={false} autocapitalize="off" autocomplete="off" placeholder="/var/log/shop.log, or /var/log/*.log" value={path} onInput={e => setPath(e.currentTarget.value)} /></label>

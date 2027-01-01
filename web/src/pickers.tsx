@@ -39,7 +39,7 @@ export function IndexList(p: { db: string; index: string; onIndex: (index: strin
   ] as [string, string][]
   // a pattern in the field is tried out on the names there are
   const like = new RegExp(`^(${typed.split(',').map(t => (t.includes('*') ? t.trim().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*') : `.*${t.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*`)).join('|')})$`, 'i')
-  const found = names.filter(([n]) => like.test(n))
+  const found = names.filter(([n]) => like.test(n)).sort(([a], [b]) => Number(b === typed) - Number(a === typed))
   const custom = typed && !names.some(([n]) => n === typed)
   const pattern = typed.includes('*') || typed.includes(',')
   return (

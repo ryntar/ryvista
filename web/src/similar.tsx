@@ -58,7 +58,7 @@ export function Similar({ view, stamp, fields, time, onField, onFilter, onError 
                 <title>{p.times.length ? `From ${moment(p.times.reduce((a, b) => Math.min(a, b)))} to ${moment(p.times.reduce((a, b) => Math.max(a, b)))}` : ''}</title>
                 {bars.map((n, i) => n > 0 && <rect key={i} x={i * 4} width="3" y={24 - Math.max(2, (n / most) * 24)} height={Math.max(2, (n / most) * 24)} rx="1" />)}</svg></td>}
               <td class="said"><button class="link" aria-expanded={open === p.text} title="Show one of them" onClick={() => setOpen(open === p.text ? '' : p.text)}>{p.text.split(ANY).map((t, i) => <>{i > 0 && <i>{ANY}</i>}{t}</>)}</button>{open === p.text && <pre>{p.example}</pre>}</td>
-              <td class="acts"><button class="quiet" title="Show the documents with such a message" onClick={() => onFilter(as('like', p.text), true)}>Show</button><button class="quiet" title="Leave out such messages" onClick={() => onFilter(as('unlike', p.text), false)}>Hide</button></td>
+              <td class="acts"><button class="quiet" title={words ? 'Show the documents with these words in this order. Others may stand around them' : 'Show the documents with such a message'} onClick={() => onFilter(as('like', p.text), true)}>Show</button><button class="quiet" title={words ? 'Leave out the documents with these words in this order, whatever stands around them' : 'Leave out such messages'} onClick={() => onFilter(as('unlike', p.text), false)}>Hide</button></td>
             </tr>
           )
         })}</tbody></table>{!all && list.length > SHOWN && <p class="more"><button class="link" onClick={() => setAll(true)}>{number.format(list.length - SHOWN)} more</button></p>}</div>}

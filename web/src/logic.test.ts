@@ -7,6 +7,7 @@ import { cell } from './csv.ts'
 import { flatten, readFields, sortOf, timeField, valueOf, usualColumns, show, valuesOf, type Field, wholeOf } from './fields.ts'
 import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
+import { simple } from './policy.ts'
 import { drawn, indexOf, ordered } from './esql.ts'
 import { decodeComputed, encodeComputed, used, withComputed } from './computed.ts'
 import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, opOf, short, ticks, tidy, type Panel } from './panels.ts'
@@ -191,12 +192,32 @@ test('panels stand in the address, and broken ones are left out', () => {
     { ...EMPTY, kind: 'table', op: 'avg', field: 'took', by: 'host', and: 'level', more: [{ op: 'count', field: '' }, { op: 'p95', field: 'took_ms' }], rows: 25, index: 'a-*,b', width: 2 },
     { ...EMPTY, kind: 'heat', by: 'host', and: 'a*b', width: 4 }, { ...EMPTY, before: 'week' }, { ...EMPTY, kind: 'text', text: '# A *b*\n- c-d', width: 2 },
   ]
-  const filters: View['filters'] = [{ op: 'one_of', field: 'h', values: ['a', 1, true] }, { op: 'between', field: 'n', from: null, to: 2.5 }]
+  const filters: View['filters'] = [{ op: 'one_of', field: 'h', values: ['a', 1, true] }, { op: 'between', field: 'n', from: null, to: 2.5 }, { op: 'between', field: 'n', from: 5, to: 5 }]
   const v: View = { ...START, db: 'x', page: 'dashboard', panels, filters, controls: ['h', 'n'], sort: 'took_ms' }
   assert.deepEqual(decodeView(encodeView(v)), v)
   for (const bad of ['', '*', 'cake*count***1', 'line*count***3', 'line*count', 'line*median***1']) assert.equal(decodePanel(bad), null)
   assert.equal(tidy({ ...panels[0]!, op: 'avg', field: 'ms' }).by, '')
   assert.equal(missing({ ...panels[0]!, kind: 'top', by: '' }), 'Choose the field whose values are shown')
+})
+
+test('the live view does not take the future for new', async () => {
+  const now = 1_000_000_000
+  const at = (id: string, t: number) => ({ _index: 'i', _id: id, sort: [t] })
+  const all = [at('far', now + 3_600_000), at('here', now + 1000), ...Array.from({ length: 50 }, (_, i) => at(`f${i}`, now + 7_200_000 + i))]
+  const f = new Follower(now, 20)
+  const look = async (t: number) => (await f.look(t, async (from, to) => all.filter(h => h.sort[0]! >= from && h.sort[0]! < to).sort((a, b) => b.sort[0]! - a.sort[0]!).slice(0, 20))).map(h => h._id)
+  assert.deepEqual(await look(now + 2000), ['here'])
+  assert.equal(f.behind, false)
+  assert.deepEqual(await look(now + 4000), [])
+})
+
+test('only what the form for a policy shows can be changed with it', () => {
+  const policy = (gone: Record<string, unknown>, hot: { min_age?: string; actions?: Record<string, unknown> } = { min_age: '0ms', actions: {} }, more: object = {}) => simple({ policy: { phases: { hot, delete: { min_age: '30d', actions: gone } }, ...more } })
+  const as = { days: '30', age: '', gb: '' }
+  assert.deepEqual(policy({ delete: {} }), as)
+  assert.deepEqual(policy({ delete: { delete_searchable_snapshot: true } }), as)
+  assert.deepEqual(policy({ delete: {} }, { actions: { rollover: { max_age: '7d' } } }), { ...as, age: '7' })
+  for (const other of [policy({ delete: {}, wait_for_snapshot: { policy: 'nightly' } }), policy({ delete: { delete_searchable_snapshot: false } }), policy({}), policy({ delete: {} }, { min_age: '5d', actions: {} }), policy({ delete: {} }, undefined, { _meta: { by: 'me' } })]) assert.equal(other, null)
 })
 
 test('steps of an axis', () => {

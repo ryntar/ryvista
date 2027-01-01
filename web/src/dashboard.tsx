@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, numberOf, Refused, scope, warning, ZONE, type Ask, type Cell, type Charted } from './api.ts'
 import { AskBar, type Change } from './ask.tsx'
 import { controlled, Controls } from './controls.tsx'
@@ -87,13 +87,18 @@ function PanelView(p: Props) {
   const [error, setError] = useState('')
   const [asTable, setAsTable] = useState(false)
   const [busy, setBusy] = useState(true)
+  // (a round that comes while the answer of the one before is still awaited is left out: else a slow panel never shows one)
+  const waiting = useRef(false)
+  const working = useCallback((on: boolean) => { waiting.current = on; setBusy(on) }, [])
+  const [turn, setTurn] = useState(p.turn)
+  useEffect(() => { if (!waiting.current) setTurn(p.turn) }, [p.turn])
   const time = useMemo(() => (index === view.index ? p.time : fields && timeField(fields, '')), [fields, index, p.time])
   const over = overTime(panel)
   const byTime = over || (panel.kind === 'heat' && !panel.and)
   const wrong = missing(panel) || (byTime && fields && !time ? 'These documents have no time' : '')
-  // the two queries side by side: each keeps its own AND and OR
-  const query = panel.query && view.query ? `(${view.query}) AND (${panel.query})` : panel.query || view.query
-  const scopeKey = encodeView({ ...view, panels: [], columns: [], controls: [], live: false, page: 'search', query })
+  // the two queries side by side: each keeps its own AND and OR, and its own language
+  const also = panel.query ? [panel.query] : []
+  const scopeKey = encodeView({ ...view, panels: [], columns: [], controls: [], live: false, page: 'search' })
   // (a filter of a field that another index does not have would leave nothing of it)
   const filters = view.filters.filter(f => index === view.index || fields?.some(x => x.name === f.field || x.exact === f.field))
   const ignored = fields && filters.length < view.filters.length
@@ -101,15 +106,15 @@ function PanelView(p: Props) {
   useEffect(() => {
     if (wrong || !fields || panel.kind === 'text' || panel.kind === 'map') return
     const stop = new AbortController()
-    setBusy(true)
-    load({ ...view, index, query, filters }, panel, fields, time, stop.signal).then(g => { setGot(g); setError(''); setBusy(false) }, e => {
+    working(true)
+    load({ ...view, index, also, filters }, panel, fields, time, stop.signal).then(g => { setGot(g); setError(''); working(false) }, e => {
       if (stop.signal.aborted) return
       if (e instanceof Refused && e.status === 401) p.onSignIn()
       setError((e as Error).message)
-      setBusy(false)
+      working(false)
     })
-    return () => stop.abort()
-  }, [scopeKey, p.turn, wrong, time, fields])
+    return () => { stop.abort(); waiting.current = false }
+  }, [scopeKey, turn, wrong, time, fields])
 
   const onFilter = (f: Filter) => p.change(v => ({ filters: withFilter(v.filters, f) }))
   const note = (got && warning(got.data)) || (ignored ? 'Not filtered by a field that these indices do not have' : '')
@@ -126,7 +131,7 @@ function PanelView(p: Props) {
       {panel.kind === 'text' ? <Text text={panel.text} />
         : wrong || unread || error ? <p class="error small">{wrong || unread || error}</p>
         : panel.kind === 'map' && fields ? <MapView key={panel.by} db={view.db} field={panel.by} measure={{ op: panel.op, field: panel.op === 'unique' ? exactOf(fields, panel.field) : panel.field }} name={measureName(panel)} tall={panel.width === 4 ? 420 : 300}
-            stamp={`${scopeKey} ${p.turn}`} scope={() => { const now = Date.now(); const { from, to } = bounds(view.range, now); return scope({ ...view, index, query, filters }, time, now, from, to) }} onFilter={onFilter} onSignIn={p.onSignIn} />
+            stamp={`${scopeKey} ${turn}`} onBusy={working} scope={() => { const now = Date.now(); const { from, to } = bounds(view.range, now); return scope({ ...view, index, also, filters }, time, now, from, to) }} onFilter={onFilter} onSignIn={p.onSignIn} />
         : !got || !fields ? <p class={`soft small ${panel.kind === 'number' ? '' : 'room'}`}>Loading…</p>
         : <Shown {...p} fields={fields} time={time} got={got} asTable={asTable} onFilter={onFilter} />}
       {note && <p class="small warn-text">{note}</p>}
@@ -137,7 +142,7 @@ function PanelView(p: Props) {
 const exactOf = (fields: Field[], name: string) => fields.find(f => f.name === name)?.exact ?? name
 const agoOf = (b: Before, length: number) => ({ '': 0, same: length, day: DAY, week: 7 * DAY })[b]
 
-async function load(view: View, panel: Panel, fields: Field[], time: Field | null, signal: AbortSignal): Promise<Got> {
+async function load(view: View & { also: string[] }, panel: Panel, fields: Field[], time: Field | null, signal: AbortSignal): Promise<Got> {
   const now = Date.now()
   const { from, to } = bounds(view.range, now)
   const over = overTime(panel)

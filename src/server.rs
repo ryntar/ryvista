@@ -322,6 +322,14 @@ static ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"));
 static WORLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/world.json.gz"));
 
 fn asset(headers: &HeaderMap, kind: &'static str, data: &'static [u8]) -> Response {
+    let takes = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok());
+    if !takes.is_some_and(|t| t.contains("gzip") || t.contains('*')) {
+        // (every browser does: this is for programs)
+        let mut all = Vec::new();
+        let read = std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(data), &mut all);
+        read.expect("it was packed when this program was built");
+        return ([(header::CONTENT_TYPE, kind), (header::VARY, "accept-encoding")], all).into_response();
+    }
     // (the length and the checksum gzip puts at the end: enough to tell one version of a file from another)
     let tag = format!("\"{:x?}\"", &data[data.len() - 8..]).replace([' ', '[', ']', ','], "");
     if headers
@@ -334,6 +342,7 @@ fn asset(headers: &HeaderMap, kind: &'static str, data: &'static [u8]) -> Respon
         (header::CONTENT_TYPE, kind.to_string()),
         (header::CONTENT_ENCODING, "gzip".into()),
         (header::CACHE_CONTROL, "no-cache".into()),
+        (header::VARY, "accept-encoding".into()),
         (header::ETAG, tag),
     ];
     (head, data).into_response()

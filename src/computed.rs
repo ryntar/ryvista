@@ -53,10 +53,21 @@ impl Kind {
     }
 }
 
+struct Used<'a> {
+    name: &'a str,
+    from: From,
+    /// What stands for it in a document without it.
+    or: Option<String>,
+    /// A document without it has no value.
+    needed: bool,
+}
+
 struct Writer<'a> {
     of: &'a Computed,
     /// What is used of the fields, in the order they come.
-    fields: Vec<(&'a str, From, Option<String>)>,
+    fields: Vec<Used<'a>>,
+    /// How deep in the second part of `default`: a field that is only there may be missing.
+    spare: usize,
     helpers: BTreeMap<&'static str, &'static str>,
 }
 
@@ -71,6 +82,11 @@ fn text(t: &str) -> Result<String, String> {
 }
 
 const HELPERS: &[(&str, &str)] = &[
+    (
+        "round",
+        // (what is no number stays none, and a number that has no digits behind the point any longer stays as it is)
+        "double round(double x, double by) { if (Double.isNaN(x) || Math.abs(x * by) >= 9.0E15) return x; return Math.round(x * by) / by; }",
+    ),
     (
         "lower",
         "String lower(String s) { return s == null ? null : s.toLowerCase(); }",
@@ -137,11 +153,18 @@ impl<'a> Writer<'a> {
             From::Word | From::Text => Kind::Word,
             From::Date => Kind::Date,
         };
-        let at = self.fields.iter().position(|(n, _, o)| *n == name.as_str() && *o == or);
+        let needed = or.is_none() && self.spare == 0;
+        let at = self.fields.iter().position(|f| f.name == name && f.or == or);
         let at = at.unwrap_or_else(|| {
-            self.fields.push((name, *from, or));
+            self.fields.push(Used {
+                name,
+                from: *from,
+                or,
+                needed,
+            });
             self.fields.len() - 1
         });
+        self.fields[at].needed |= needed;
         Ok((format!("f{at}"), kind))
     }
 
@@ -263,7 +286,9 @@ impl<'a> Writer<'a> {
                 return Err("default needs a field: default(user, \"nobody\")".into());
             };
             r.need(",")?;
+            self.spare += 1;
             let (or, kind) = self.compare(r)?;
+            self.spare -= 1;
             r.need(")")?;
             let (code, is) = self.field(field, Some(or))?;
             if is != kind || is == Kind::Date {
@@ -296,15 +321,22 @@ impl<'a> Writer<'a> {
         let number = |code: String| Ok((code, Number));
         let word = |code: String| Ok((code, Word));
         let zone = text(if self.of.zone.is_empty() { "UTC" } else { &self.of.zone })?;
-        let date = |what: &str| format!("((double) {}.withZoneSameInstant(ZoneId.of({zone})).{what})", args[0].0);
+        let date = |what: &str| {
+            let x = &args[0].0;
+            format!("({x} == null ? Double.NaN : (double) {x}.withZoneSameInstant(ZoneId.of({zone})).{what})")
+        };
         match (name, &kinds[..]) {
-            ("round", [Number]) => number(format!("((double) Math.round({}))", a(0))),
+            ("round", [Number]) => {
+                self.helper("round");
+                number(format!("round({}, 1.0)", a(0)))
+            }
             ("round", [Number, Number]) => {
                 let Some(places) = a(1).parse().ok().filter(|n| (0.0..=9.0).contains(n)) else {
                     return Err("round(x, 2): the second is the number of digits, 0 to 9".into());
                 };
                 let by = format!("{:?}", 10f64.powi(places as i32));
-                number(format!("(Math.round({} * {by}) / {by})", a(0)))
+                self.helper("round");
+                number(format!("round({}, {by})", a(0)))
             }
             ("floor" | "ceil" | "abs" | "sqrt", [Number]) => number(format!("Math.{name}({})", a(0))),
             ("min" | "max", [Number, Number]) => number(format!("Math.{name}({}, {})", a(0), a(1))),
@@ -381,9 +413,9 @@ impl<'a> Writer<'a> {
             ("hour", [Date]) => number(date("getHour()")),
             ("minute", [Date]) => number(date("getMinute()")),
             ("seconds", [Date, Date]) => number(format!(
-                "((double) ({}.toInstant().toEpochMilli() - {}.toInstant().toEpochMilli()) / 1000.0)",
-                a(1),
-                a(0)
+                "({0} == null || {1} == null ? Double.NaN : (double) ({1}.toInstant().toEpochMilli() - {0}.toInstant().toEpochMilli()) / 1000.0)",
+                a(0),
+                a(1)
             )),
             _ if FUNCTIONS.split(", ").any(|f| f == name) => {
                 let got: Vec<_> = kinds.iter().map(|k| k.called()).collect();
@@ -431,6 +463,7 @@ impl Computed {
         let mut w = Writer {
             of: self,
             fields: Vec::new(),
+            spare: 0,
             helpers: BTreeMap::new(),
         };
         let mut r = Read::new(&self.formula)?;
@@ -440,8 +473,8 @@ impl Computed {
             return Err("The formula needs a field of the documents".into());
         }
         let mut out: String = w.helpers.values().map(|h| format!("{h} ")).collect();
-        for (i, (name, from, or)) in w.fields.iter().enumerate() {
-            out += &read(i, name, *from, or.as_deref())?;
+        for (i, f) in w.fields.iter().enumerate() {
+            out += &read(i, f)?;
         }
         let (kind, end) = match kind {
             Kind::Number => (
@@ -457,7 +490,8 @@ impl Computed {
 }
 
 /// Puts a field of the document into `f0`, `f1` … A document without it gets no value, or the one that stands for it.
-fn read(i: usize, name: &str, from: From, or: Option<&str>) -> Result<String, String> {
+fn read(i: usize, f: &Used) -> Result<String, String> {
+    let (name, from, or) = (f.name, f.from, f.or.as_deref());
     let at = text(name)?;
     let kind = match from {
         From::Number => "double",
@@ -492,7 +526,7 @@ fn read(i: usize, name: &str, from: From, or: Option<&str>) -> Result<String, St
         (None, From::Number) => "Double.NaN".into(),
         _ => "null".into(),
     };
-    let without = if or.is_some() { "" } else { " else return;" };
+    let without = if f.needed { " else return;" } else { "" };
     Ok(format!(
         "{before}{kind} f{i} = {start}; if ({there}) {{ {take} }}{without} "
     ))
@@ -558,6 +592,10 @@ mod tests {
         );
         assert!(of("default(ms, 0) + 1").unwrap().1.contains("double f0 = 0.0;"));
         assert!(!of("default(ms, 0) + 1").unwrap().1.contains("else return"));
+        // what stands for a field may be missing too, and only there
+        assert!(!of("default(host, a.b)").unwrap().1.contains("else return"));
+        let (_, s) = of("join(default(host, a.b), a.b)").unwrap();
+        assert_eq!(s.matches("else return").count(), 1, "{s}");
     }
 
     #[test]

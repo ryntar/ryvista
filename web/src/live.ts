@@ -8,6 +8,8 @@ export const EVERY = 2 * SECOND
 const BACK = 30 * SECOND
 const BACK_BUSY = 10 * SECOND
 const PAGES = 5
+/** Clocks differ by some seconds. What is further ahead is shown when its time has come. */
+const AHEAD = 30 * SECOND
 
 /**
  * Follows the newest documents. A document is often written later than its time says, so each look goes back some
@@ -38,10 +40,10 @@ export class Follower {
    * One look. `ask` gives the names of the newest documents from one moment up to (without) another, `limit` at most.
    * The answer: the new ones, newest first.
    */
-  async look(now: number, ask: (from: number, to?: number) => Promise<Hit[]>): Promise<Hit[]> {
+  async look(now: number, ask: (from: number, to: number) => Promise<Hit[]>): Promise<Hit[]> {
     const fresh: Hit[] = []
     const from = this.last - this.back
-    let to: number | undefined
+    let to = now + AHEAD
     let page = 0
     for (;;) {
       const hits = await ask(from, to)

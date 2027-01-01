@@ -14,7 +14,7 @@ const WHOLE: Look = { x: 0.5, y: 0.45, span: 1 }
 const LEAST = 4
 const MOST = 20
 
-type Props = { db: string; field: string; measure: Measure; name: string; scope: () => Scope; stamp: string; tall: number; onFilter: (f: Filter) => void; onSignIn: () => void }
+type Props = { db: string; field: string; measure: Measure; name: string; scope: () => Scope; stamp: string; tall: number; onFilter: (f: Filter) => void; onSignIn: () => void; /** Whether an answer is awaited. */ onBusy: (on: boolean) => void }
 
 /** Where the documents are: a circle for those close to each other, and more of them the nearer one looks. */
 export function MapView(p: Props) {
@@ -36,6 +36,7 @@ export function MapView(p: Props) {
   const ratio = width ? tall / width : 0.5
   const failed = (signal: AbortSignal) => (e: unknown) => {
     if (signal.aborted) return
+    p.onBusy(false)
     if (e instanceof Refused && e.status === 401) p.onSignIn()
     setError((e as Error).message)
   }
@@ -43,7 +44,9 @@ export function MapView(p: Props) {
   useEffect(() => {
     if (!width || look) return
     const stop = new AbortController()
+    p.onBusy(true)
     api.places(p.db, { scope: p.scope(), field: p.field, metric: { op: 'count' } }, stop.signal).then(r => {
+      p.onBusy(false)
       const b = r.aggregations?.bounds?.bounds
       setLook(b ? fit({ top: b.top_left.lat, left: b.top_left.lon, bottom: b.bottom_right.lat, right: b.bottom_right.lon }, ratio) : within(WHOLE, ratio))
     }, failed(stop.signal))
@@ -54,10 +57,11 @@ export function MapView(p: Props) {
   useEffect(() => {
     if (!shown || !width) return
     const stop = new AbortController()
+    p.onBusy(true)
     // (not for each step of a hand that is moving)
     const timer = setTimeout(() => {
       const e = edges(shown, ratio)
-      api.places(p.db, { scope: p.scope(), field: p.field, metric: metricOf(p.measure), part: { ...e, zoom: fine(shown.span, width) } }, stop.signal).then(r => { setGot(r); setError(''); setOver(null) }, failed(stop.signal))
+      api.places(p.db, { scope: p.scope(), field: p.field, metric: metricOf(p.measure), part: { ...e, zoom: fine(shown.span, width) } }, stop.signal).then(r => { p.onBusy(false); setGot(r); setError(''); setOver(null) }, failed(stop.signal))
     }, got ? 200 : 0)
     return () => { clearTimeout(timer); stop.abort() }
   }, [key])

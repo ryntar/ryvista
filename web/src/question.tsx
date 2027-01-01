@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
+import { beside } from './dialog.ts'
 
 type Value = string | boolean
 export type Blank = { key: string; label: string; value?: Value; placeholder?: string; optional?: boolean } & (
@@ -34,7 +35,7 @@ export function Ask({ q, onDone, onClose }: { q: Question; onDone: () => void; o
     } catch (e) { setError((e as Error).message); setBusy(false) }
   }
   return (
-    <dialog ref={dialog} onClose={onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} onClose={onClose} {...beside}>
       <form class="panel-form" onSubmit={send}>
         <h1>{q.title}</h1>
         {q.text && <p class="soft">{q.text}</p>}

@@ -409,7 +409,7 @@ pub fn list(what: &str, of: &str) -> Result<String, Error> {
         "policies" => "/_ilm/policy",
         "repositories" => "/_snapshot",
         "snapshots" => {
-            let keep = "snapshots.snapshot,snapshots.state,snapshots.indices,snapshots.start_time_in_millis,snapshots.duration_in_millis,snapshots.failures.reason";
+            let keep = "snapshots.snapshot,snapshots.state,snapshots.indices,snapshots.data_streams,snapshots.start_time_in_millis,snapshots.duration_in_millis,snapshots.failures.reason";
             return Ok(format!("/_snapshot/{}/_all?filter_path={keep}", part(of)?));
         }
         "users" => "/_security/user",

@@ -109,7 +109,7 @@ function filter(text: string): Filter | null {
     const edges = [value, to, ...rest]
     if (op === 'within' && edges.length === 4 && edges.every(x => typeof x === 'number')) return { op, field, top: edges[0]!, left: edges[1]!, bottom: edges[2]!, right: edges[3]! }
     const end = (x: unknown) => x === null || typeof x === 'number'
-    if (op === 'between' && end(value) && end(to) && value !== to) return { op, field, from: value as number | null, to: to as number | null }
+    if (op === 'between' && end(value) && end(to) && !(value === null && to === null)) return { op, field, from: value as number | null, to: to as number | null }
   } catch { /* a link that was cut off */ }
   return null
 }
@@ -135,8 +135,9 @@ export function words(f: Filter): [string, string] {
     case 'one_of': return ['', `: ${f.values.join(' or ')}`]
     case 'between': return ['', f.from === null ? ` up to ${f.to}` : f.to === null ? ` from ${f.from}` : `: ${f.from} to ${f.to}`]
     case 'within': return ['', ': a part of the map']
-    case 'like': return ['', ` like: ${f.pattern}`]
-    case 'unlike': return ['not ', ` like: ${f.pattern}`]
+    // (a text is kept as its words: others may stand around them)
+    case 'like': return ['', `${f.words ? ' with the words' : ' like'}: ${f.pattern}`]
+    case 'unlike': return [f.words ? '' : 'not ', `${f.words ? ' without the words' : ' like'}: ${f.pattern}`]
     case 'exists': return ['with ', '']
     case 'missing': return ['without ', '']
   }

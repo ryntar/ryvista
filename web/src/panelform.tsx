@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { beside } from './dialog.ts'
 import type { Field } from './fields.ts'
 import { Known, useFields } from './known.ts'
 import { BEFORE, isPlace, KINDS, measurable, missing, MORE, nameOf, OPS, overTime, stacks, tidy, type Measure, type Op, type Panel } from './panels.ts'
@@ -32,7 +33,7 @@ export function PanelForm(p: Props) {
   const needed = split && !overTime(panel)
   const words = kind === 'text'
   return (
-    <dialog ref={dialog} onClose={p.onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} onClose={p.onClose} {...beside}>
       <form class="panel-form" onSubmit={e => { e.preventDefault(); if (!wrong) p.onDone(tidy(panel)) }}>
         <h1>{p.isNew ? 'Add a panel' : 'Edit the panel'}</h1>
         <label>Show as <select value={kind} onChange={e => set({ kind: e.currentTarget.value as Panel['kind'] })}>{KINDS.filter(([k]) => (time || !(k === 'line' || k === 'bars')) && (k !== 'map' || kind === k || fields.some(isPlace))).map(([k, name]) => <option key={k} value={k}>{name}</option>)}</select></label>

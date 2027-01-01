@@ -128,6 +128,7 @@ every = "1m"                       # this is the default
 send = ["team"]
 # by = "service"                  # each service for itself, and the message says which one
 # measure = "p95", field = "took_ms" (count, avg, sum, min, max, unique, p50, p99); time_field = "@timestamp"
+# time_zone = "Europe/Berlin"        # of the times written in the query; without it they are UTC
 # measure = "count(level: error) / count() * 100"
 
 [[send]]

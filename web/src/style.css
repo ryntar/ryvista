@@ -332,6 +332,7 @@ label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseli
   .panels { grid-template-columns: repeat(2, minmax(0, 1fr)); } .w2, .w4 { grid-column: span 2; }
   .console { grid-template-columns: minmax(0, 1fr); height: auto; } .console textarea { height: 40vh; } .console pre { min-height: 30vh; }
   header { padding: 0 14px; gap: 10px; }
+  header .popover .panel { position: fixed; top: auto; left: 14px; right: 14px; width: auto; }
   .explore { padding: 12px 14px 0; }
   .body { grid-template-columns: minmax(0, 1fr); }
   .sidebar { display: none; position: static; max-height: 50vh; }

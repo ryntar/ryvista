@@ -90,7 +90,8 @@ jobs:
           p=target/${{ matrix.target }}/release/ryvista
           [ "$("$p" --version | tr -d '\r')" = "ryvista $VERSION" ]
           "$p" --no-browser & pid=$!
-          curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:5602/ | grep -q Ryvista
+          curl -sf --retry 20 --retry-delay 1 --retry-connrefused --compressed http://127.0.0.1:5602/ > page.html
+          grep -q Ryvista page.html
           kill $pid
       - name: Pack it
         run: |

@@ -65,8 +65,7 @@ function Options({ view, field, time, now, onSet }: { view: View; field: Field; 
       // what there is under all the other filters
       const filters = view.filters.filter(f => f !== now)
       const find = text.trim() && field.type !== 'boolean' ? beginning(at, text.trim()) : ''
-      const query = find && view.query ? `(${view.query}) AND ${find}` : find || view.query
-      api.values(view.db, scope({ ...view, filters, query }, time, Date.now()), at, stop.signal, 50).then(t => { setTop(t); setError('') }, e => stop.signal.aborted || setError((e as Error).message))
+      api.values(view.db, scope({ ...view, filters, also: find ? [find] : [] }, time, Date.now()), at, stop.signal, 50).then(t => { setTop(t); setError('') }, e => stop.signal.aborted || setError((e as Error).message))
     }, text ? 150 : 0)
     return () => { clearTimeout(timer); stop.abort() }
   }, [text, view.query, view.range, at])

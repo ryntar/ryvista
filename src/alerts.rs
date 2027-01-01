@@ -59,6 +59,9 @@ pub struct Alert {
     pub time_field: String,
     #[serde(default)]
     pub nanos: bool,
+    /// Where the times in the query were written. Empty: UTC.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub zone: String,
     pub metric: Metric,
     /// Each value of this field is measured for itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +89,7 @@ impl Alert {
                 &self.query,
                 self.filters.clone(),
                 self.computed.clone(),
+                &self.zone,
                 time,
             )?,
             self.metric.clone(),

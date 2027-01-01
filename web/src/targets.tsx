@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, type Target } from './api.ts'
+import { beside } from './dialog.ts'
 
 export const wayOf = (t: Target) => (t.kind === 'telegram' ? `Telegram, chat ${t.chat}` : t.kind === 'mail' ? `mail to ${t.to}` : `web address at ${t.host ?? '?'}`)
 
@@ -29,7 +30,7 @@ export function TargetForm({ old, onDone, onClose }: { old?: Target; onDone: () 
   const done = () => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, typeof v === 'string' && k !== 'password' ? v.trim() : v])) as Target
   const secret = old && old.kind === t.kind ? 'kept, write a new one to change it' : ''
   return (
-    <dialog ref={dialog} onClose={onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} onClose={onClose} {...beside}>
       <form class="panel-form" onSubmit={e => { e.preventDefault(); void run(() => api.putTarget(old?.name, done()), onDone) }}>
         <h1>{old ? `Change ${old.name}` : 'Where messages go'}</h1>
         {!old && <label>Send to <select value={t.kind} onChange={e => { setT(NEW[e.currentTarget.value as Target['kind']]); setNote(null) }}><option value="telegram">Telegram</option><option value="mail">Mail</option><option value="web">A web address (Slack, Discord, Mattermost, your own)</option></select></label>}

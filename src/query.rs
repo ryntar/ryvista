@@ -37,11 +37,17 @@ pub struct Scope {
     pub index: String,
     #[serde(default)]
     query: String,
+    /// More of them, each for itself: one may be in one language, and the next in the other.
+    #[serde(default)]
+    also: Vec<String>,
     #[serde(default)]
     filters: Vec<Filter>,
     time: Option<Time>,
     #[serde(default)]
     computed: Vec<Computed>,
+    /// Where someone wrote the times of the query. Empty: UTC.
+    #[serde(default)]
+    zone: String,
 }
 
 impl<'de> Deserialize<'de> for Scope {
@@ -278,6 +284,7 @@ impl Scope {
         query: &str,
         filters: Vec<Filter>,
         computed: Vec<Computed>,
+        zone: &str,
         (field, nanos, from, to): (&str, bool, i64, i64),
     ) -> Result<Self, String> {
         let time = Some(Time {
@@ -289,21 +296,31 @@ impl Scope {
         Self {
             index: index.into(),
             query: query.into(),
+            also: vec![],
             filters,
             time,
             computed,
+            zone: zone.into(),
         }
         .checked()
     }
 
     fn checked(mut self) -> Result<Self, String> {
-        let (text, stars) = kql::starred(&self.query, true);
-        if text.len() > TEXT || stars > STARS {
-            return Err(format!(
-                "This question is too long: it can have {TEXT} letters and {STARS} stars"
-            ));
+        if self.also.len() > 10 {
+            return Err("These are too many questions at once".into());
         }
-        self.query = text;
+        for query in self.also.iter_mut().chain([&mut self.query]) {
+            let (text, stars) = kql::starred(query, true);
+            if text.len() > TEXT || stars > STARS {
+                return Err(format!(
+                    "This question is too long: it can have {TEXT} letters and {STARS} stars"
+                ));
+            }
+            *query = text;
+        }
+        if self.zone.len() > 100 {
+            return Err("This is no time zone".into());
+        }
         let mut count = 0;
         for f in &self.filters {
             let values: Vec<&Value> = match f {
@@ -336,9 +353,10 @@ impl Scope {
         if let Some(t) = &self.time {
             must.push(t.range());
         }
-        let text = self.query.trim();
-        if !text.is_empty() && text != "*" {
-            must.push(asked(text, &self.computed));
+        for text in [&self.query].into_iter().chain(&self.also).map(|q| q.trim()) {
+            if !text.is_empty() && text != "*" {
+                must.push(asked(text, &self.computed));
+            }
         }
         // (a match_phrase suits every type: a keyword or a number is compared as a whole. Of a computed field not every
         // database can be asked that, and there is nothing but the whole)
@@ -406,17 +424,49 @@ fn names(computed: &[Computed]) -> Value {
 }
 
 impl Scope {
-    pub fn dressed(&self, body: Value) -> Result<Value, String> {
+    /// The request as it is sent: with the computed fields, and with the zone of the times someone wrote.
+    pub fn dressed(&self, mut body: Value) -> Result<Value, String> {
+        if !self.zone.is_empty() {
+            zoned(&mut body, &self.zone);
+        }
         dressed(&self.computed, body)
+    }
+}
+
+/// Says in which zone the times of a query are, wherever there may be one: in a query of the database itself, and in a range
+/// with a text that is no number.
+fn zoned(v: &mut Value, zone: &str) {
+    match v {
+        Value::Array(all) => all.iter_mut().for_each(|v| zoned(v, zone)),
+        Value::Object(all) => {
+            for (key, v) in all {
+                let fields = if key == "range" { v.as_object_mut() } else { None };
+                for of in fields.into_iter().flat_map(|f| f.values_mut()) {
+                    let time = |k: &str| of[k].as_str().is_some_and(|t| t.parse::<f64>().is_err());
+                    if of.is_object() && ["gt", "gte", "lt", "lte"].into_iter().any(time) {
+                        of["time_zone"] = zone.into();
+                    }
+                }
+                if key == "query_string" && v["query"].is_string() {
+                    v["time_zone"] = zone.into();
+                }
+                zoned(v, zone);
+            }
+        }
+        _ => {}
     }
 }
 
 fn like(field: &str, pattern: &str, words: bool) -> Value {
     if !words {
-        // (only the first line is in the pattern, and its words with one space between them)
+        // (only the first line is in the pattern, without the spaces around it, and its words with one space between them.
+        // So it is the whole value, or what stands before the end of the line)
         let text = pattern.replace('\\', "\\\\").replace('?', "\\?").replace(' ', " *");
-        let text = kql::starred(&format!("*{text}*"), false).0;
-        return json!({"wildcard": one(field, json!({"value": text}))});
+        let all = ["{}", "{} ", "{}\n*", "{}\r\n*", " *{}"].map(|form| {
+            let text = kql::starred(&form.replace("{}", &text), false).0;
+            json!({"wildcard": one(field, json!({"value": text}))})
+        });
+        return json!({"bool": {"should": all, "minimum_should_match": 1}});
     }
     // what stays the same: the words beside each other. One that changes in a part is left out
     let all: Vec<&str> = pattern.split(' ').collect();
@@ -1037,6 +1087,7 @@ pub fn trying(scope: &Scope, new: &Computed) -> Result<Value, String> {
     if let Some(t) = &scope.time {
         body["sort"] = t.sort("desc");
     }
+    zoned(&mut body, if scope.zone.is_empty() { "UTC" } else { &scope.zone });
     dressed(&all, body)
 }
 
@@ -1255,14 +1306,33 @@ mod tests {
         );
         let q = s(json!({"op": "unlike", "field": "m", "pattern": "a? b\\* c", "words": false})).query();
         assert_eq!(
-            q["bool"]["must_not"][0],
-            json!({"wildcard": {"m": {"value": "*a\\? *b\\\\* *c*"}}})
+            q["bool"]["must_not"][0]["bool"]["should"][0],
+            json!({"wildcard": {"m": {"value": "a\\? *b\\\\* *c"}}})
         );
         let q = s(json!({"op": "like", "field": "m", "pattern": "* - *", "words": true})).query();
         assert_eq!(
             q["bool"]["filter"][1]["bool"]["filter"],
             json!([{"exists": {"field": "m"}}])
         );
+    }
+
+    #[test]
+    fn questions_keep_their_language_and_their_zone() {
+        let scope = json!({"index": "a", "query": "level: error or t >= \"2026-01-01T00:00:03\"", "also": ["status:[500 TO 599]"],
+            "filters": [{"op": "between", "field": "range", "from": 5, "to": 5}], "zone": "Asia/Bishkek",
+            "time": {"field": "t", "from": 1, "to": 2}});
+        let scope: Scope = serde_json::from_value(scope).unwrap();
+        let body = scope.dressed(json!({"query": scope.query()})).unwrap();
+        let filter = &body["query"]["bool"]["filter"];
+        let text = filter.to_string();
+        assert!(
+            text.contains(r#"{"range":{"t":{"gte":"2026-01-01T00:00:03","time_zone":"Asia/Bishkek"}}}"#),
+            "{text}"
+        );
+        assert_eq!(filter[2]["query_string"]["query"], "status:[500 TO 599]");
+        assert_eq!(filter[2]["query_string"]["time_zone"], "Asia/Bishkek");
+        // (numbers have none, and the time that is looked at is written in numbers)
+        assert_eq!(text.matches("time_zone").count(), 2, "{text}");
     }
 
     #[test]

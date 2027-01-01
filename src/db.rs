@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -389,7 +389,12 @@ impl Db {
         body: Option<Value>,
     ) -> Result<Response, Error> {
         let (answer, turn) = self.send(auth, method, path, body.map(text)).await?;
-        Ok(([(header::CONTENT_TYPE, "application/json")], passed(answer, turn)).into_response())
+        let said = warnings(answer.headers());
+        let mut out = ([(header::CONTENT_TYPE, "application/json")], passed(answer, turn)).into_response();
+        if let Some(said) = said {
+            out.headers_mut().insert("x-warning", said);
+        }
+        Ok(out)
     }
 
     /// Like `pass`, and errors of the database are passed on too. The status of its answer is in `x-status`.
@@ -458,6 +463,16 @@ fn passed(answer: reqwest::Response, turn: Turn) -> Body {
             Some(Err(e)) => Some((Err(e), None)),
         }
     }))
+}
+
+/// What the database wants to be known beside its answer, for example that it is cut: `299 Elasticsearch-9.5.7 "text"`.
+fn warnings(headers: &HeaderMap) -> Option<HeaderValue> {
+    let all = headers.get_all(header::WARNING).iter().filter_map(|v| {
+        let text = v.to_str().ok()?.split_once('"')?.1;
+        Some(text.rsplit_once('"').map_or(text, |t| t.0).replace("\\\"", "\""))
+    });
+    let text = all.collect::<Vec<_>>().join("; ");
+    (!text.is_empty()).then(|| HeaderValue::from_str(&text.chars().take(1000).collect::<String>()).ok())?
 }
 
 async fn small(answer: reqwest::Response) -> Result<Vec<u8>, Error> {

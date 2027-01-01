@@ -88,6 +88,7 @@ export function Esql({ view, change, desktop, onSignIn }: { view: View; change: 
         </div>
       </form>
       {error && <p class="banner error" role="alert">{error}</p>}
+      {out?.answer.said && <p class="banner" role="status">The database says: {out.answer.said}</p>}
       {out?.answer.is_partial && <p class="banner" role="status">Some of the shards did not answer, so this is incomplete.</p>}
       {!out && !error && !busy && <div class="examples"><p class="soft">Try one of these:</p>{examples(index).map(([name, q]) => <button key={name} type="button" onClick={() => run(q)}><b>{name}</b><code>{q}</code></button>)}</div>}
       {out && <>
@@ -103,7 +104,7 @@ export function Esql({ view, change, desktop, onSignIn }: { view: View; change: 
           <thead><tr>{columns.map((c, i) => <th key={i} class={numbers[i] ? 'num' : ''} title={c.type}><button onClick={() => setOrder(o => (o?.by !== i ? { by: i, up: !numbers[i] } : o.up === !numbers[i] ? { by: i, up: !o.up } : null))}>{c.name}{order?.by === i && <span aria-hidden="true"> {order.up ? '↑' : '↓'}</span>}</button></th>)}</tr></thead>
           <tbody>{rows.slice(0, SHOWN).map((r, k) => <tr key={k}>{r.map((v, i) => <td key={i} class={numbers[i] ? 'num' : ''}>{v === null ? <span class="soft">–</span> : dates[i] && typeof v === 'string' ? <span title={v}>{moment(Date.parse(v.replace(/(\.\d{3})\d+/, '$1')))}</span> : (Array.isArray(v) ? v : [v]).map(show).join(', ')}</td>)}</tr>)}</tbody>
         </table></div>}
-        {values.length > SHOWN && <p class="end">The first {SHOWN} of {values.length.toLocaleString('en')} rows. The file has all of them.</p>}
+        {values.length > SHOWN && <p class="end">The first {SHOWN} of {values.length.toLocaleString('en')} rows. The file has them all.</p>}
       </>}
     </main>
   )

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Own } from './api.ts'
+import { beside } from './dialog.ts'
 
 type Done = (name: string) => void
 
@@ -74,7 +75,7 @@ function Dialog({ own, onDone, onClose }: { own: Own[]; onDone: Done; onClose: (
   const [form, setForm] = useState<{ old?: Own } | null>(null)
   useEffect(() => dialog.current!.showModal(), [])
   return (
-    <dialog ref={dialog} onClose={onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} onClose={onClose} {...beside}>
       <div class="databases">
         {form ? <DatabaseForm {...form} onDone={onDone} onCancel={() => setForm(null)} /> : <>
           <h1>Databases</h1>

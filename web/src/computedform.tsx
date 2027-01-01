@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, ZONE, type Scope } from './api.ts'
 import { used, type Computed } from './computed.ts'
+import { beside } from './dialog.ts'
 import { show, type Field } from './fields.ts'
 
 const EXAMPLES: [string, string][] = [
@@ -38,7 +39,7 @@ export function ComputedForm(p: Props) {
   const wrong = !name.trim() ? 'Give it a name' : !/^\p{L}[\p{L}\p{N}_]*$/u.test(name.trim()) ? 'The name has letters, digits and _ only' : p.taken.includes(name.trim()) ? 'There is a field of this name' : ''
   const values = [...new Set(out?.values.map(show))].slice(0, 5)
   return (
-    <dialog ref={dialog} onClose={p.onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} onClose={p.onClose} {...beside}>
       <form class="panel-form" onSubmit={e => { e.preventDefault(); if (!wrong && out?.of === formula) p.onDone(made()) }}>
         <h1>{p.old ? p.old.name : 'A new field'}</h1>
         <p class="soft small">It is worked out from the other fields when it is looked at. Nothing in the database changes.</p>

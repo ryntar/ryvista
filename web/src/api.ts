@@ -54,7 +54,7 @@ export type Places = Counts<{
 export type Metric = { op: string; field?: string; percent?: number }
 /** Something that is watched. The limit is passed above it, or else below it. */
 export type Alert = {
-  name: string; on: boolean; db: string; index: string; query: string; filters: Filter[]; time_field: string; nanos: boolean; computed?: ReturnType<typeof sent>
+  name: string; on: boolean; db: string; index: string; query: string; filters: Filter[]; time_field: string; nanos: boolean; zone?: string; computed?: ReturnType<typeof sent>
   metric: Metric; /** Each value of this field for itself. */ by?: string; above: boolean; limit: number; last_ms: number; every_ms: number; send: string[]; view: string
 }
 export type Alerted = {
@@ -79,7 +79,7 @@ export type Looked = { usual?: string[]; path?: string; up?: string | null; fold
 export type AlertList = { alerts: Alerted[]; targets: Target[]; changeable: boolean }
 
 /** A table, as ES|QL gives it. */
-export type Answer = { columns?: { name: string; type: string }[]; values?: unknown[][]; is_partial?: boolean; took?: number }
+export type Answer = { columns?: { name: string; type: string }[]; values?: unknown[][]; is_partial?: boolean; took?: number; said?: string }
 
 export type IndexRow = { index: string; health?: string; status?: string; pri?: string; rep?: string; 'docs.count'?: string | null; 'store.size'?: string | null }
 export type Health = { cluster_name: string; status: string; number_of_nodes: number; active_shards: number; unassigned_shards: number }
@@ -104,7 +104,7 @@ export type Managed = {
   streams: { data_streams?: { name: string; ilm_policy?: string; lifecycle?: { data_retention?: string }; indices?: { index_name: string }[] }[] }
   policies: Record<string, { policy: { phases: Record<string, { min_age?: string; actions?: Record<string, unknown> } | undefined>; _meta?: { managed?: boolean } }; in_use_by?: { indices?: string[]; data_streams?: string[] } }>
   repositories: Record<string, { type: string; settings?: { location?: string; bucket?: string } }>
-  snapshots: { snapshots?: { snapshot: string; state: string; indices?: string[]; start_time_in_millis?: number; duration_in_millis?: number }[] }
+  snapshots: { snapshots?: { snapshot: string; state: string; indices?: string[]; data_streams?: string[]; start_time_in_millis?: number; duration_in_millis?: number }[] }
   users: Record<string, { username: string; roles: string[]; enabled?: boolean; metadata?: Reserved }>
   roles: Record<string, { indices?: { names: string[]; privileges: string[] }[]; metadata?: Reserved }>
 }
@@ -120,7 +120,8 @@ export class Refused extends Error {
   }
 }
 
-async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepalive = false): Promise<T> {
+/** `onHead`: told what stands beside the answer, when it is a good one. */
+async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepalive = false, onHead?: (h: Headers) => void): Promise<T> {
   let r: Response
   try {
     r = await fetch(`/api/${path}`, {
@@ -145,16 +146,18 @@ async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepa
     throw new Refused(r.status, `An answer that is no JSON (${r.status})`)
   }
   if (!r.ok) throw new Refused(r.status, (v as { error?: string }).error ?? `Error ${r.status}`)
+  onHead?.(r.headers)
   return v as T
 }
 
 export const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const at = (db: string, what: string) => `db/${encodeURIComponent(db)}/${what}`
 
-export function scope(v: View, time: Field | null, now: number, from?: number, to?: number) {
+/** `also`: more questions, each read for itself. */
+export function scope(v: View & { also?: string[] }, time: Field | null, now: number, from?: number, to?: number) {
   const range = bounds(v.range, now)
   return {
-    index: v.index, query: v.query, filters: v.filters, ...(v.computed.length && { computed: sent(v.computed) }),
+    index: v.index, query: v.query, ...(v.also?.length && { also: v.also }), zone: ZONE, filters: v.filters, ...(v.computed.length && { computed: sent(v.computed) }),
     ...(time && { time: { field: time.name, nanos: time.nanos, from: from ?? range.from, ...(from === undefined ? { to: range.to } : to === undefined ? {} : { to }) } }),
   }
 }
@@ -206,7 +209,12 @@ export const api = {
     call<Counts<{ spread: { buckets?: { key: number; doc_count: number }[] } }>>(at(db, 'spread'), { scope, field, from, to, interval }, s),
   chart: (db: string, body: Ask, s?: AbortSignal) => call<Charted>(at(db, 'chart'), body, s),
   places: (db: string, body: { scope: Scope; field: string; metric: Metric; part?: Edges & { zoom: number } }, s?: AbortSignal) => call<Places>(at(db, 'places'), body, s),
-  esql: (db: string, query: string, time: NonNullable<Scope['time']> | undefined, s?: AbortSignal) => call<Answer>(at(db, 'esql'), { query, ...(time && { time }) }, s),
+  /** With what the database says beside it: that it took only the first 1000 rows, for example. */
+  async esql(db: string, query: string, time: NonNullable<Scope['time']> | undefined, s?: AbortSignal): Promise<Answer> {
+    let said = ''
+    const answer = await call<Answer>(at(db, 'esql'), { query, ...(time && { time }) }, s, false, h => { said = h.get('x-warning') ?? '' })
+    return { ...answer, ...(said && { said }) }
+  },
   managed: <T>(db: string, what: string) => call<T>(at(db, `manage/${what}`)),
   manage: (db: string, action: Action) => call(at(db, 'manage'), action),
   load: (db: string, index: string, docs: unknown[], last: boolean, s?: AbortSignal) => call<{ written: number; failed: number; reasons: string[]; note?: string }>(at(db, 'load'), { index, docs, last }, s),

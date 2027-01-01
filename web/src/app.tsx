@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact'
 import { useCallback, useEffect, useErrorBoundary, useMemo, useRef, useState } from 'preact/hooks'
-import { api, Refused, scope, warning, type Alert, type Info, type Setup, type Target } from './api.ts'
+import { api, Refused, scope, warning, ZONE, type Alert, type Info, type Setup, type Target } from './api.ts'
 import { AlertForm, Alerts, ringing, useAlerts } from './alerts.tsx'
 import { Chart } from './chart.tsx'
 import { AskBar, type Change, type Patch } from './ask.tsx'
@@ -187,6 +187,8 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const [newest, setNewest] = useState<number | null>(null)
   const [turn, setTurn] = useState(0)
   const [live, setLive] = useState<{ count: number; behind: boolean } | null>(null)
+  /** Why the live view sees nothing right now. */
+  const [late, setLate] = useState('')
   const [side, setSide] = useState(false)
   const [picked, setPicked] = useState<Hit[]>([])
   const [alerting, setAlerting] = useState<Alert | null>(null)
@@ -292,6 +294,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     let timer = 0
     let looks = 0
     let drawn = 0
+    let wait = EVERY
     const look = async () => {
       if (document.visibilityState === 'visible') {
         try {
@@ -316,12 +319,20 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
             await draw(stop.signal)
           }
           looks++
-        } catch (e) { if (!stop.signal.aborted) { failed(e); return } }
+          wait = EVERY
+          setLate('')
+        } catch (e) {
+          if (stop.signal.aborted) return
+          if (e instanceof Refused && e.status === 401) return failed(e)
+          // (it goes on by itself: the rows that were shown stay)
+          wait = Math.min(wait * 2, 30_000)
+          setLate((e as Error).message)
+        }
       }
-      if (!stop.signal.aborted) timer = setTimeout(look, EVERY) as unknown as number
+      if (!stop.signal.aborted) timer = setTimeout(look, wait) as unknown as number
     }
     void look()
-    return () => { stop.abort(); clearTimeout(timer); setLive(null) }
+    return () => { stop.abort(); clearTimeout(timer); setLive(null); setLate('') }
   }, [following, ready, wanted, time, index])
 
   const onFilter = useCallback((f: Filter) => change(v => ({ filters: withFilter(v.filters, f) })), [change])
@@ -350,7 +361,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     if (!time) return
     void api.alerts().then(l => setTargets(l.targets), () => {})
     setAlerting({
-      name: '', on: true, db, index, query: view.query, filters: view.filters, ...(view.computed.length && { computed: sent(view.computed) }), time_field: time.name, nanos: time.nanos, metric: { op: 'count' }, above: true, limit: NaN,
+      name: '', on: true, db, index, query: view.query, filters: view.filters, ...(view.computed.length && { computed: sent(view.computed) }), time_field: time.name, nanos: time.nanos, zone: ZONE, metric: { op: 'count' }, above: true, limit: NaN,
       last_ms: 5 * 60_000, every_ms: 60_000, send: [], view: encodeView({ ...view, live: false, group: '', panels: [], controls: [], esql: '' }),
     })
   }
@@ -362,6 +373,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
         live={time ? { on: following, title: 'Show new documents as they come', toggle: toggleLive } : undefined} />
       {error && <p class="banner error" role="alert">{error}</p>}
       {note && <p class="banner" role="status">{note}</p>}
+      {late && <p class="banner error" role="alert">{late} New documents are looked for again in a moment.</p>}
       {live?.behind && <p class="banner" role="status">More is written than can be followed. Add a filter to see everything.</p>}
       <div class={`body ${side ? 'with-side' : ''}`}>
         {list && <Sidebar db={db} fields={list} columns={columns} stamp={`${wanted} ${turn}`} scope={() => scope(view, time, Date.now())} onFilter={onFilter} onColumn={onColumn} computed={view.computed} onCompute={old => setMaking(old ? { old } : {})} />}

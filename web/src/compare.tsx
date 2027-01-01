@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
+import { beside } from './dialog.ts'
 import { flatten, show, wholeOf } from './fields.ts'
 import { nameOf, timeOf, type Hit } from './live.ts'
 import { moment } from './time.ts'
@@ -13,7 +14,7 @@ export function Compare(p: { hits: Hit[]; time: boolean; onRemove: (h: Hit) => v
   const differs = (name: string) => docs.some(d => d.get(name) !== docs[0]!.get(name))
   const shown = all ? names : names.filter(differs)
   return (
-    <dialog ref={dialog} class="wide" onClose={p.onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} class="wide" onClose={p.onClose} {...beside}>
       <div class="compare">
         <div class="row"><h1>{p.hits.length} documents</h1><span class="space" />
           <label class="row small"><input type="checkbox" checked={all} onChange={e => setAll(e.currentTarget.checked)} />Also the {names.length - names.filter(differs).length} fields that are the same</label>

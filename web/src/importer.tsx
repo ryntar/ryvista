@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api } from './api.ts'
+import { beside } from './dialog.ts'
 import { readFields, type Field } from './fields.ts'
 import { bring, readExport, settle, type Brought, type Thing } from './kibana.ts'
 import { save, saved } from './saved.ts'
@@ -76,7 +77,7 @@ export function Importer({ db, file: given, onDone, onClose }: { db: string; fil
     )
   }
   return (
-    <dialog ref={dialog} class="wide-form" onClose={onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} class="wide-form" onClose={onClose} {...beside}>
       <form class="panel-form importer" onSubmit={e => { e.preventDefault(); if (chosen.length && ready && !nameless) finish() }}>
         <h1>Dashboards from Kibana</h1>
         {!found ? <>

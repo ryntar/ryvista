@@ -92,6 +92,9 @@ struct Watch {
     query: String,
     #[serde(default = "timestamp")]
     time_field: String,
+    /// Of the times in the query, as Europe/Berlin. Without it they are UTC.
+    #[serde(default)]
+    time_zone: String,
     #[serde(default = "count")]
     measure: String,
     #[serde(default)]
@@ -153,6 +156,7 @@ impl Watch {
             computed: Vec::new(),
             time_field: self.time_field,
             nanos: false,
+            zone: self.time_zone,
             metric,
             by: self.by,
             above,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, numberOf, Refused, ZONE, type Alert, type Alerted, type AlertList, type Target } from './api.ts'
 import type { Change } from './ask.tsx'
 import { withComputed } from './computed.ts'
+import { beside } from './dialog.ts'
 import { readFields, type Field } from './fields.ts'
 import { FieldSelect, FormulaInput } from './panelform.tsx'
 import { measurable, metricOf, opName, opOf, OPS, short, stacks, type Op, SERIES } from './panels.ts'
@@ -96,7 +97,7 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
   }
   const pick = (all: number[], now: number) => (all.includes(now) ? all : [...all, now].sort((x, y) => x - y))
   return (
-    <dialog ref={dialog} onClose={p.onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+    <dialog ref={dialog} onClose={p.onClose} {...beside}>
       <form class="panel-form" onSubmit={send}>
         <h1>{p.old === undefined ? 'Tell me when' : 'Edit the alert'}</h1>
         <label>this <select value={op} onChange={e => measure(e.currentTarget.value as Op, field)}>{[...OPS, ...(OPS.some(([o]) => o === op) ? [] : [[op, opName(op)] as const])].map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
@@ -130,7 +131,7 @@ function Before({ alert: a }: { alert: Alert }) {
     const timer = setTimeout(() => {
       const to = Date.now()
       const from = to - PIECES * a.last_ms
-      const scope = { index: a.index, query: a.query, filters: a.filters, ...(a.computed && { computed: a.computed }), time: { field: a.time_field, nanos: a.nanos, from, to } }
+      const scope = { index: a.index, query: a.query, zone: a.zone ?? '', filters: a.filters, ...(a.computed && { computed: a.computed }), time: { field: a.time_field, nanos: a.nanos, from, to } }
       api.chart(a.db, { scope, metric: a.metric, over: { interval_ms: a.last_ms, time_zone: ZONE }, ...(a.by && { split: { field: a.by, size: SERIES } }) }, stop.signal).then(r => {
         const all = a.by ? (r.aggregations?.split?.buckets ?? []).map(b => ({ name: String(b.key_as_string ?? b.key), points: b.time?.buckets ?? [] })) : [{ name: 'Measured', points: r.aggregations?.time?.buckets ?? [] }]
         const times = fill(new Map(all.flatMap(l => l.points.map(b => [b.key, 0] as const))), from, to, a.last_ms).map(b => b.at)
