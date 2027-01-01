@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { flatten, readFields, timeField, usualColumns, valuesOf } from './fields.ts'
+import { Follower, merge, type Hit } from './live.ts'
+import { bounds, decodeRange, encodeRange, fill, step, stepName } from './time.ts'
+import { decodeView, encodeView, START, withFilter, type View } from './view.ts'
+
+test('a link gives the same view', () => {
+  const v: View = {
+    db: 'my db/1', index: 'logs-*,a:b', query: 'level:error AND "a&b#c" +1', timeField: 'when', columns: ['host.name', 'a b'],
+    filters: [{ op: 'is', field: 'n', value: 3 }, { op: 'is_not', field: 's', value: 'a"]&' }, { op: 'is', field: 'b', value: false }, { op: 'missing', field: 'x' }],
+    range: { from: 1, to: 2000 }, oldestFirst: true, live: true,
+  }
+  assert.deepEqual(decodeView(encodeView(v)), v)
+  assert.deepEqual(decodeView(encodeView(START)), START)
+})
+
+test('a broken link does not break the page', () => {
+  const v = decodeView('#index=a&f=[1,2&f=["is","a",{"x":1}]&f=["script","a"]&time=9-1')
+  assert.deepEqual(v, { ...START, index: 'a' })
+})
+
+test('a filter and its opposite do not stand together', () => {
+  const is = { op: 'is', field: 'a', value: 1 } as const
+  const not = { ...is, op: 'is_not' } as const
+  assert.deepEqual(withFilter([is], is), [is])
+  assert.deepEqual(withFilter([is], not), [not])
+})
+
+test('ranges', () => {
+  for (const r of [{ last: 15 * 60_000 }, { last: 86_400_000 }, { last: 90_000 }, { from: -5, to: 7 }]) assert.deepEqual(decodeRange(encodeRange(r)), r)
+  for (const bad of ['', '0h', 'x', '5-5', '1e3h']) assert.equal(decodeRange(bad), null)
+  assert.deepEqual(bounds({ last: 10 }, 100), { from: 90, to: 100 })
+})
+
+test('bars are never too many and have round widths', () => {
+  for (const span of [1, 50, 1000, 60_000, 3_600_000, 86_400_000, 3e10, 3e12, 1e15]) {
+    const ms = step(0, span, 80)
+    assert.ok(span / ms <= 80 && ms >= 1, `${span}: ${ms}`)
+  }
+  assert.equal(stepName(1_800_000), '30 minutes')
+  assert.equal(stepName(3_600_000), 'hour')
+})
+
+test('empty bars are filled in on the grid of the database', () => {
+  const bars = fill(new Map([[1030, 2], [1050, 1]]), 1012, 1065, 10)
+  assert.deepEqual(bars.map(b => b.at), [1020, 1030, 1040, 1050, 1060].map(x => x - 10).concat(1060))
+  assert.equal(bars.reduce((s, b) => s + b.n, 0), 3)
+})
+
+const caps = { fields: {
+  '@timestamp': { date: { type: 'date', aggregatable: true }, date_nanos: { type: 'date_nanos', aggregatable: true } },
+  message: { text: { type: 'text', aggregatable: false } }, 'message.keyword': { keyword: { type: 'keyword', aggregatable: true } },
+  host: { object: { type: 'object', aggregatable: false } }, 'host.name': { keyword: { type: 'keyword', aggregatable: true } },
+  level: { keyword: { type: 'keyword', aggregatable: true } }, status: { long: { type: 'long', aggregatable: true }, keyword: { type: 'keyword', aggregatable: true } },
+  _id: { _id: { type: '_id', aggregatable: false, metadata_field: true } },
+} }
+
+test('fields', () => {
+  const f = readFields(caps)
+  assert.deepEqual(f.map(x => [x.name, x.type, x.exact]), [
+    ['@timestamp', 'date', '@timestamp'], ['host.name', 'keyword', 'host.name'], ['level', 'keyword', 'level'],
+    ['message', 'text', 'message.keyword'], ['status', 'mixed', null],
+  ])
+  assert.equal(timeField(f, '')?.nanos, true)
+  assert.equal(timeField(f, '-'), null)
+  assert.deepEqual(usualColumns(f), ['level', 'message'])
+})
+
+test('values of a document', () => {
+  const doc = { a: { 'b.c': 1, b: [{ c: 2 }, { c: [3, null] }] }, 'a.b.c': 4, t: null }
+  assert.deepEqual(valuesOf(doc, 'a.b.c').sort(), [1, 2, 3, 4])
+  assert.deepEqual(valuesOf(doc, 't'), [])
+  assert.deepEqual([...flatten({ x: [1, 2], y: { z: 'q' } })], [['x', [1, 2]], ['y.z', ['q']]])
+})
+
+const hit = (id: number, at: number): Hit => ({ _index: 'i', _id: String(id), sort: [new Date(at).toISOString()] })
+
+/** A database that gets `rate` documents a second, each visible up to 8 seconds after its time; a look every 2 seconds. */
+async function follow(rate: number, seconds: number) {
+  const start = 1_700_000_000_000
+  const all = Array.from({ length: rate * seconds }, (_, i) => {
+    const at = start + Math.floor((i * 1000) / rate)
+    return { id: i, at, seen: at + ((i * 7919) % 8000) }
+  })
+  const f = new Follower(start, 10_000)
+  const told = new Map<string, number>()
+  let behind = false
+  for (let now = start; now <= start + seconds * 1000 + 10_000; now += 2000) {
+    const fresh = await f.look(now, async (from, to = Infinity) =>
+      all.filter(d => d.seen <= now && d.at >= from && d.at < to).sort((a, b) => b.at - a.at).slice(0, 10_000).map(d => hit(d.id, d.at)))
+    for (const n of fresh) told.set(n._id, (told.get(n._id) ?? 0) + 1)
+    behind ||= f.behind
+  }
+  return { told, count: f.count, behind }
+}
+
+test('late documents are neither lost nor told twice', async () => {
+  for (const [rate, seconds] of [[3, 60], [1000, 60], [3000, 15]] as const) {
+    const { told, count, behind } = await follow(rate, seconds)
+    assert.equal(Math.max(...told.values()), 1)
+    assert.equal(count, told.size)
+    assert.equal(told.size, rate * seconds, `${rate} a second`)
+    assert.equal(behind, false)
+  }
+})
+
+test('the live view says when it cannot keep up', async () => {
+  const { told, behind } = await follow(9000, 10)
+  assert.equal(behind, true)
+  assert.equal(Math.max(...told.values()), 1)
+})
+
+test('new rows find their place, to the nanosecond', () => {
+  const at = (id: string, t: string): Hit => ({ _index: 'i', _id: id, sort: [t] })
+  const rows = [at('c', '2027-01-01T00:00:00.250123Z'), at('a', '2027-01-01T00:00:00.100Z')]
+  const out = merge(rows, [at('b', '2027-01-01T00:00:00.250Z'), at('a', '2027-01-01T00:00:00.100Z'), at('d', '2027-01-01T00:00:01Z')], 3)
+  assert.deepEqual(out.map(h => h._id), ['d', 'c', 'b'])
+})

@@ -1,0 +1,90 @@
+export type Hit = { _index: string; _id: string; _source?: Record<string, unknown>; sort: unknown[] }
+export type Name = { index: string; id: string }
+
+const SECOND = 1000
+
+/** How often the live view looks, and how far back it does: usually, and when very much is written. */
+export const EVERY = 2 * SECOND
+const BACK = 30 * SECOND
+const BACK_BUSY = 10 * SECOND
+const PAGES = 5
+
+/**
+ * Follows the newest documents. A document is often written later than its time says, so each look goes back some
+ * seconds, and what was already seen is left out by its name.
+ */
+export class Follower {
+  /** Documents seen for the first time since the start. */
+  count = 0
+  /** True when more is written than can be followed: then `count` is too low. */
+  behind = false
+  private seen = new Map<string, number>()
+  private back = BACK
+  private last: number
+  private limit: number
+
+  constructor(now: number, limit: number, known: Hit[] = []) {
+    this.last = now
+    this.limit = limit
+    for (const h of known) this.seen.set(nameOf(h), timeOf(h))
+  }
+
+  /**
+   * One look. `ask` gives the names of the newest documents from one moment up to (without) another, `limit` at most.
+   * The answer: the new ones, newest first.
+   */
+  async look(now: number, ask: (from: number, to?: number) => Promise<Hit[]>): Promise<Hit[]> {
+    const fresh: Hit[] = []
+    const from = this.last - this.back
+    let to: number | undefined
+    let page = 0
+    for (;;) {
+      const hits = await ask(from, to)
+      for (const h of hits) {
+        const name = nameOf(h)
+        if (this.seen.has(name)) continue
+        this.seen.set(name, timeOf(h))
+        fresh.push(h)
+      }
+      page++
+      const full = hits.length >= this.limit
+      if (!full) {
+        this.behind = false
+        if (page === 1 && hits.length < this.limit / 4) this.back = BACK
+        break
+      }
+      this.back = BACK_BUSY
+      // (the last millisecond again: others of it may not have been on this page)
+      const next = timeOf(hits[hits.length - 1]!) + 1
+      if (page === PAGES || next === to) {
+        this.behind = true
+        break
+      }
+      to = next
+    }
+    this.count += fresh.length
+    this.last = now
+    for (const [name, time] of this.seen) if (time < now - 2 * BACK) this.seen.delete(name)
+    return fresh
+  }
+}
+
+export const nameOf = (h: Hit) => `${h._index}/${h._id}`
+
+export function timeOf(h: Hit): number {
+  const t = h.sort[0]
+  return typeof t === 'number' ? t : Date.parse(String(t).replace(/(\.\d{3})\d+/, '$1'))
+}
+
+/** Compares moments to the nanosecond, as the database does. */
+function exact(h: Hit): string {
+  const [whole = '', rest = ''] = String(h.sort[0]).replace('Z', '').split('.')
+  return `${whole}.${rest.padEnd(9, '0')}`
+}
+
+/** Puts new rows among those there are, newest first, and keeps the newest `keep`. */
+export function merge(rows: Hit[], fresh: Hit[], keep: number): Hit[] {
+  const names = new Set(rows.map(nameOf))
+  const all = [...fresh.filter(h => !names.has(nameOf(h))), ...rows].map(h => [exact(h), h] as const)
+  return all.sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0)).slice(0, keep).map(x => x[1])
+}
