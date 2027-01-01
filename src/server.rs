@@ -24,6 +24,7 @@ use crate::{
     config::{Database, Link},
     console,
     db::{self, Db, Error},
+    manage::{self, Action},
     own::Own,
     query::{self, Chart, Docs, Esql, Histogram, Scope, Search, Spread, Values},
 };
@@ -155,6 +156,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/console", post(ask))
         .route("/db/{db}/esql", post(esql))
         .route("/db/{db}/overview/{part}", get(overview))
+        .route("/db/{db}/manage", post(manage))
+        .route("/db/{db}/manage/{what}", get(managed))
+        .route("/db/{db}/manage/{what}/{of}", get(managed_of))
         .route("/db/{db}/ids", post(ids))
         .route("/db/{db}/docs", post(docs))
         .route("/db/{db}/close", post(close))
@@ -342,7 +346,7 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
             };
             let version = &v["version"]["number"];
             Ok(Json(
-                json!({"state": "ready", "signed_in": signed_in, "product": product, "version": version}),
+                json!({"state": "ready", "signed_in": signed_in, "product": product, "version": version, "manage": db.manage}),
             ))
         }
         Err(e) if e.status == StatusCode::UNAUTHORIZED && db.fixed.is_none() => Ok(Json(json!({"state": "sign_in"}))),
@@ -351,7 +355,9 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
             "The database refuses the user of the config file",
         )),
         // (a user may read indices without being allowed to ask for the version)
-        Err(e) if e.status == StatusCode::FORBIDDEN => Ok(Json(json!({"state": "ready", "signed_in": signed_in}))),
+        Err(e) if e.status == StatusCode::FORBIDDEN => Ok(Json(
+            json!({"state": "ready", "signed_in": signed_in, "manage": db.manage}),
+        )),
         Err(e) => Err(e),
     }
 }
@@ -439,6 +445,8 @@ struct Put {
     url: String,
     #[serde(default)]
     ca_cert: String,
+    #[serde(default)]
+    manage: bool,
 }
 
 async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Value>, Error> {
@@ -450,6 +458,7 @@ async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Val
         user: None,
         password_file: None,
         api_key_file: None,
+        manage: p.manage,
     };
     // (says what is wrong with the certificate before anything is kept)
     Db::new(&d, app.turns.clone())?;
@@ -575,6 +584,37 @@ struct Ask {
     method: String,
     path: String,
     body: Option<Value>,
+}
+
+/// The one way to change something in a database.
+async fn manage(
+    State(app): Shared,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Body(action): Body<Action>,
+) -> Result<Json<Value>, Error> {
+    let (db, auth) = app.with(&name, &headers)?;
+    action.run(&db, auth.as_ref()).await.map(Json)
+}
+
+async fn managed(state: Shared, Path((name, what)): Path<(String, String)>, headers: HeaderMap) -> Answer {
+    managed_of(state, Path((name, what, String::new())), headers).await
+}
+
+async fn managed_of(
+    State(app): Shared,
+    Path((name, what, of)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    if !db.manage {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "Changes are switched off for this database",
+        ));
+    }
+    db.pass(auth.as_ref(), Method::GET, &manage::list(&what, &of)?, None)
+        .await
 }
 
 async fn esql(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Esql>) -> Answer {

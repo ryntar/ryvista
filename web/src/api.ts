@@ -5,10 +5,10 @@ import type { Hit, Name } from './live.ts'
 import type { Saved } from './saved.ts'
 import type { Filter, View } from './view.ts'
 
-export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; product?: string; version?: string }
+export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; manage?: boolean; product?: string; version?: string }
 export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; alerts: boolean; own: Own[] | null }
 /** A database of the list people keep in the desktop program. Elsewhere there is no such list. */
-export type Own = { name: string; url: string; ca_cert?: string }
+export type Own = { name: string; url: string; ca_cert?: string; manage?: boolean }
 export type Indices = {
   indices?: { name: string; data_stream?: string }[]
   aliases?: { name: string }[]
@@ -67,6 +67,30 @@ export type IndexRow = { index: string; health?: string; status?: string; pri?: 
 export type Health = { cluster_name: string; status: string; number_of_nodes: number; active_shards: number; unassigned_shards: number }
 export type Node = { name: string; version?: string; 'heap.percent'?: string; 'disk.used_percent'?: string; cpu?: string; uptime?: string }
 
+/** The changes the program knows. It makes the requests from them itself. */
+export type Action =
+  | { do: 'create_index'; index: string; shards: number; replicas: number } | { do: 'delete_index' | 'close_index' | 'open_index' | 'leave_policy'; index: string }
+  | { do: 'replicas'; index: string; replicas: number } | { do: 'add_alias' | 'remove_alias'; index: string; alias: string } | { do: 'apply_policy'; index: string; policy: string }
+  | { do: 'delete_stream'; stream: string } | { do: 'keep_stream'; stream: string; days: number | null }
+  | { do: 'put_policy'; policy: string; days: number; rollover_days: number | null; rollover_gb: number | null; replace: boolean } | { do: 'delete_policy'; policy: string }
+  | { do: 'put_repository'; repository: string; location: string } | { do: 'forget_repository'; repository: string }
+  | { do: 'create_snapshot'; repository: string; snapshot: string; indices: string } | { do: 'delete_snapshot'; repository: string; snapshot: string }
+  | { do: 'restore'; repository: string; snapshot: string; indices: string; before: string }
+  | { do: 'create_user'; user: string; password: string; roles: string[] } | { do: 'password'; user: string; password: string } | { do: 'roles'; user: string; roles: string[] }
+  | { do: 'turn_user'; user: string; on: boolean } | { do: 'delete_user'; user: string }
+  | { do: 'create_role'; role: string; indices: string[]; rights: 'read' | 'write' | 'all' } | { do: 'delete_role'; role: string }
+type Reserved = { _reserved?: boolean }
+export type Managed = {
+  aliases: Record<string, { aliases: Record<string, unknown> }>
+  explain: { indices?: Record<string, { policy?: string; phase?: string; failed_step?: string }> }
+  streams: { data_streams?: { name: string; ilm_policy?: string; lifecycle?: { data_retention?: string }; indices?: { index_name: string }[] }[] }
+  policies: Record<string, { policy: { phases: Record<string, { min_age?: string; actions?: Record<string, unknown> } | undefined>; _meta?: { managed?: boolean } }; in_use_by?: { indices?: string[]; data_streams?: string[] } }>
+  repositories: Record<string, { type: string; settings?: { location?: string; bucket?: string } }>
+  snapshots: { snapshots?: { snapshot: string; state: string; indices?: string[]; start_time_in_millis?: number; duration_in_millis?: number }[] }
+  users: Record<string, { username: string; roles: string[]; enabled?: boolean; metadata?: Reserved }>
+  roles: Record<string, { indices?: { names: string[]; privileges: string[] }[]; metadata?: Reserved }>
+}
+
 export class Refused extends Error {
   readonly status: number
   constructor(status: number, message: string) {
@@ -119,7 +143,7 @@ export const api = {
   setup: () => call<Setup>('state'),
   info: (db: string) => call<Info>(at(db, 'info')),
   login: (body: { db: string; user?: string; password?: string; api_key?: string }) => call('login', body),
-  putDatabase: (d: { old?: string; name: string; url: string; ca_cert: string }) => call('databases', d),
+  putDatabase: (d: { old?: string; name: string; url: string; ca_cert: string; manage: boolean }) => call('databases', d),
   removeDatabase: (name: string) => call('databases/remove', { name }),
   /** The desktop program puts a file into the folder for downloads, and says where. */
   async file(name: string, data: Blob) {
@@ -150,6 +174,8 @@ export const api = {
     call<Counts<{ spread: { buckets?: { key: number; doc_count: number }[] } }>>(at(db, 'spread'), { scope, field, from, to, interval }, s),
   chart: (db: string, body: Ask, s?: AbortSignal) => call<Charted>(at(db, 'chart'), body, s),
   esql: (db: string, query: string, time: NonNullable<Scope['time']> | undefined, s?: AbortSignal) => call<Answer>(at(db, 'esql'), { query, ...(time && { time }) }, s),
+  managed: <T>(db: string, what: string) => call<T>(at(db, `manage/${what}`)),
+  manage: (db: string, action: Action) => call(at(db, 'manage'), action),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
   async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {
     const r = await fetch(`/api/${at(db, 'console')}`, {

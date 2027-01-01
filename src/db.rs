@@ -27,6 +27,8 @@ pub struct Db {
     /// The user of the config file: everyone reads as this one.
     pub fixed: Option<HeaderValue>,
     turns: Arc<Semaphore>,
+    /// Things in it may be changed, and not only read.
+    pub manage: bool,
 }
 
 #[derive(Debug)]
@@ -118,6 +120,7 @@ impl Db {
             http,
             fixed,
             turns,
+            manage: d.manage,
         })
     }
 

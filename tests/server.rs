@@ -767,3 +767,51 @@ async fn without_alerts_in_the_file_there_are_none() {
         );
     }
 }
+
+#[tokio::test]
+async fn nothing_is_changed_where_it_was_not_switched_on() {
+    let change = json!({"do": "delete_index", "index": "a"});
+    for (flags, status) in [(&[][..], StatusCode::FORBIDDEN), (&["--manage"][..], StatusCode::OK)] {
+        let db = Database::default();
+        let (url, c) = start(&db, flags).await.unwrap();
+        let asked = || {
+            db.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p == "DELETE /a")
+                .count()
+        };
+        let info: Value = c
+            .get(format!("{url}/api/db/db/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info["manage"], status == StatusCode::OK, "{info}");
+        // another page in the same browser cannot send this header
+        let plain = c
+            .post(format!("{url}/api/db/db/manage"))
+            .json(&change)
+            .send()
+            .await
+            .unwrap();
+        assert!(plain.status().is_client_error());
+        assert_eq!(asked(), 0);
+        assert_eq!(
+            ask(&c, &format!("{url}/api/db/db/manage"), "", change.clone())
+                .await
+                .0,
+            status
+        );
+        assert_eq!(asked(), usize::from(status == StatusCode::OK));
+        let users = c
+            .get(format!("{url}/api/db/db/manage/users"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(users.status(), status);
+    }
+}

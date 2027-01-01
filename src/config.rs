@@ -18,6 +18,7 @@ Options:
   --url URL           the address people open when there is a proxy in front
   --ca-cert FILE      trust this certificate authority (PEM) for the databases given here
   --open-to-all       serve databases that need no password to everyone who reaches the address
+  --manage            let people change indices, backups and users of the database, as far as their account may
   --no-console        leave out the page where people write requests themselves
   --no-browser        do not open the browser
   -h, --help          show this
@@ -189,6 +190,9 @@ pub struct Database {
     pub password_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_file: Option<PathBuf>,
+    /// Indices, backups and users can be changed in the page, as far as the account there may.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manage: bool,
 }
 
 #[derive(Debug)]
@@ -212,6 +216,7 @@ pub enum Args {
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = args.into_iter();
     let (mut file, mut listen, mut url, mut ca) = (File::default(), None, None, None);
+    let mut manage = false;
     let (mut open_to_all, mut browser, mut console, mut given) = (false, true, true, Vec::new());
     while let Some(arg) = args.next() {
         let (flag, mut inline) = match arg.split_once('=') {
@@ -236,6 +241,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--url" => url = Some(value()?),
             "--ca-cert" => ca = Some(PathBuf::from(value()?)),
             "--open-to-all" => open_to_all = true,
+            "--manage" => manage = true,
             "--no-console" => console = false,
             "--no-browser" => browser = false,
             f if f.starts_with('-') => return Err(format!("unknown option {f}, see --help")),
@@ -268,6 +274,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             user,
             password_file,
             api_key_file,
+            manage,
         });
     }
     let mut names = HashSet::new();

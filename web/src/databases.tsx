@@ -18,17 +18,18 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
     const text = (name: string) => String(form.get(name) ?? '').trim()
     const url = text('url').includes('://') ? text('url') : `http://${text('url')}`
     const name = text('name') || url.replace(/^.*:\/\//, '').replace(/\/+$/, '')
-    void run(api.putDatabase({ ...(old && { old: old.name }), name, url, ca_cert: text('ca_cert') }), name)
+    void run(api.putDatabase({ ...(old && { old: old.name }), name, url, ca_cert: text('ca_cert'), manage: form.get('manage') === 'on' }), name)
   }
   return (
     <form class="sign-in" onSubmit={send}>
       <h1>{old ? `Change ${old.name}` : 'Add a database'}</h1>
-      {!old && <p class="soft">Elasticsearch 7.10 or later, or Ryntar. Ryvista only reads from it.</p>}
+      {!old && <p class="soft">Elasticsearch 7.10 or later, or Ryntar.</p>}
       <label>Address <input name="url" defaultValue={old?.url ?? 'http://localhost:9200'} spellcheck={false} autocapitalize="off" autocomplete="off" required autofocus /></label>
       <label>Name <input name="name" defaultValue={old?.name} placeholder="the address, when left empty" maxLength={100} autocomplete="off" /></label>
       <details open={!!old?.ca_cert}><summary>Its certificate is your own</summary>
         <label>File of the certificate authority (PEM) <input name="ca_cert" defaultValue={old?.ca_cert} placeholder="/path/to/ca.pem" spellcheck={false} autocomplete="off" /></label>
       </details>
+      <label class="check"><input type="checkbox" name="manage" defaultChecked={!!old?.manage} />I want to change things in it too: indices, backups, users. Without this Ryvista only reads.</label>
       <p class="soft small">When the database has users, you sign in next. Ryvista does not keep your password.</p>
       {error && <p class="error" role="alert">{error}</p>}
       <div class="row">
