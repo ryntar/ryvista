@@ -112,6 +112,8 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = window.set_title(&title);
             }
         })
+        // (files are dropped on the page, which reads them itself)
+        .disable_drag_drop_handler()
         // links that lead elsewhere open in the browser
         .on_new_window(|to, _| {
             if matches!(to.scheme(), "http" | "https") {

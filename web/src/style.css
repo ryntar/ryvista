@@ -292,6 +292,8 @@ label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseli
 .map { position: relative; overflow: hidden; border-radius: 9px; background: var(--sunk); } .map svg { display: block; cursor: grab; touch-action: pan-y; user-select: none; } .map svg:active { cursor: grabbing; }
 .land { fill: var(--card); stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; } .borders { fill: none; stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; } .spot { fill: var(--accent); stroke: var(--card); stroke-width: 1.5; cursor: zoom-in; } .spot:hover, .spot:focus { stroke: var(--ink); outline: none; }
 .map-tools { position: absolute; top: 8px; right: 8px; display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); } .map .tip { transform: translateX(-50%); white-space: nowrap; pointer-events: none; } .map-note { position: absolute; left: 8px; bottom: 8px; margin: 0; padding: 4px 9px; border-radius: 7px; background: var(--card); font-size: 12px; }
+.load-row { margin: 14px 0 0; } .load-row button { flex: none; } dialog.wide-form { width: min(760px, calc(100vw - 32px)); } .fields-of { max-height: 320px; overflow: auto; } .fields-of td select { height: 28px; font-size: 13px; color: var(--ink); } .fields-of .example { max-width: 260px; overflow: hidden; text-overflow: ellipsis; } progress { width: 100%; accent-color: var(--accent); } .log li { overflow-wrap: anywhere; }
+.drop { position: fixed; inset: 0; z-index: 9; display: grid; place-items: center; background: rgba(6, 18, 15, .45); pointer-events: none; } .drop p { padding: 26px 40px; border: 2px dashed var(--accent); border-radius: 16px; background: var(--card); font-size: 18px; font-weight: 600; }
 .badge { display: inline-block; min-width: 18px; margin-left: 6px; padding: 0 5px; border-radius: 9px; background: var(--bad); color: var(--card); font-size: 11px; line-height: 18px; text-align: center; }
 .alert-list { display: grid; gap: 12px; } .alert { display: grid; gap: 6px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); } .alert h2 { font-size: 15px; } .alert .row { gap: 10px; flex-wrap: wrap; } .alert code { font: 12px var(--mono); }
 .state { padding: 2px 9px; border-radius: 999px; background: var(--sunk); color: var(--soft); font-size: 12px; font-weight: 600; } .is-quiet .state { color: var(--accent); background: var(--wash); } .is-ringing .state { color: var(--bad); background: var(--bad-wash); } .is-failed .state { color: var(--warn); background: var(--warn-wash); } .is-ringing { border-color: var(--bad); }
@@ -310,13 +312,17 @@ label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseli
 .light.green::before { background: var(--bar); } .light.yellow::before { background: var(--s2); } .light.red::before { background: var(--s4); }
 .overview input[type="checkbox"] { height: auto; } .overview label.row { gap: 6px; }
 
+/* (all pages in one row with the rest need about this much) */
+@media (max-width: 1120px) {
+  .product { display: none; }
+  header:has(.pages) { flex-wrap: wrap; height: auto; min-height: 52px; } .pages { order: 1; width: 100%; height: 38px; margin: 0; overflow-x: auto; }
+}
 @media (max-width: 860px) {
   .heat.thin tfoot th:nth-child(2n+3) button { visibility: hidden; }
-  header:has(.pages) { flex-wrap: wrap; height: auto; min-height: 52px; }
-  .ask { gap: 6px; } .ask .field-button, .ask .primary, .ask .live-button { padding-inline: 10px; } .pages { order: 1; width: 100%; height: 38px; margin: 0; overflow-x: auto; }
+  .ask { gap: 6px; } .ask .field-button, .ask .primary, .ask .live-button { padding-inline: 10px; }
   .panels { grid-template-columns: repeat(2, minmax(0, 1fr)); } .w2, .w4 { grid-column: span 2; }
   .console { grid-template-columns: minmax(0, 1fr); height: auto; } .console textarea { height: 40vh; } .console pre { min-height: 30vh; }
-  header { padding: 0 14px; gap: 10px; } .product { display: none; }
+  header { padding: 0 14px; gap: 10px; }
   .explore { padding: 12px 14px 0; }
   .body { grid-template-columns: minmax(0, 1fr); }
   .sidebar { display: none; position: static; max-height: 50vh; }

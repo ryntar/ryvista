@@ -75,7 +75,7 @@ export type Node = { name: string; version?: string; 'heap.percent'?: string; 'd
 
 /** The changes the program knows. It makes the requests from them itself. */
 export type Action =
-  | { do: 'create_index'; index: string; shards: number; replicas: number } | { do: 'delete_index' | 'close_index' | 'open_index' | 'leave_policy'; index: string }
+  | { do: 'create_index'; index: string; shards: number; replicas: number; fields?: [string, string][] } | { do: 'delete_index' | 'close_index' | 'open_index' | 'leave_policy'; index: string }
   | { do: 'replicas'; index: string; replicas: number } | { do: 'add_alias' | 'remove_alias'; index: string; alias: string } | { do: 'apply_policy'; index: string; policy: string }
   | { do: 'delete_stream'; stream: string } | { do: 'keep_stream'; stream: string; days: number | null }
   | { do: 'put_policy'; policy: string; days: number; rollover_days: number | null; rollover_gb: number | null; replace: boolean } | { do: 'delete_policy'; policy: string }
@@ -183,6 +183,7 @@ export const api = {
   esql: (db: string, query: string, time: NonNullable<Scope['time']> | undefined, s?: AbortSignal) => call<Answer>(at(db, 'esql'), { query, ...(time && { time }) }, s),
   managed: <T>(db: string, what: string) => call<T>(at(db, `manage/${what}`)),
   manage: (db: string, action: Action) => call(at(db, 'manage'), action),
+  load: (db: string, index: string, docs: unknown[], last: boolean, s?: AbortSignal) => call<{ written: number; failed: number; reasons: string[] }>(at(db, 'load'), { index, docs, last }, s),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
   async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {
     const r = await fetch(`/api/${at(db, 'console')}`, {

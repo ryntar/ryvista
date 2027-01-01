@@ -9,6 +9,7 @@ import { DatabaseForm, Databases, keepLast, last, Steps } from './databases.tsx'
 import { Dashboard } from './dashboard.tsx'
 import { Esql } from './esql.tsx'
 import { Export } from './export.tsx'
+import { LoadButton, type Loaded } from './loader.tsx'
 import { Manage } from './manage.tsx'
 import { Overview } from './overview.tsx'
 import { List, SavedMenu } from './savedmenu.tsx'
@@ -92,6 +93,9 @@ export function App() {
   const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : page === 'alerts' ? 'Alerts' : page === 'manage' ? 'Manage' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
   useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
 
+  const mine = own?.find(d => d.name === db)
+  const loaded: Loaded = (index, range) => change({ ...START, db, index, ...(range && { range }) })
+  const loader = info?.state === 'ready' && (info.manage || mine) ? <LoadButton db={db} allowed={!!info.manage} own={mine} onDone={loaded} onAllowed={() => { setInfo({ ...info, manage: true }); void begin() }} /> : null
   const product = info?.product === 'Ryntar' ? 'Ryntar' : info?.product && `${info.product} ${info.version}`
   return (
     <>
@@ -114,11 +118,11 @@ export function App() {
         : !setup || !info ? <main class="center"><p class="soft">Connecting…</p></main>
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
         : page === 'alerts' ? (alerts ? <Alerts list={alerts} onChange={askAlerts} change={change} /> : <main class="center"><p class="soft">{setup.alerts ? 'Loading…' : 'There are no alerts here.'}</p></main>)
-        : page === 'manage' ? (info.manage ? <Manage key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">Changes are switched off for this database.{own && ' You can switch them on under "Databases".'}</p></main>)
+        : page === 'manage' ? (info.manage ? <Manage key={`${db}/${visit}`} db={db} loader={loader} onSignIn={again} /> : <main class="center"><p class="soft">Changes are switched off for this database.{own && ' You can switch them on under "Databases".'}</p></main>)
         : page === 'overview' ? <Overview key={`${db}/${visit}`} db={db} onIndex={index => change({ ...START, db, index })} onSignIn={again} />
         : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
         : page === 'esql' ? (setup.console ? <Esql key={`${db}/${visit}`} view={view} change={change} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">ES|QL is switched off here.</p></main>)
-        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} /><List links={setup.links} /></div></main>
+        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} />{loader && <p class="row load-row">{loader}<span class="soft small">CSV, JSON or a log: it becomes an index. You can also drop it here.</span></p>}<List links={setup.links} /></div></main>
         : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} />}
     </>
   )

@@ -24,6 +24,7 @@ use crate::{
     config::{Database, Link},
     console,
     db::{self, Db, Error},
+    load::{self, Piece},
     manage::{self, Action},
     own::Own,
     query::{self, Chart, Docs, Esql, Histogram, Places, Scope, Search, Spread, Values},
@@ -156,6 +157,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/console", post(ask))
         .route("/db/{db}/esql", post(esql))
         .route("/db/{db}/overview/{part}", get(overview))
+        .route("/db/{db}/load", post(load).layer(DefaultBodyLimit::max(load::PIECE)))
         .route("/db/{db}/manage", post(manage))
         .route("/db/{db}/manage/{what}", get(managed))
         .route("/db/{db}/manage/{what}/{of}", get(managed_of))
@@ -625,6 +627,16 @@ async fn manage(
 ) -> Result<Json<Value>, Error> {
     let (db, auth) = app.changing(&name, &headers)?;
     action.run(&db, auth.as_ref()).await.map(Json)
+}
+
+async fn load(
+    State(app): Shared,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Body(piece): Body<Piece>,
+) -> Result<Json<Value>, Error> {
+    let (db, auth) = app.changing(&name, &headers)?;
+    piece.run(&db, auth.as_ref()).await.map(Json)
 }
 
 async fn managed(state: Shared, Path((name, what)): Path<(String, String)>, headers: HeaderMap) -> Answer {

@@ -11,17 +11,17 @@ const PARTS = [['indices', 'Indices'], ['streams', 'Data streams'], ['policies',
 type Kind = (typeof PARTS)[number][0]
 /** One more thing that can be done with a row. */
 type Deed = [string, Question]
-type Tools = { db: string; ask: (q: Question) => void; act: (a: Action) => Promise<unknown>; turn: number; onSignIn: () => void; system: boolean; again: () => void }
+type Tools = { db: string; ask: (q: Question) => void; act: (a: Action) => Promise<unknown>; turn: number; onSignIn: () => void; system: boolean; again: () => void; loader: ComponentChildren }
 
 /** Changes in the database, where they were switched on. */
-export function Manage({ db, onSignIn }: { db: string; onSignIn: () => void }) {
+export function Manage({ db, loader, onSignIn }: { db: string; loader: ComponentChildren; onSignIn: () => void }) {
   const [part, setPart] = useState<Kind>('indices')
   const [question, setQuestion] = useState<Question | null>(null)
   const [turn, setTurn] = useState(0)
   const [system, setSystem] = useState(false)
   const act = useCallback((a: Action) => api.manage(db, a), [db])
   const again = useCallback(() => setTurn(t => t + 1), [])
-  const tools: Tools = { db, ask: setQuestion, act, turn, onSignIn, system, again }
+  const tools: Tools = { db, ask: setQuestion, act, turn, onSignIn, system, again, loader }
   const View = { indices: Indices, streams: Streams, policies: Policies, backups: Backups, users: Users }[part]
   return (
     <main class="overview">
@@ -92,7 +92,7 @@ function Indices(t: Tools) {
   }
   return (
     <>
-      <div class="row"><input type="search" placeholder="Find an index" aria-label="Find an index" value={text} onInput={e => setText(e.currentTarget.value)} /><span class="space" />
+      <div class="row"><input type="search" placeholder="Find an index" aria-label="Find an index" value={text} onInput={e => setText(e.currentTarget.value)} /><span class="space" />{t.loader}
         <button class="second" onClick={() => ask({ title: 'A new index', text: 'Its fields are made when the first documents come.', blanks: [{ key: 'index', label: 'Name, in small letters' }, { key: 'shards', label: 'Shards', kind: 'number', value: '1' }, { key: 'replicas', label: 'Copies on other nodes', kind: 'number', value: '0' }], button: 'Create', run: v => act({ do: 'create_index', index: v.text('index'), shards: v.number('shards')!, replicas: v.number('replicas')! }) })}>New index</button></div>
       <Rows head={['Index', 'State', 'Documents', 'On disk', 'Copies', 'Other names', 'Policy']} none="No index has this name.">{found.slice(0, 500).map(r => <tr key={r.index}>
         <td>{r.index}</td><td>{r.status === 'close' ? 'closed' : 'open'}</td><td>{number.format(Number(r['docs.count'] ?? 0))}</td><td>{bytes(Number(r['store.size'] ?? 0))}</td><td>{r.rep ?? '–'}</td>

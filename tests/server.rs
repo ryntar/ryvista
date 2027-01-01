@@ -58,6 +58,11 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
             tokio::time::sleep(Duration::from_secs(60)).await;
             StatusCode::OK.into_response()
         }
+        "/filled/_bulk" => axum::Json(json!({"errors": true, "items": [
+            {"create": {}},
+            {"create": {"error": {"reason": "[1:7] failed to parse field [n]", "caused_by": {"reason": "no number"}}}},
+        ]}))
+        .into_response(),
         "/ringing/_search" => axum::Json(json!({"hits": {"total": {"value": 132}}})).into_response(),
         p if p.ends_with("/_pit") && m == Method::POST => axum::Json(json!({"id": "pit-1"})).into_response(),
         _ => axum::Json(json!({"hits": {"hits": []}})).into_response(),
@@ -895,4 +900,41 @@ async fn an_alert_waits_for_the_sign_in() {
         .unwrap();
     assert_eq!(told.as_deref(), Some("Errors"));
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_file_only_adds_documents() {
+    let piece = json!({"index": "filled", "docs": [{"n": 1}, {"n": "x"}], "last": true});
+    let db = Database::default();
+    let (url, c) = start(&db, &[]).await.unwrap();
+    let (status, _) = ask(&c, &format!("{url}/api/db/db/load"), "", piece.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(db.asked.lock().unwrap().iter().all(|(p, _)| !p.contains("filled")));
+
+    let (url, c) = start(&db, &["--manage"]).await.unwrap();
+    let load = format!("{url}/api/db/db/load");
+    db.asked.lock().unwrap().clear();
+    let (status, told) = ask(&c, &load, "", piece).await;
+    let reasons = ["failed to parse field [n]: no number"];
+    assert_eq!(
+        (status, told),
+        (StatusCode::OK, json!({"written": 1, "failed": 1, "reasons": reasons}))
+    );
+    let asked: Vec<_> = db.asked.lock().unwrap().clone();
+    let lines = "{\"create\":{}}\n{\"n\":1}\n{\"create\":{}}\n{\"n\":\"x\"}\n";
+    let wanted = [("POST /filled/_bulk", lines), ("POST /filled/_refresh", "")];
+    assert_eq!(asked, wanted.map(|(p, b)| (p.to_string(), b.to_string())));
+    // longer than other requests may be, and never to another place
+    let long = json!({"index": "filled", "docs": [{"n": "a".repeat(1 << 20)}], "last": false});
+    assert_eq!(ask(&c, &load, "", long).await.0, StatusCode::OK);
+    db.asked.lock().unwrap().clear();
+    for index in ["a/b", "../x", "x?pipeline=y", ".hidden", ""] {
+        let (status, _) = ask(&c, &load, "", json!({"index": index, "docs": [{}], "last": true})).await;
+        assert_ne!(status, StatusCode::OK, "{index}");
+    }
+    // (a name is one part of the address, whatever is in it; the database then says that it is none)
+    let asked: Vec<_> = db.asked.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+    for p in &asked {
+        assert_eq!((p.matches('/').count(), p.contains('?')), (2, false), "{asked:?}");
+    }
 }

@@ -129,7 +129,7 @@ impl Db {
         auth: Option<&HeaderValue>,
         method: Method,
         path: &str,
-        body: Option<Value>,
+        body: Option<Vec<u8>>,
     ) -> Result<(reqwest::Response, OwnedSemaphorePermit), Error> {
         let turn = self.turns.clone().acquire_owned().await.expect("never closed");
         // (the header tells an administrator of the database whose searches these are)
@@ -141,7 +141,7 @@ impl Db {
             r = r.header(header::AUTHORIZATION, auth);
         }
         if let Some(body) = body {
-            r = r.json(&body);
+            r = r.header(header::CONTENT_TYPE, "application/json").body(body);
         }
         let answer = r.send().await.map_err(|e| {
             let text = if e.is_timeout() {
@@ -162,7 +162,7 @@ impl Db {
         auth: Option<&HeaderValue>,
         method: Method,
         path: &str,
-        body: Option<Value>,
+        body: Option<Vec<u8>>,
     ) -> Result<(reqwest::Response, OwnedSemaphorePermit), Error> {
         let (answer, turn) = self.request(auth, method, path, body).await?;
         let status = answer.status();
@@ -183,6 +183,17 @@ impl Db {
         Err(Error::new(status, message))
     }
 
+    /// Sends many documents at once.
+    pub async fn write(&self, auth: Option<&HeaderValue>, path: &str, lines: Vec<u8>) -> Result<Value, Error> {
+        let (answer, _turn) = self.send(auth, Method::POST, path, Some(lines)).await?;
+        serde_json::from_slice(&small(answer).await?).map_err(|_| {
+            Error::new(
+                StatusCode::BAD_GATEWAY,
+                "The database gave no answer about the documents",
+            )
+        })
+    }
+
     /// An answer that is needed here.
     pub async fn read(
         &self,
@@ -191,7 +202,7 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        let (answer, _turn) = self.send(auth, method, path, body).await?;
+        let (answer, _turn) = self.send(auth, method, path, body.map(text)).await?;
         let bytes = small(answer).await?;
         serde_json::from_slice(&bytes).map_err(|_| {
             Error::new(
@@ -210,7 +221,7 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Response, Error> {
-        let (answer, turn) = self.send(auth, method, path, body).await?;
+        let (answer, turn) = self.send(auth, method, path, body.map(text)).await?;
         let body = Body::from_stream(bounded(answer.bytes_stream(), turn));
         Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
     }
@@ -223,7 +234,7 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Response, Error> {
-        let (answer, turn) = self.request(auth, method, path, body).await?;
+        let (answer, turn) = self.request(auth, method, path, body.map(text)).await?;
         let status = answer.status();
         if status == StatusCode::UNAUTHORIZED {
             return Err(Error::new(status, "Sign in to this database"));
@@ -237,6 +248,10 @@ impl Db {
         ];
         Ok((head, Body::from_stream(bounded(answer.bytes_stream(), turn))).into_response())
     }
+}
+
+fn text(body: Value) -> Vec<u8> {
+    body.to_string().into_bytes()
 }
 
 fn bounded<E: std::error::Error + Send + Sync + 'static>(
@@ -255,11 +270,15 @@ fn bounded<E: std::error::Error + Send + Sync + 'static>(
 }
 
 async fn small(answer: reqwest::Response) -> Result<Vec<u8>, Error> {
+    upto(answer, SMALL).await
+}
+
+async fn upto(answer: reqwest::Response, most: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     let mut stream = answer.bytes_stream();
     while let Some(piece) = stream.next().await {
         let piece = piece.map_err(|e| Error::new(StatusCode::BAD_GATEWAY, why(&e)))?;
-        if out.len() + piece.len() > SMALL {
+        if out.len() + piece.len() > most {
             return Err(Error::new(
                 StatusCode::BAD_GATEWAY,
                 "The database answered with more than expected",

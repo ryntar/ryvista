@@ -1,0 +1,317 @@
+import { parse } from './json.ts'
+
+export type Shape = { kind: 'csv'; separator: string; head: boolean } | { kind: 'lines' } | { kind: 'array' } | { kind: 'text' }
+export type Doc = Record<string, unknown>
+/** As the program calls the types of the database. */
+export type Type = 'keyword' | 'text' | 'long' | 'double' | 'boolean' | 'date' | 'ip' | 'geo_point'
+export const TYPES: [Type, string][] = [['keyword', 'word, as it is'], ['text', 'text, found by its words'], ['long', 'whole number'], ['double', 'number'], ['boolean', 'true or false'], ['date', 'time'], ['ip', 'IP address'], ['geo_point', 'place on the map']]
+
+// ---- what kind of file it is
+
+/** Looks at the beginning of a file. */
+export function shapeOf(start: string): Shape {
+  const text = start.replace(/^\uFEFF/, '').trimStart()
+  const lines = text.split(/\r?\n/).filter(l => l.trim()).slice(0, 20)
+  const object = (l: string) => { try { const v = JSON.parse(l) as unknown; return typeof v === 'object' && v !== null && !Array.isArray(v) } catch { return false } }
+  if (text.startsWith('[') && /^\[\s*(\{|\]|$)/.test(text)) return { kind: 'array' }
+  if (text.startsWith('{')) return lines.length > 0 && object(lines[0]!) ? { kind: 'lines' } : { kind: 'array' }
+  let best: { separator: string; n: number } | null = null
+  for (const separator of [',', ';', '\t', '|']) {
+    const rows = [...new Csv(separator).take(`${lines.join('\n')}\n`)]
+    // (the last of the 20 may have been cut off, and a table may have a broken row)
+    const n = rows[0]?.length ?? 0
+    const whole = rows.slice(0, Math.max(2, rows.length - 1))
+    if (n > 1 && rows.length > 1 && whole.filter(r => r.length === n).length >= whole.length * 0.9 && n > (best?.n ?? 1)) best = { separator, n }
+  }
+  // (a log line with one comma in each is no table)
+  return !best || ACCESS.test(lines[0]!) || (stampOf(lines[0]!) && best.n < 3) ? { kind: 'text' } : csv(best.separator, lines)
+}
+
+function csv(separator: string, lines: string[]): Shape {
+  const [first = [], ...rest] = [...new Csv(separator).take(`${lines.join('\n')}\n`)]
+  // names are all there, all different, and none of them is a number or a time
+  const names = first.every(c => c.trim() && !isNumber(c) && dateOf(c) === null) && new Set(first).size === first.length && rest.length > 0
+  return { kind: 'csv', separator, head: names }
+}
+
+// ---- reading it, piece by piece
+
+/** Rows of a table with quotes, over the ends of the pieces it comes in. */
+export class Csv {
+  private row: string[] = []
+  private cell = ''
+  private state: 'plain' | 'quoted' | 'after' = 'plain'
+  private readonly separator: string
+  constructor(separator: string) { this.separator = separator }
+
+  * take(text: string): Generator<string[]> {
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i]!
+      if (this.state === 'quoted') {
+        if (c === '"') { this.state = 'after'; continue }
+        const end = text.indexOf('"', i)
+        this.cell += text.slice(i, end < 0 ? undefined : end)
+        i = (end < 0 ? text.length : end) - 1
+      } else if (c === '"' && (this.state === 'after' || this.cell === '')) {
+        if (this.state === 'after') this.cell += '"'
+        this.state = 'quoted'
+      } else if (c === this.separator) { this.row.push(this.cell); this.cell = ''; this.state = 'plain' }
+      else if (c === '\n') yield* this.end()
+      else { this.cell += c; this.state = 'plain' }
+    }
+  }
+
+  * end(): Generator<string[]> {
+    const last = this.state === 'after' || !this.cell.endsWith('\r') ? this.cell : this.cell.slice(0, -1)
+    const row = [...this.row, last]
+    this.row = []; this.cell = ''; this.state = 'plain'
+    if (row.length > 1 || row[0]) yield row
+  }
+}
+
+/** The objects of a JSON array, or objects one after another, without having all of it in memory. */
+class Objects {
+  private text = ''
+  private depth = 0
+  private quoted = false
+  private escaped = false
+  private at = 0;
+
+  * take(text: string): Generator<string> {
+    this.text += text
+    let begin = this.depth > 0 ? 0 : -1
+    for (; this.at < this.text.length; this.at++) {
+      const c = this.text[this.at]!
+      if (this.quoted) {
+        if (this.escaped) this.escaped = false
+        else if (c === '\\') this.escaped = true
+        else if (c === '"') this.quoted = false
+      } else if (c === '"') this.quoted = true
+      else if (c === '{') { if (this.depth++ === 0) begin = this.at }
+      else if (c === '}' && this.depth > 0 && --this.depth === 0) { yield this.text.slice(begin, this.at + 1); begin = -1 }
+    }
+    this.text = begin < 0 ? '' : this.text.slice(begin)
+    this.at = this.text.length
+  }
+
+  get open() { return this.depth > 0 }
+}
+
+/** A record, or what could not be read as one. */
+export type Read = { doc: Doc } | { bad: string }
+
+/** The records of a file. `pieces` is its text in parts of any length. */
+export async function* records(pieces: AsyncIterable<string>, shape: Shape): AsyncGenerator<Read> {
+  let first = true
+  const begin = (text: string) => { if (first && text) { first = false; return text.replace(/^\uFEFF/, '') } return text }
+  const object = (text: string): Read => {
+    try {
+      const v = parse(text)
+      if (typeof v === 'object' && v !== null && !Array.isArray(v)) return { doc: v as Doc }
+    } catch { /* told below */ }
+    return { bad: text.slice(0, 120) }
+  }
+  if (shape.kind === 'csv') {
+    const rows = new Csv(shape.separator)
+    let names: string[] | null = null
+    const read = function* (all: Iterable<string[]>): Generator<Read> {
+      for (const row of all) {
+        if (!names) {
+          names = shape.head ? namesOf(row) : row.map((_, i) => `column_${i + 1}`)
+          if (shape.head) continue
+        }
+        if (row.length > names.length) { yield { bad: row.join(shape.separator).slice(0, 120) }; continue }
+        yield { doc: Object.fromEntries(row.map((c, i) => [names![i]!, c] as const).filter(([, c]) => c !== '')) }
+      }
+    }
+    for await (const p of pieces) yield* read(rows.take(begin(p)))
+    yield* read(rows.end())
+    return
+  }
+  if (shape.kind === 'array') {
+    const all = new Objects()
+    for await (const p of pieces) for (const text of all.take(begin(p))) yield object(text)
+    if (all.open) yield { bad: 'The file ends in the middle of a document' }
+    return
+  }
+  const logs = shape.kind === 'text' ? new Logs() : null
+  let rest = ''
+  const line = function* (l: string): Generator<Read> {
+    if (logs) yield* logs.take(l.replace(/\r$/, ''))
+    else if (l.trim()) yield object(l)
+  }
+  for await (const p of pieces) {
+    const lines = (rest + begin(p)).split('\n')
+    rest = lines.pop()!
+    for (const l of lines) yield* line(l)
+  }
+  if (rest) yield* line(rest)
+  if (logs) yield* logs.end()
+}
+
+/** Names of columns as the database takes them: a point would make objects, and each name is there once. */
+export function namesOf(row: string[]): string[] {
+  const used = new Set<string>()
+  return row.map((c, i) => {
+    const plain = c.trim().replace(/[\s.]+/g, '_').replace(/^_+/, '') || `column_${i + 1}`
+    let name = plain
+    for (let n = 2; used.has(name); n++) name = `${plain}_${n}`
+    used.add(name)
+    return name
+  })
+}
+
+// ---- lines of logs
+
+const ACCESS = /^(\S+) \S+ (\S+) \[([^\]]+)\] "(?:([A-Z]+) (\S+)(?: (HTTP\/[\d.]+))?|[^"]*)" (\d{3}) (\d+|-)(?: "([^"]*)" "([^"]*)")?/
+const LEVEL = /\b(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|CRITICAL|FATAL|PANIC)\b|(?:\blevel=|\[)(trace|debug|info|notice|warn|warning|error|err|critical|fatal|panic)\b/
+
+/** Log lines as documents. A line that begins with a space, or has no time where others do, belongs to the one before: so a stack trace stays whole. */
+class Logs {
+  private last: Doc | null = null
+  private timed = false;
+
+  * take(line: string): Generator<Read> {
+    const access = ACCESS.exec(line)
+    const at = access ? dateOf(access[3]!) : null
+    if (access && at) {
+      yield* this.end()
+      const [, ip, user, , method, path, , status, size, from, agent] = access
+      const doc: Doc = { '@timestamp': at, message: line, client_ip: ip, status, ...(method && { method, path }), ...(size !== '-' && { bytes: size }), ...(user !== '-' && { user }), ...(from && from !== '-' && { referrer: from }), ...(agent && agent !== '-' && { user_agent: agent }) }
+      yield { doc }
+      return
+    }
+    const stamp = stampOf(line)
+    if (this.last && (/^\s/.test(line) || line === '' || (!stamp && this.timed))) {
+      const message = `${this.last.message as string}\n${line}`
+      // (a file without an end to it must not become one document)
+      if (message.length < 100_000) { this.last.message = message; return }
+    }
+    yield* this.end()
+    if (!line.trim()) return
+    if (stamp) this.timed = true
+    const level = LEVEL.exec(line.slice(0, 200))
+    this.last = { ...(stamp && { '@timestamp': stamp }), ...(level && { level: same(level[1] ?? level[2]!) }), message: line }
+  }
+
+  * end(): Generator<Read> {
+    if (!this.last) return
+    const doc = { ...this.last, message: (this.last.message as string).trimEnd() }
+    this.last = null
+    yield { doc }
+  }
+}
+
+const same = (level: string) => { const l = level.toLowerCase(); return { warning: 'warn', err: 'error', critical: 'fatal', panic: 'fatal' }[l] ?? l }
+
+// ---- types and times
+
+const isNumber = (s: string) => /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(s.trim())
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+
+/** The time at the beginning of a log line. */
+function stampOf(line: string): string | null {
+  const m = /^[[(]?(\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?: ?(?:Z|[+-]\d\d:?\d\d))?|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d|\d{10}(?:\.\d+|\d{3})?(?=\s))/.exec(line)
+  return m && dateOf(m[1]!)
+}
+
+const local = (y: number, mo: number, d: number, h: number, mi: number, s: number, ms: number, rest: string) => {
+  const at = new Date(y, mo - 1, d, h, mi, s, ms)
+  return at.getMonth() === mo - 1 && at.getDate() === d && h < 24 && mi < 60 && s < 61 ? at.toISOString().replace('Z', `${rest}Z`) : null
+}
+
+/** A time as the database takes it, or nothing. Without a zone it is a time of this computer. */
+export function dateOf(text: string): string | null {
+  const t = text.trim()
+  let m = /^(\d{4})[-/](\d\d?)[-/](\d\d?)(?:[T ](\d\d?):(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?(?: ?(Z|UTC|[+-]\d\d:?\d\d))?)?$/.exec(t)
+  const zoned = (y: number, mo: number, d: number, h: number, mi: number, s: number, part: string, zone: string | undefined) => {
+    const ms = Number(part.padEnd(3, '0').slice(0, 3))
+    const rest = part.slice(3)
+    if (!zone) return local(y, mo, d, h, mi, s, ms, rest)
+    const at = new Date(Date.UTC(y, mo - 1, d, h, mi, s, ms))
+    if (at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d || h > 23 || mi > 59) return null
+    const off = /^([+-])(\d\d):?(\d\d)$/.exec(zone)
+    const shift = off ? (off[1] === '-' ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3])) * 60_000 : 0
+    return new Date(at.getTime() - shift).toISOString().replace('Z', `${rest}Z`)
+  }
+  // (a day alone is that day everywhere)
+  if (m) return zoned(+m[1]!, +m[2]!, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0), m[7] ?? '', m[4] ? m[8] : 'Z')
+  m = /^(\d\d)\/([A-Z][a-z]{2})\/(\d{4}):(\d\d):(\d\d):(\d\d) ([+-]\d{4})$/.exec(t)
+  if (m) { const mo = MONTHS.indexOf(m[2]!.toLowerCase()); return mo < 0 ? null : zoned(+m[3]!, mo + 1, +m[1]!, +m[4]!, +m[5]!, +m[6]!, '', m[7]) }
+  m = /^([A-Z][a-z]{2}) ([ \d]\d) (\d\d):(\d\d):(\d\d)$/.exec(t)
+  if (m) {
+    const mo = MONTHS.indexOf(m[1]!.toLowerCase())
+    if (mo < 0) return null
+    // (these have no year: it is the last one in which this is not in the future)
+    const now = new Date()
+    const at = (y: number) => local(y, mo + 1, +m![2]!, +m![3]!, +m![4]!, +m![5]!, 0, '')
+    const here = at(now.getFullYear())
+    return here && Date.parse(here) > now.getTime() + 86_400_000 ? at(now.getFullYear() - 1) : here
+  }
+  m = /^(\d{10})(?:\.(\d{1,6}))?$/.exec(t)
+  if (m) return new Date(Number(m[1]) * 1000 + Number((m[2] ?? '').padEnd(3, '0').slice(0, 3))).toISOString()
+  return /^\d{13}$/.test(t) ? new Date(Number(t)).toISOString() : null
+}
+
+const IP = /^(\d{1,3}\.){3}\d{1,3}$|^[\da-f]{0,4}(:[\da-f]{0,4}){2,7}$/i
+const TIMELY = /(^|[_@.])(time|date|timestamp|ts|at|when|created|updated)([_.]|$)|time$|date$/i
+
+/** What the values of a field are, looked at all together. */
+export function typeOf(name: string, values: unknown[]): Type | null {
+  const all = values.flat(3).filter(v => v !== null && v !== undefined && v !== '')
+  if (!all.length) return null
+  const texts = all.map(String)
+  const every = (f: (s: string) => boolean) => texts.every(f)
+  if (all.every(v => typeof v === 'object')) return all.every(v => { const o = v as Doc; return Object.keys(o).length === 2 && typeof o.lat === 'number' && typeof o.lon === 'number' }) ? 'geo_point' : null
+  if (all.some(v => typeof v === 'object')) return null
+  if (every(s => /^(true|false)$/.test(s))) return 'boolean'
+  // (ten digits may be a time or a number of something: the name decides)
+  const digits = every(isNumber)
+  if (every(s => dateOf(s) !== null) && (!digits || TIMELY.test(name))) return 'date'
+  // (numbers that begin with 0 are numbers of houses, phones and the like)
+  if (digits && !texts.some(s => /^[+-]?0\d/.test(s))) return every(s => /^[+-]?\d{1,18}$/.test(s.trim())) ? 'long' : 'double'
+  if (every(s => IP.test(s) && s.split('.').every(p => p.includes(':') || Number(p) < 256))) return 'ip'
+  const long = texts.reduce((n, s) => n + s.length, 0) / texts.length
+  return long > 60 || /^(message|msg|text|body|description|comment|title|content)$/i.test(name) || texts.some(s => s.length > 250) ? 'text' : 'keyword'
+}
+
+/** The fields at the top of the documents. What is inside objects the database finds out itself. */
+export function typesOf(docs: Doc[]): [string, Type][] {
+  const all = new Map<string, unknown[]>()
+  for (const d of docs) for (const [k, v] of Object.entries(d)) { const a = all.get(k); if (a) a.push(v); else all.set(k, [v]) }
+  return [...all].map(([name, values]) => [name, typeOf(name, values)] as const).filter((x): x is [string, Type] => x[1] !== null)
+}
+
+/** A document as it is sent: times in the form the database reads, and the words of a table as the numbers they are. */
+export function ready(doc: Doc, types: Map<string, Type | ''>): Doc {
+  const out: Doc = {}
+  for (const [k, v] of Object.entries(doc)) {
+    const type = types.get(k)
+    if (type === '') continue
+    const one = (x: unknown): unknown => {
+      if (typeof x === 'string' && type === 'long' && /^\s*[+-]?\d{1,18}\s*$/.test(x)) return Number.isSafeInteger(Number(x)) ? Number(x) : BigInt(x.trim().replace(/^\+/, ''))
+      if (typeof x === 'string' && type === 'double' && isNumber(x)) return Number(x)
+      if (typeof x === 'string' && type === 'boolean' && /^(true|false)$/.test(x)) return x === 'true'
+      if (type === 'date' && (typeof x === 'string' || typeof x === 'number')) return dateOf(String(x)) ?? x
+      return x
+    }
+    out[k] = Array.isArray(v) ? v.map(one) : one(v)
+  }
+  return out
+}
+
+/** The text of a file, also of one that was packed with gzip. */
+export async function* textOf(file: Blob, name: string, onBytes: (n: number) => void = () => {}): AsyncGenerator<string> {
+  let read = 0
+  const counted = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({ transform(piece, out) { read += piece.length; onBytes(read); out.enqueue(piece) } })
+  const bytes = file.stream().pipeThrough(counted)
+  const text = (/\.gz$/i.test(name) ? bytes.pipeThrough(new DecompressionStream('gzip')) : bytes).pipeThrough(new TextDecoderStream())
+  const reader = text.getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      yield value
+    }
+  } finally { void reader.cancel().catch(() => {}) }
+}

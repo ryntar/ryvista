@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::{
     db::{Db, Error},
+    load::Kind,
     query,
 };
 
@@ -16,6 +17,9 @@ pub enum Action {
         index: String,
         shards: u32,
         replicas: u32,
+        /// The fields that are known before, with their types.
+        #[serde(default)]
+        fields: Vec<(String, Kind)>,
     },
     DeleteIndex {
         index: String,
@@ -151,7 +155,7 @@ fn part(name: &str) -> Result<String, String> {
 }
 
 /// An index people made. Those the database keeps for itself begin with a point.
-fn own_index(name: &str) -> Result<String, String> {
+pub fn own_index(name: &str) -> Result<String, String> {
     if name.starts_with('.') && !name.starts_with(".ds-") {
         return Err(format!("{name} belongs to the database itself"));
     }
@@ -177,10 +181,15 @@ impl Action {
                 index,
                 shards,
                 replicas,
+                fields,
             } => {
                 let shards = up_to((*shards).max(1), 1024, "Shards")?;
                 let replicas = up_to(*replicas, 20, "Replicas")?;
-                let body = json!({"settings": {"number_of_shards": shards, "number_of_replicas": replicas}});
+                let mut body = json!({"settings": {"number_of_shards": shards, "number_of_replicas": replicas}});
+                if !fields.is_empty() {
+                    let known = fields.iter().map(|(name, kind)| (name.clone(), kind.mapping()));
+                    body["mappings"] = json!({"properties": Value::Object(known.collect())});
+                }
                 (Method::PUT, format!("/{}", own_index(index)?), Some(body))
             }
             DeleteIndex { index } => (Method::DELETE, format!("/{}", own_index(index)?), None),
