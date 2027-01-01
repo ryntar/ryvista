@@ -1,7 +1,7 @@
 //! Puts the built page (`web/dist`) into the program, compressed.
 use std::{env, fs, io::Write, path::Path};
 
-const FILES: [&str; 4] = ["index.html", "app.js", "app.css", "icon.svg"];
+const FILES: [&str; 5] = ["index.html", "app.js", "app.css", "icon.svg", "world.json"];
 
 fn main() {
     let out = env::var("OUT_DIR").unwrap();

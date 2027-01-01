@@ -1,3 +1,5 @@
+import { edges, fine, fit, project, tile, unproject } from './geo.ts'
+import { world } from '../world.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cell } from './csv.ts'
@@ -218,4 +220,45 @@ test('a table of ES|QL is drawn where that makes sense', () => {
 test('a change is said in words', () => {
   assert.deepEqual([changed(112, 100), changed(50, 100), changed(100, 100), changed(3000, 100), changed(1001, 1000)], ['12% more', '50% less', 'the same', '30 times as much', 'under 1% more'])
   assert.deepEqual([changed(5, 0), changed(null, 5), changed(5, null), changed(0, 4)], ['', '', '', '100% less'])
+})
+
+test('a map: there and back, what fits, and how fine', () => {
+  const [x, y] = project(74.59, 42.87)
+  const [lon, lat] = unproject(x, y)
+  assert.ok(Math.abs(lon - 74.59) < 1e-9 && Math.abs(lat - 42.87) < 1e-9)
+  // all that is to be seen is within the edges, and the map never leaves the world
+  for (const e of [{ top: 55, left: -126, bottom: -36, right: 154 }, { top: 43, left: 74, bottom: 42, right: 75 }, { top: 10, left: 179, bottom: 10, right: 179 }, { top: 89, left: -180, bottom: -89, right: 180 }]) {
+    for (const tall of [0.3, 0.6, 1.5]) {
+      const look = fit(e, tall)
+      const seen = edges(look, tall)
+      assert.ok(look.x - look.span / 2 > -1e-9 && look.x + look.span / 2 < 1 + 1e-9 && look.y - (look.span * tall) / 2 > -1e-9 && look.y + (look.span * tall) / 2 < 1 + 1e-9)
+      if (e.top < 85 && look.span < Math.min(1, 1 / tall)) assert.ok(seen.left <= e.left && seen.right >= e.right && seen.top >= e.top && seen.bottom <= e.bottom, JSON.stringify([e, tall, seen]))
+    }
+  }
+  assert.equal(fine(1, 800), 4)
+  assert.equal(fine(1e-9, 800), 29)
+  const near = tile('5/17/10', 0.5)
+  assert.ok(Math.abs(near.x - 17.5 / 32) < 1e-9 && near.span < 0.1)
+})
+
+test('the outlines of the world have no line across it', () => {
+  const w = JSON.parse(world()) as { grid: number; land: string; borders: string }
+  for (const path of [w.land, w.borders]) {
+    for (const part of path.split('M').slice(1)) {
+      const [x, y, ...steps] = part.replace('z', '').match(/-?\d+/g)!.map(Number) as [number, number, ...number[]]
+      let [px, py] = [x, y]
+      for (let i = 0; i < steps.length; i += 2) {
+        assert.ok(Math.abs(steps[i]!) < w.grid / 4, `a step of ${steps[i]}`)
+        px += steps[i]!; py += steps[i + 1]!
+        assert.ok(px >= 0 && px <= w.grid && py >= 0 && py <= w.grid)
+      }
+    }
+  }
+  assert.ok(w.land.length > 100_000 && w.borders.length > 10_000)
+})
+
+test('a part of a map in an address', () => {
+  const filters = [{ op: 'within' as const, field: 'place', top: 55.1, left: -12, bottom: 40, right: 20.5 }]
+  assert.deepEqual(decodeView(encodeView({ ...START, filters })).filters, filters)
+  assert.deepEqual(decodeView('#f=["within","place",1,2,3]').filters, [])
 })

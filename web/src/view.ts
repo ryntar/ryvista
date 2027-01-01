@@ -5,6 +5,8 @@ export type Filter =
   | { op: 'is' | 'is_not'; field: string; value: string | number | boolean }
   | { op: 'one_of'; field: string; values: (string | number | boolean)[] }
   | { op: 'between'; field: string; from: number | null; to: number | null }
+  /** A part of a map. */
+  | { op: 'within'; field: string; top: number; left: number; bottom: number; right: number }
   | { op: 'exists' | 'missing'; field: string }
 
 export type Page = 'search' | 'dashboard' | 'console' | 'overview' | 'esql' | 'alerts' | 'manage'
@@ -87,11 +89,13 @@ const plain = (v: unknown): v is string | number | boolean => ['string', 'number
 
 function filter(text: string): Filter | null {
   try {
-    const [op, field, value, to] = JSON.parse(text) as unknown[]
+    const [op, field, value, to, ...rest] = JSON.parse(text) as unknown[]
     if (typeof field !== 'string') return null
     if (op === 'exists' || op === 'missing') return { op, field }
     if ((op === 'is' || op === 'is_not') && plain(value)) return { op, field, value }
     if (op === 'one_of' && Array.isArray(value) && value.length && value.every(plain)) return { op, field, values: value }
+    const edges = [value, to, ...rest]
+    if (op === 'within' && edges.length === 4 && edges.every(x => typeof x === 'number')) return { op, field, top: edges[0]!, left: edges[1]!, bottom: edges[2]!, right: edges[3]! }
     const end = (x: unknown) => x === null || typeof x === 'number'
     if (op === 'between' && end(value) && end(to) && value !== to) return { op, field, from: value as number | null, to: to as number | null }
   } catch { /* a link that was cut off */ }
@@ -99,7 +103,7 @@ function filter(text: string): Filter | null {
 }
 
 function parts(f: Filter): unknown[] {
-  const rest = 'value' in f ? [f.value] : 'values' in f ? [f.values] : 'from' in f ? [f.from, f.to] : []
+  const rest = 'value' in f ? [f.value] : 'values' in f ? [f.values] : 'from' in f ? [f.from, f.to] : 'top' in f ? [f.top, f.left, f.bottom, f.right] : []
   return [f.op, f.field, ...rest]
 }
 
@@ -107,7 +111,7 @@ const key = (f: Filter) => JSON.stringify(f)
 
 /** Adds a filter; its opposite goes, and the same one is not added twice. */
 export function withFilter(filters: Filter[], f: Filter): Filter[] {
-  const opposite = { is: 'is_not', is_not: 'is', exists: 'missing', missing: 'exists', one_of: '', between: '' }[f.op]
+  const opposite = { is: 'is_not', is_not: 'is', exists: 'missing', missing: 'exists', one_of: '', between: '', within: '' }[f.op]
   return [...filters.filter(x => key(x) !== key(f) && key(x) !== key({ ...f, op: opposite } as Filter)), f]
 }
 
@@ -118,6 +122,7 @@ export function words(f: Filter): [string, string] {
     case 'is_not': return ['not ', `: ${f.value}`]
     case 'one_of': return ['', `: ${f.values.join(' or ')}`]
     case 'between': return ['', f.from === null ? ` up to ${f.to}` : f.to === null ? ` from ${f.from}` : `: ${f.from} to ${f.to}`]
+    case 'within': return ['', ': a part of the map']
     case 'exists': return ['with ', '']
     case 'missing': return ['without ', '']
   }

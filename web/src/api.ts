@@ -1,5 +1,6 @@
 import { bounds } from './time.ts'
 import type { Field } from './fields.ts'
+import type { Edges } from './geo.ts'
 import { parse, write } from './json.ts'
 import type { Hit, Name } from './live.ts'
 import type { Saved } from './saved.ts'
@@ -42,6 +43,11 @@ export function numberOf(b: Numbers, count: boolean, nth = 0): number | null {
   return m?.values ? (m.values[0]?.value ?? null) : (m?.value ?? null)
 }
 
+/** Circles of a map, or without a part of it the edges of all there is. */
+export type Places = Counts<{
+  bounds?: { bounds?: { top_left: { lat: number; lon: number }; bottom_right: { lat: number; lon: number } } }
+  grid?: { buckets?: (Numbers & { key: string; at: { location: { lat: number; lon: number } } })[] }
+}>
 export type Metric = { op: string; field?: string; percent?: number }
 /** Something that is watched. The limit is passed above it, or else below it. */
 export type Alert = {
@@ -173,6 +179,7 @@ export const api = {
   spread: (db: string, scope: Scope, field: string, from: number, to: number, interval: number, s?: AbortSignal) =>
     call<Counts<{ spread: { buckets?: { key: number; doc_count: number }[] } }>>(at(db, 'spread'), { scope, field, from, to, interval }, s),
   chart: (db: string, body: Ask, s?: AbortSignal) => call<Charted>(at(db, 'chart'), body, s),
+  places: (db: string, body: { scope: Scope; field: string; metric: Metric; part?: Edges & { zoom: number } }, s?: AbortSignal) => call<Places>(at(db, 'places'), body, s),
   esql: (db: string, query: string, time: NonNullable<Scope['time']> | undefined, s?: AbortSignal) => call<Answer>(at(db, 'esql'), { query, ...(time && { time }) }, s),
   managed: <T>(db: string, what: string) => call<T>(at(db, `manage/${what}`)),
   manage: (db: string, action: Action) => call(at(db, 'manage'), action),

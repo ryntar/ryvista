@@ -801,17 +801,11 @@ async fn nothing_is_changed_where_it_was_not_switched_on() {
         assert!(plain.status().is_client_error());
         assert_eq!(asked(), 0);
         assert_eq!(
-            ask(&c, &format!("{url}/api/db/db/manage"), "", change.clone())
-                .await
-                .0,
+            ask(&c, &format!("{url}/api/db/db/manage"), "", change.clone()).await.0,
             status
         );
         assert_eq!(asked(), usize::from(status == StatusCode::OK));
-        let users = c
-            .get(format!("{url}/api/db/db/manage/users"))
-            .send()
-            .await
-            .unwrap();
+        let users = c.get(format!("{url}/api/db/db/manage/users")).send().await.unwrap();
         assert_eq!(users.status(), status);
     }
 }

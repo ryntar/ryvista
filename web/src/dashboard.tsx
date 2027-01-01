@@ -4,8 +4,9 @@ import { AskBar, type Change } from './ask.tsx'
 import { controlled, Controls } from './controls.tsx'
 import type { Field } from './fields.ts'
 import { Known, useFields } from './known.ts'
+import { MapView } from './map.tsx'
 import { PanelForm } from './panelform.tsx'
-import { changed, colours, EMPTY, HEAT, metricOf, missing, nameOf, overTime, PANELS, SERIES, short, stacks, suggest, WITHIN, type Before, type Measure, type Panel } from './panels.ts'
+import { changed, colours, EMPTY, HEAT, measureName, metricOf, missing, nameOf, overTime, PANELS, SERIES, short, stacks, suggest, WITHIN, type Before, type Measure, type Panel } from './panels.ts'
 import { SeriesChart, type Series } from './series.tsx'
 import { Heat, Pie, Rows, textOf, timeColumns } from './shapes.tsx'
 import { Text } from './text.tsx'
@@ -98,7 +99,7 @@ function PanelView(p: Props) {
   const ignored = fields && filters.length < view.filters.length
 
   useEffect(() => {
-    if (wrong || !fields || panel.kind === 'text') return
+    if (wrong || !fields || panel.kind === 'text' || panel.kind === 'map') return
     const stop = new AbortController()
     setBusy(true)
     load({ ...view, index, query, filters }, panel, fields, time, stop.signal).then(g => { setGot(g); setError(''); setBusy(false) }, e => {
@@ -124,6 +125,8 @@ function PanelView(p: Props) {
       </header>
       {panel.kind === 'text' ? <Text text={panel.text} />
         : wrong || unread || error ? <p class="error small">{wrong || unread || error}</p>
+        : panel.kind === 'map' && fields ? <MapView key={panel.by} db={view.db} field={panel.by} measure={{ op: panel.op, field: panel.op === 'unique' ? exactOf(fields, panel.field) : panel.field }} name={measureName(panel)} tall={panel.width === 4 ? 420 : 300}
+            stamp={`${scopeKey} ${p.turn}`} scope={() => { const now = Date.now(); const { from, to } = bounds(view.range, now); return scope({ ...view, index, query, filters }, time, now, from, to) }} onFilter={onFilter} onSignIn={p.onSignIn} />
         : !got || !fields ? <p class={`soft small ${panel.kind === 'number' ? '' : 'room'}`}>Loading…</p>
         : <Shown {...p} fields={fields} time={time} got={got} asTable={asTable} onFilter={onFilter} />}
       {note && <p class="small warn-text">{note}</p>}
@@ -144,7 +147,7 @@ async function load(view: View, panel: Panel, fields: Field[], time: Field | nul
   const ms = step(from, to, (over ? 45 : 28) * (panel.width === 4 ? 2 : 1))
   const metric = (m: Measure) => metricOf({ ...m, field: m.op === 'unique' ? exactOf(fields, m.field) : m.field })
   const ago = time ? agoOf(panel.before, to - from) : 0
-  const size = { line: SERIES, bars: SERIES, pie: SERIES, heat: HEAT, top: panel.rows, table: panel.rows, number: 1, text: 1 }[panel.kind]
+  const size = { line: SERIES, bars: SERIES, pie: SERIES, heat: HEAT, top: panel.rows, table: panel.rows, number: 1, text: 1, map: 1 }[panel.kind]
   const ask: Ask = {
     scope: scope(view, time, now, from, to), metric: metric(panel),
     ...(panel.more.length && { more: panel.more.map(metric) }),

@@ -2,7 +2,7 @@ import type { Metric } from './api.ts'
 import type { Field } from './fields.ts'
 
 export type Op = 'count' | 'avg' | 'sum' | 'min' | 'max' | 'unique' | 'p50' | 'p95' | 'p99'
-export type Kind = 'number' | 'line' | 'bars' | 'top' | 'pie' | 'heat' | 'table' | 'text'
+export type Kind = 'number' | 'line' | 'bars' | 'top' | 'pie' | 'heat' | 'table' | 'map' | 'text'
 /** What is counted or measured, and in which field. */
 export type Measure = { op: Op; field: string }
 /** The time a panel is compared with: as long right before it, a day or a week before. */
@@ -16,7 +16,7 @@ export type Panel = {
   op: Op
   /** What is measured. Nothing when documents are counted. */
   field: string
-  /** A line or a part of a bar for each of its most frequent values. */
+  /** A line or a part of a bar for each of its most frequent values. Of a map: the field with the places. */
   by: string
   /** Searched within what the whole dashboard looks at. */
   query: string
@@ -37,7 +37,7 @@ export type Panel = {
 export const EMPTY: Panel = { kind: 'number', title: '', op: 'count', field: '', by: '', query: '', width: 1, and: '', more: [], rows: 10, index: '', before: '', text: '' }
 
 export const KINDS: [Kind, string][] = [['number', 'Number'], ['line', 'Lines over time'], ['bars', 'Bars over time'], ['top', 'Most frequent values'],
-  ['pie', 'Parts of the whole'], ['heat', 'Heat map'], ['table', 'Table'], ['text', 'Text']]
+  ['pie', 'Parts of the whole'], ['heat', 'Heat map'], ['table', 'Table'], ['map', 'Map'], ['text', 'Text']]
 export const OPS: [Op, string][] = [
   ['count', 'Number of documents'], ['avg', 'Average'], ['sum', 'Sum'], ['min', 'Smallest'], ['max', 'Largest'], ['unique', 'Different values'],
   ['p50', 'Median'], ['p95', '95th percentile'], ['p99', '99th percentile'],
@@ -108,6 +108,7 @@ export function tidy(p: Panel): Panel {
 export function missing(p: Panel): string {
   if (p.kind === 'text') return p.text.trim() ? '' : 'Write the text'
   if (p.op !== 'count' && !p.field) return 'Choose the field to measure'
+  if (p.kind === 'map' && !p.by) return 'Choose the field with the places'
   if (['top', 'pie', 'heat', 'table'].includes(p.kind) && !p.by) return 'Choose the field whose values are shown'
   return ''
 }
@@ -139,6 +140,8 @@ export function measurable(fields: Field[], op: Op): Field[] {
   return fields.filter(isNumber)
 }
 
+export const isPlace = (f: Field) => f.type === 'geo_point'
+
 /** A dashboard to begin with, from the fields there are. */
 export function suggest(fields: Field[], time: boolean): Panel[] {
   const find = (...names: RegExp[]) => names.map(n => fields.find(f => f.exact && n.test(f.name))?.exact).find(Boolean) ?? ''
@@ -153,6 +156,8 @@ export function suggest(fields: Field[], time: boolean): Panel[] {
   if (source) out.push(p({ kind: 'top', by: source, width: 2 }))
   if (ms && time) out.push(p({ kind: 'line', op: 'p95', field: ms, by: source, width: 2 }))
   else if (level) out.push(p({ kind: 'pie', by: level, width: 2 }))
+  const place = fields.find(isPlace)?.name
+  if (place) out.push(p({ kind: 'map', by: place, width: 4 }))
   return out
 }
 

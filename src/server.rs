@@ -26,7 +26,7 @@ use crate::{
     db::{self, Db, Error},
     manage::{self, Action},
     own::Own,
-    query::{self, Chart, Docs, Esql, Histogram, Scope, Search, Spread, Values},
+    query::{self, Chart, Docs, Esql, Histogram, Places, Scope, Search, Spread, Values},
 };
 
 const COOKIE: &str = "ryvista";
@@ -159,6 +159,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/manage", post(manage))
         .route("/db/{db}/manage/{what}", get(managed))
         .route("/db/{db}/manage/{what}/{of}", get(managed_of))
+        .route("/db/{db}/places", post(places))
         .route("/db/{db}/ids", post(ids))
         .route("/db/{db}/docs", post(docs))
         .route("/db/{db}/close", post(close))
@@ -180,6 +181,10 @@ pub fn router(app: Arc<App>) -> Router {
             "/icon.svg",
             get(|h: HeaderMap| async move { asset(&h, "image/svg+xml", ICON) }),
         )
+        .route(
+            "/world.json",
+            get(|h: HeaderMap| async move { asset(&h, "application/json", WORLD) }),
+        )
         .nest("/api", api)
         .layer(DefaultBodyLimit::max(REQUEST))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -190,6 +195,7 @@ static INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"))
 static SCRIPT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 static STYLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 static ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"));
+static WORLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/world.json.gz"));
 
 fn asset(headers: &HeaderMap, kind: &'static str, data: &'static [u8]) -> Response {
     // (the length and the checksum gzip puts at the end: enough to tell one version of a file from another)
@@ -556,6 +562,12 @@ async fn values(State(app): Shared, Path(name): Path<String>, headers: HeaderMap
 }
 
 async fn spread(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Spread>) -> Answer {
+    let path = query::counts(&r.scope)?;
+    let (db, auth) = app.with(&name, &headers)?;
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+}
+
+async fn places(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Places>) -> Answer {
     let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await

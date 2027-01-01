@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Field } from './fields.ts'
 import { Known, useFields } from './known.ts'
-import { BEFORE, KINDS, measurable, missing, MORE, nameOf, OPS, overTime, stacks, tidy, type Measure, type Op, type Panel } from './panels.ts'
+import { BEFORE, isPlace, KINDS, measurable, missing, MORE, nameOf, OPS, overTime, stacks, tidy, type Measure, type Op, type Panel } from './panels.ts'
 import { IndexList, Popover } from './pickers.tsx'
 
 type Props = {
@@ -21,6 +21,7 @@ export function PanelForm(p: Props) {
     const next = { ...old, ...x }
     if (x.kind === 'pie' && !stacks(next)) next.op = 'count'
     if ((x.op || x.kind) && !measurable(fields, next.op).some(f => f.name === next.field)) next.field = ''
+    if (x.kind && (x.kind === 'map') !== (old.kind === 'map')) next.by = x.kind === 'map' ? (fields.find(isPlace)?.name ?? '') : ''
     if (x.kind) next.width = x.kind === 'number' ? 1 : next.width === 1 ? 2 : next.width
     return next
   })
@@ -34,11 +35,12 @@ export function PanelForm(p: Props) {
     <dialog ref={dialog} onClose={p.onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
       <form class="panel-form" onSubmit={e => { e.preventDefault(); if (!wrong) p.onDone(tidy(panel)) }}>
         <h1>{p.isNew ? 'Add a panel' : 'Edit the panel'}</h1>
-        <label>Show as <select value={kind} onChange={e => set({ kind: e.currentTarget.value as Panel['kind'] })}>{KINDS.filter(([k]) => time || !(k === 'line' || k === 'bars')).map(([k, name]) => <option key={k} value={k}>{name}</option>)}</select></label>
+        <label>Show as <select value={kind} onChange={e => set({ kind: e.currentTarget.value as Panel['kind'] })}>{KINDS.filter(([k]) => (time || !(k === 'line' || k === 'bars')) && (k !== 'map' || kind === k || fields.some(isPlace))).map(([k, name]) => <option key={k} value={k}>{name}</option>)}</select></label>
         {words ? <label>Text <textarea rows={7} placeholder={'# A title\n**Bold**, *italic*, `code`, a list with - in front,\n[a link](https://example.com)'} value={panel.text} onInput={e => set({ text: e.currentTarget.value })} /></label> : <>
           <label>Measure <select value={panel.op} onChange={e => set({ op: e.currentTarget.value as Op })}>{OPS.filter(([o]) => kind !== 'pie' || o === 'count' || o === 'sum').map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
           {panel.op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, panel.op)} value={panel.field} none="Choose a field" onField={field => set({ field })} /></label>}
           {split && <label>{kind === 'heat' ? 'with a row for each value of' : needed ? 'for the values of' : 'for each value of'} <FieldSelect fields={values} value={panel.by} none={needed ? 'Choose a field' : 'nothing, one line for all'} onField={by => set({ by })} /></label>}
+          {kind === 'map' && <label>at the places of <FieldSelect fields={fields.filter(isPlace)} value={panel.by} none="Choose a field" onField={by => set({ by })} /></label>}
           {kind === 'heat' && <label>and a column for each value of <FieldSelect fields={values.filter(f => f.name !== panel.by)} value={panel.and} none="the time" onField={and => set({ and })} /></label>}
           {kind === 'table' && <>
             <label>and, for each of them, of <FieldSelect fields={values.filter(f => f.name !== panel.by)} value={panel.and} none="no second field" onField={and => set({ and })} /></label>

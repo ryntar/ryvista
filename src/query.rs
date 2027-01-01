@@ -79,6 +79,14 @@ pub enum Filter {
         from: Option<Value>,
         to: Option<Value>,
     },
+    /// A part of a map. It does not reach over the line where east becomes west.
+    Within {
+        field: String,
+        top: f64,
+        left: f64,
+        bottom: f64,
+        right: f64,
+    },
     Exists {
         field: String,
     },
@@ -263,6 +271,13 @@ impl Scope {
                         .filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.clone())));
                     must.push(json!({"range": one(field, Value::Object(ends.collect()))}));
                 }
+                Filter::Within {
+                    field,
+                    top,
+                    left,
+                    bottom,
+                    right,
+                } => must.push(inside(field, [*top, *left, *bottom, *right])),
                 Filter::Exists { field } => must.push(json!({"exists": {"field": field}})),
                 Filter::Missing { field } => not.push(json!({"exists": {"field": field}})),
             }
@@ -292,6 +307,11 @@ impl Scope {
             "min_doc_count": 1,
         }))
     }
+}
+
+fn inside(field: &str, [top, left, bottom, right]: [f64; 4]) -> Value {
+    let edges = json!({"top": top, "left": left, "bottom": bottom, "right": right});
+    json!({"geo_bounding_box": one(field, edges)})
 }
 
 fn one(key: &str, value: Value) -> Value {
@@ -440,6 +460,53 @@ fn iso(ms: i64) -> Result<String, String> {
     let (day, s) = (doy - (153 * mp + 2) / 5 + 1, rest / 1_000);
     let (h, m, s, ms) = (s / 3_600, s / 60 % 60, s % 60, rest % 1_000);
     Ok(format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z"))
+}
+
+/// Where documents are, in tiles of a map: how many, a number about them, and the middle of them. Without a part of the map:
+/// only how far it reaches.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Places {
+    pub scope: Scope,
+    field: String,
+    metric: Metric,
+    part: Option<Part>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    zoom: u8,
+}
+
+/// The most circles of one map.
+const SPOTS: usize = 2_000;
+
+impl Places {
+    pub fn body(&self) -> Result<Value, String> {
+        let mut query = self.scope.query();
+        let Some(p) = &self.part else {
+            let bounds = json!({"geo_bounds": {"field": self.field, "wrap_longitude": false}});
+            return Ok(json!({"size": 0, "timeout": TIMEOUT, "query": query, "aggs": {"bounds": bounds}}));
+        };
+        if p.zoom > 29 {
+            return Err("There is no zoom beyond 29".into());
+        }
+        if let Some(must) = query["bool"]["filter"].as_array_mut() {
+            must.push(inside(&self.field, [p.top, p.left, p.bottom, p.right]));
+        }
+        let mut aggs = json!({"at": {"geo_centroid": {"field": self.field}}});
+        if let Some((m, _)) = self.metric.agg("m")? {
+            aggs["m"] = m;
+        }
+        let grid = json!({"field": self.field, "precision": p.zoom, "size": SPOTS});
+        Ok(json!({"size": 0, "timeout": TIMEOUT, "query": query,
+                  "aggs": {"grid": {"geotile_grid": grid, "aggs": aggs}}}))
+    }
 }
 
 /// One panel of a dashboard: numbers, over time or for the most frequent values of a field, or both.
