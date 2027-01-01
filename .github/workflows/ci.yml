@@ -93,7 +93,6 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev librsvg2-dev patchelf xdg-utils xvfb
       - run: cargo clippy --locked -p ryvista-desktop --all-targets --features check -- -D warnings
-      - run: cargo test --locked -p ryvista-desktop
       - name: The window at work
         run: |
           cargo build --locked -p ryvista-desktop --features check,tauri/custom-protocol

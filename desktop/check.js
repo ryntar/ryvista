@@ -24,8 +24,7 @@
         button('Save as a file').click()
         ;(await until('choice of files', () => button(kind))).click()
         await wait(100)
-        await until('file', () => !button('Stop') && document.querySelector('.status').innerText.includes('Saved'))
-        await wait(1000)
+        await until('file', () => document.querySelector('.status').innerText.includes(`.${kind === 'CSV' ? 'csv' : 'ndjson'}`))
       }
       button('Dashboard').click()
       ;(await until('suggestion', () => button('Suggest panels'))).click()

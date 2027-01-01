@@ -1,7 +1,8 @@
 //! The databases of the desktop program: people add them in the window, and they are kept in a file.
 //! It has addresses only, never a password.
 use std::{
-    fs,
+    fs::{self, File},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -20,24 +21,27 @@ struct Kept {
 
 pub struct Own {
     path: PathBuf,
+    /// Where the files people save go.
+    downloads: PathBuf,
     /// What the window has to show before it gets anything: other programs on this computer do not know it.
     pub key: String,
     kept: Mutex<Kept>,
 }
 
 impl Own {
-    pub fn read(path: PathBuf) -> Result<Self, String> {
+    pub fn read(path: PathBuf, downloads: PathBuf) -> Result<Self, String> {
         let kept = match fs::read(&path) {
             Ok(text) => serde_json::from_slice(&text).unwrap_or_else(|_| {
                 // (nothing is thrown away: someone may want to mend it)
                 let _ = fs::rename(&path, path.with_extension("broken"));
                 Kept::default()
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Kept::default(),
+            Err(e) if e.kind() == ErrorKind::NotFound => Kept::default(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let own = Self {
             path,
+            downloads,
             key: crate::random(),
             kept: Mutex::new(kept),
         };
@@ -82,6 +86,29 @@ impl Own {
         })
     }
 
+    /// A new file in the folder for downloads. None is overwritten: "logs.csv", then "logs (2).csv".
+    pub fn file(&self, name: &str) -> io::Result<(File, PathBuf)> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        if name.is_empty() || name.len() > 200 || name.starts_with('.') || !name.chars().all(plain) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "This cannot be the name of a file",
+            ));
+        }
+        let (stem, end) = name.rsplit_once('.').unwrap_or((name, "txt"));
+        fs::create_dir_all(&self.downloads)?;
+        for n in 1.. {
+            let more = if n > 1 { format!(" ({n})") } else { String::new() };
+            let path = self.downloads.join(format!("{stem}{more}.{end}"));
+            match File::create_new(&path) {
+                Ok(f) => return Ok((f, path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("some number is free")
+    }
+
     /// Nothing changes here when it cannot be written.
     fn change(&self, f: impl FnOnce(&mut Kept) -> Result<(), String>) -> Result<(), String> {
         let mut kept = self.kept.lock().unwrap();
@@ -95,7 +122,7 @@ impl Own {
 }
 
 /// The old file stays whole until the new one is.
-fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }

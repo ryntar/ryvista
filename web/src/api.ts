@@ -86,6 +86,13 @@ export const api = {
   login: (body: { db: string; user?: string; password?: string; api_key?: string }) => call('login', body),
   putDatabase: (d: { old?: string; name: string; url: string; ca_cert: string }) => call('databases', d),
   removeDatabase: (name: string) => call('databases/remove', { name }),
+  /** The desktop program puts a file into the folder for downloads, and says where. */
+  async file(name: string, data: Blob) {
+    const r = await fetch(`/api/file/${encodeURIComponent(name)}`, { method: 'POST', headers: { 'x-ryvista': '1' }, body: data })
+    const v = await r.json() as { path: string; error?: string }
+    if (!r.ok) throw new Refused(r.status, v.error ?? r.statusText)
+    return v.path
+  },
   logout: (db: string) => call('logout', { db }),
   indices: (db: string) => call<Indices>(at(db, 'indices')),
   fields: (db: string, index: string, s?: AbortSignal) => call<Parameters<typeof import('./fields.ts').readFields>[0]>(at(db, 'fields'), { index }, s),

@@ -310,7 +310,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
             {total !== null && time ? <span><b>{number.format(total)}</b> {total === 1 ? 'document' : 'documents'}</span> : !time && hits && <span class="soft">Without a time, in the order of the index</span>}
             {live && <span class="soft">{live.count ? `${number.format(live.count)} new` : 'Waiting for new documents'}</span>}
             <span class="space" />
-            {list && hits && hits.length > 0 && <Export db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} oldestFirst={view.oldestFirst} />}
+            {list && hits && hits.length > 0 && <Export desktop={!!setup.own} db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} oldestFirst={view.oldestFirst} />}
           </div>
           {time && chart && <Chart {...chart} loading={busy} onRange={(from, to) => change({ range: { from, to }, live: false })} />}
           {hits === null ? !error && <p class="soft empty">Loading…</p> : hits.length === 0 ? !busy && !error && (

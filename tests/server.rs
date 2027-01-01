@@ -423,7 +423,7 @@ async fn the_desktop_window_keeps_its_own_list() {
     }
     let folder = std::env::temp_dir().join(format!("ryvista-own-{}", std::process::id()));
     let file = folder.join("desktop.json");
-    let own = ryvista::own::Own::read(file.clone()).unwrap();
+    let own = ryvista::own::Own::read(file.clone(), folder.join("files")).unwrap();
     let (key, port) = (own.key.clone(), own.port());
     assert!((20_000..32_000).contains(&port));
     let app = Arc::new(ryvista::desktop(own));
@@ -508,6 +508,27 @@ async fn the_desktop_window_keeps_its_own_list() {
     );
     assert_eq!(fields().await, StatusCode::UNAUTHORIZED);
 
+    // files: none is overwritten, and none goes anywhere else
+    let long = "é".repeat(2 << 20);
+    for (name, to) in [
+        ("logs.csv", "logs.csv"),
+        ("logs.csv", "logs (2).csv"),
+        ("logs", "logs.txt"),
+    ] {
+        let r = c
+            .post(format!("{url}/api/file/{name}"))
+            .header("x-ryvista", "1")
+            .header("cookie", &window);
+        let r: Value = r.body(long.clone()).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["path"], json!(folder.join("files").join(to)));
+        assert!(std::fs::read_to_string(folder.join("files").join(to)).unwrap() == long);
+    }
+    for bad in ["..%2Fx.csv", ".profile", "a%5Cb.csv", "a%20b", "C:x"] {
+        let r = ask(&c, &format!("{url}/api/file/{bad}"), &window, json!({})).await;
+        assert_eq!(r.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(std::fs::read_dir(folder.join("files")).unwrap().count(), 3);
+
     // what is kept: the same after a new start, and a new key
     ask(
         &c,
@@ -517,11 +538,16 @@ async fn the_desktop_window_keeps_its_own_list() {
     )
     .await;
     assert_eq!(state().await["databases"], json!(["two"]));
-    let own = ryvista::own::Own::read(file.clone()).unwrap();
+    let own = ryvista::own::Own::read(file.clone(), folder.join("files")).unwrap();
     assert_eq!((own.port(), own.databases().len()), (port, 1));
     assert_ne!(own.key, key);
     std::fs::write(&file, "{").unwrap();
-    assert!(ryvista::own::Own::read(file.clone()).unwrap().databases().is_empty());
+    assert!(
+        ryvista::own::Own::read(file.clone(), folder.join("files"))
+            .unwrap()
+            .databases()
+            .is_empty()
+    );
     assert!(folder.join("desktop.broken").exists());
     std::fs::remove_dir_all(folder).unwrap();
 
@@ -534,5 +560,7 @@ async fn the_desktop_window_keeps_its_own_list() {
         json!({"name": "x", "url": "http://a"}),
     )
     .await;
+    assert_eq!(r.0, StatusCode::NOT_FOUND);
+    let r = ask(&c, &format!("{url}/api/file/a.csv"), "", json!({})).await;
     assert_eq!(r.0, StatusCode::NOT_FOUND);
 }

@@ -1,6 +1,7 @@
 //! The page and the short API behind it.
 use std::{
     collections::HashMap,
+    io::Write,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -13,6 +14,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -125,6 +127,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/logout", post(logout))
         .route("/databases", post(put_database))
         .route("/databases/remove", post(remove_database))
+        .route("/file/{name}", post(save_file).layer(DefaultBodyLimit::disable()))
         .route("/db/{db}/info", get(info))
         .route("/db/{db}/indices", get(indices))
         .route("/db/{db}/fields", post(fields))
@@ -451,6 +454,24 @@ async fn remove_database(State(app): Shared, Body(r): Body<Named>) -> Result<Jso
     app.sessions.forget(&r.name);
     app.reopen();
     Ok(Json(json!({})))
+}
+
+/// Keeps a file the page has made. A window has no downloads of its own.
+async fn save_file(State(app): Shared, Path(name): Path<String>, request: Request) -> Result<Json<Value>, Error> {
+    let failed = |e: std::io::Error| Error::new(StatusCode::BAD_REQUEST, format!("The file was not saved: {e}"));
+    let (mut file, path) = own(&app)?.file(&name).map_err(failed)?;
+    let mut parts = request.into_body().into_data_stream();
+    while let Some(part) = parts.next().await {
+        let written = part
+            .map_err(std::io::Error::other)
+            .and_then(|data| file.write_all(&data));
+        if let Err(e) = written {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(failed(e));
+        }
+    }
+    Ok(Json(json!({"path": path})))
 }
 
 async fn indices(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) -> Answer {

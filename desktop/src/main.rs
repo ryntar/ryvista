@@ -1,16 +1,12 @@
 //! Ryvista in a window of its own: the same page from the same program inside, and a list of databases.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use std::{
-    future::pending,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{future::pending, path::PathBuf, sync::Arc};
 
 use ryvista::own::Own;
 use tauri::{
     App, Manager, Url, WebviewUrl, WebviewWindowBuilder,
     async_runtime::{block_on, spawn},
-    webview::{DownloadEvent, PageLoadEvent},
+    webview::PageLoadEvent,
 };
 use tauri_plugin_window_state::StateFlags;
 use tokio::net::TcpListener;
@@ -37,7 +33,7 @@ fn main() {
 
 fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     let (settings, downloads) = folders(app)?;
-    let own = Own::read(settings.join("desktop.json"))?;
+    let own = Own::read(settings.join("desktop.json"), downloads)?;
     let (key, port) = (own.key.clone(), own.port());
     let listener = block_on(async {
         match TcpListener::bind(("127.0.0.1", port)).await {
@@ -67,13 +63,8 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = window.set_title(&title);
             }
         })
-        .on_download(move |_, event| {
-            if let DownloadEvent::Requested { destination, .. } = event {
-                let name = destination.file_name().map_or("documents".into(), PathBuf::from);
-                *destination = free(&downloads, &name);
-            }
-            true
-        })
+        // (the page gives its files to the program, see own.rs: each system does downloads in its own way)
+        .on_download(|_, _| false)
         .on_page_load(|_window, load| {
             if load.event() == PageLoadEvent::Finished && load.url().path() == "/" {
                 println!("Ryvista {}: the page is open", env!("CARGO_PKG_VERSION"));
@@ -95,34 +86,7 @@ fn folders(app: &App) -> tauri::Result<(PathBuf, PathBuf)> {
     if let Some(folder) = std::env::var_os("RYVISTA_CHECK").map(PathBuf::from) {
         return Ok((folder.join("settings"), folder.join("downloads")));
     }
-    Ok((app.path().app_config_dir()?, app.path().download_dir()?))
-}
-
-/// A name no file in the folder has yet: "logs.csv", "logs (2).csv".
-fn free(folder: &Path, name: &Path) -> PathBuf {
-    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
-    let (stem, end) = (part(name.file_stem()), part(name.extension()));
-    let end = if end.is_empty() { end } else { format!(".{end}") };
-    let names = std::iter::once(format!("{stem}{end}")).chain((2..).map(|n| format!("{stem} ({n}){end}")));
-    names
-        .map(|n| folder.join(n))
-        .find(|p| !p.exists())
-        .expect("some number is free")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn files_are_not_overwritten() {
-        let folder = std::env::temp_dir().join(format!("ryvista-free-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        for name in ["logs.csv", "logs (2).csv", "logs (3).csv"] {
-            let path = free(&folder, Path::new("logs.csv"));
-            assert_eq!(path, folder.join(name));
-            std::fs::write(path, "").unwrap();
-        }
-        std::fs::remove_dir_all(folder).unwrap();
-    }
+    let p = app.path();
+    // (a Linux without a desktop around it may have no such folder)
+    Ok((p.app_config_dir()?, p.download_dir().or_else(|_| p.home_dir())?))
 }
