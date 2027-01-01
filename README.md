@@ -1,10 +1,110 @@
 # Ryvista
 
 A light view into Elasticsearch and [Ryntar](https://github.com/ryntar/ryntar): search your logs and documents, see them
-over time and follow new ones, without running Kibana.
+over time and follow new ones, without running Kibana. One file of 3.5 MB, a few megabytes of memory, and it can only read.
 
-**In development.** There is no release yet. What the first version will and will not do is in [the plan](docs/plan.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/dark.jpg">
+  <img src="docs/img/light.jpg" alt="Ryvista: a search for a word, its documents over the last 24 hours as a chart, and below them the table">
+</picture>
+
+**In development.** There is no release yet: build it from source, as below.
+
+## What it does
+
+* **Search** an index, a pattern, an alias or a data stream with the query language of Elasticsearch:
+  `timeout`, `level:error AND status:>=500`, `"card expired"`.
+* **Filter** by a click on a value. Every field shows its most frequent values.
+* **See** the number of documents over time. Drag over the chart to look closer.
+* **Follow** new documents as they are written.
+* **Share** what you see: everything is in the address of the page.
+* Light and dark, on a computer and on a phone.
+
+It works with Elasticsearch 7.10 and later, 8 and 9, and with Ryntar. So far it has been tried with Elasticsearch 9.5.7 and
+Ryntar 1.5.2.
+
+## What it does not do
+
+Dashboards, maps, alerts, reports, machine learning, security analytics, APM, and managing indices or users. Use Kibana for
+those. Ryvista has no code of Kibana, and the two can run beside each other.
+
+## Build and start
+
+You need Rust (1.100 was used) and Node.js 22.18 or later.
+
+```bash
+git clone https://github.com/ryntar/ryvista && cd ryvista
+(cd web && npm ci && npm run build)
+cargo build --release
+./target/release/ryvista http://localhost:9200
+```
+
+It opens the browser at `http://127.0.0.1:5602`. Several databases can have names:
+
+```bash
+ryvista logs=https://10.0.0.5:9200 shop=http://localhost:9200
+```
+
+## Signing in
+
+When the database has users, people sign in with their own name and password or an API key of the database, and see what that
+account may see. Ryvista has no users of its own. It keeps a sign-in only in memory and sends nothing to anyone but
+your database.
+
+A role that may read is enough: `read` and `view_index_metadata` on the indices.
+
+## On a server
+
+By default only your own computer can reach Ryvista. To serve a team, put it behind a proxy with HTTPS and describe it in a
+file, `ryvista --config ryvista.toml --no-browser`:
+
+```toml
+listen = "0.0.0.0:5602"
+url = "https://logs.example.com"   # the address people open
+
+[[database]]
+name = "logs"
+url = "https://10.0.0.5:9200"
+ca_cert = "/etc/ryvista/ca.pem"    # when the certificate is your own
+
+[[database]]
+name = "shop"
+url = "http://10.0.0.6:9200"
+```
+
+A database entry can have `user` with `password_file`, or `api_key_file`. Then everyone who opens the page reads with that
+account.
+
+Ryvista refuses to show a database that needs no sign-in to everyone who reaches the address, unless you say
+`open_to_all = true` (`--open-to-all`). Do that only where everyone on the network may read everything.
+
+`ryvista --help` lists the options.
+
+## What it cannot break
+
+* The page talks to a short API of Ryvista, never to the database itself. Ryvista writes the requests to the database, and
+  all of them only read.
+* Every search has limits: 20 seconds in the database, 500 documents and 32 MB an answer, 64 requests at a time.
+* When you close the page, its search is cancelled in the database too.
+* The page loads nothing from the internet, and other websites in your browser cannot use Ryvista.
+
+## Measured
+
+On a Mac mini (M-series, 16 GB), 2027-01-01, with 100,000 log documents:
+
+| | |
+|---|---|
+| The program | 3.4 MB on macOS, 3.5 MB on Linux, 3.6 MB on Windows |
+| The Docker image | 5.7 MB |
+| From start to the first page | 13 ms (the very first start 0.4 s) |
+| Memory in a container, nobody there | 1 MB |
+| Memory in a container, 20 people searching without a pause | 7.4 MB with Elasticsearch 9.5.7, 7.0 MB with Ryntar 1.5.2 |
+| Memory in a container, 300 stalled downloads at once | 22 MB |
+
+Memory is what `docker stats` shows, in a container with a limit of 64 MB; the browser is not counted. Measure it
+yourself: `scripts/seed.py` fills a test database and `scripts/load.py` is the 20 people.
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Ryvista is not affiliated with Elastic.
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The licences of the libraries in it are in
+[THIRD-PARTY.md](THIRD-PARTY.md). Ryvista is not affiliated with Elastic.

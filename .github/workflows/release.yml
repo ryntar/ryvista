@@ -1,0 +1,154 @@
+name: release
+# A merge into main is a release: the version of Cargo.toml, when it has no tag yet. First all of ci.yml, then the
+# programs are built, each is started once on its own system, and the image is made from the Linux ones.
+# Before the merge: set the version in Cargo.toml and write docs/releases/X.Y.Z.md.
+# Secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token of Docker Hub that may write).
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: v
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The version in Cargo.toml is not X.Y.Z: $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$v" > /dev/null; then
+            echo "::notice::v$v is released already: nothing to do"
+            echo "new=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          [ -s "docs/releases/$v.md" ] || { echo "::error::docs/releases/$v.md is missing"; exit 1; }
+          echo "new=true" >> "$GITHUB_OUTPUT"
+      - name: Check the Docker Hub secrets
+        if: steps.v.outputs.new == 'true'
+        env:
+          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          T: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          [ -n "$U" ] && [ -n "$T" ] || { echo "::error::Set the secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN"; exit 1; }
+
+  check:
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [plan, check]
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, name: macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: 1
+      # (Windows: the program needs no C runtime beside it)
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -Ctarget-feature=+crt-static
+      VERSION: ${{ needs.plan.outputs.version }}
+      NAME: ryvista-${{ needs.plan.outputs.version }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: page
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Start it once
+        run: |
+          p=target/${{ matrix.target }}/release/ryvista
+          [ "$("$p" --version | tr -d '\r')" = "ryvista $VERSION" ]
+          "$p" --no-browser & pid=$!
+          curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:5602/ | grep -q Ryvista
+          kill $pid
+      - name: Pack it
+        run: |
+          mkdir "$NAME" dist
+          cp LICENSE NOTICE THIRD-PARTY.md README.md "$NAME/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/${{ matrix.target }}/release/ryvista.exe "$NAME/" && 7z a "dist/$NAME.zip" "$NAME"
+          else
+            cp target/${{ matrix.target }}/release/ryvista "$NAME/" && tar -czf "dist/$NAME.tar.gz" "$NAME"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: program-${{ matrix.name }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the tag and the release
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: program-*
+          path: files
+          merge-multiple: true
+      # the program of the image is the one of the archive
+      - run: |
+          for p in amd64:x86_64 arm64:arm64; do
+            mkdir -p "dist/linux-${p%:*}"
+            tar -xzf "files/ryvista-$VERSION-linux-${p#*:}.tar.gz" -C "dist/linux-${p%:*}" --strip-components=1
+          done
+          cd files && sha256sum ./* | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          outputs: type=oci,dest=image.tar
+      - name: Docker Hub
+        env:
+          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          T: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "$T" | skopeo login docker.io -u "$U" --password-stdin
+          for t in "$VERSION" "${VERSION%.*}" latest; do
+            skopeo copy --all --retry-times 5 oci-archive:image.tar "docker://docker.io/ryntar/ryvista:$t"
+          done
+          skopeo logout docker.io
+      # last: whoever sees the release finds its image
+      - name: The tag and the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Ryvista $VERSION" \
+            --notes-file "docs/releases/$VERSION.md" files/*

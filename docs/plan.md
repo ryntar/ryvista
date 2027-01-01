@@ -1,6 +1,8 @@
 # Plan of the first version
 
-Written 2027-01-01. Nothing is built yet: every size and time below is a target, not a measurement.
+Written 2027-01-01, before anything was built. Steps 1 to 5 are done, and of step 6 the README, the image and the
+measurements of Ryvista itself (they are in the README). Still open: the same measurements of Kibana, a try with Elasticsearch
+7.17 and 8, the first run of the checks on GitHub for the three systems, and the release.
 
 **Promise.** See the logs in your Elasticsearch in a minute: one file, 64 MB of memory, nothing you can break.
 
