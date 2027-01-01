@@ -275,6 +275,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/targets/remove", post(alerts::remove_target))
         .route("/targets/try", post(alerts::try_target))
         .route("/file/{name}", post(save_file).layer(DefaultBodyLimit::disable()))
+        .route("/updates", get(updates).post(want_updates))
+        .route("/updates/restart", post(restart))
         .route("/saved", post(put_views).layer(DefaultBodyLimit::max(VIEWS)))
         .route_layer(middleware::from_fn_with_state(app.clone(), window));
     let door = Router::new()
@@ -907,6 +909,33 @@ async fn remove_database(State(app): Shared, Body(r): Body<Gone>) -> Result<Json
 /// Keeps the searches and dashboards people gave a name.
 async fn put_views(State(app): Shared, Body(all): Body<Vec<Link>>) -> Result<Json<Value>, Error> {
     own(&app)?.put_views(all)?;
+    Ok(Json(json!({})))
+}
+
+/// Whether new versions are looked for, and whether one is ready.
+async fn updates(State(app): Shared) -> Result<Json<Value>, Error> {
+    let own = own(&app)?;
+    let now = own.updates.now();
+    Ok(Json(
+        json!({"on": own.wants_updates(), "ready": now.ready, "note": now.note}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Want {
+    on: bool,
+}
+
+async fn want_updates(State(app): Shared, Body(w): Body<Want>) -> Result<Json<Value>, Error> {
+    own(&app)?.want_updates(w.on)?;
+    updates(State(app)).await
+}
+
+/// Starts the new version. The answer comes only when that did not work, or just before the end of this program.
+async fn restart(State(app): Shared) -> Result<Json<Value>, Error> {
+    own(&app)?;
+    let done = tokio::task::spawn_blocking(move || own(&app)?.updates.restart().map_err(Error::from));
+    done.await.map_err(|e| e.to_string())??;
     Ok(Json(json!({})))
 }
 

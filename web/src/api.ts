@@ -10,6 +10,8 @@ import type { Filter, View } from './view.ts'
 export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; manage?: boolean; product?: string; version?: string; links?: Saved[] }
 export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; alerts: boolean; follows: boolean; own: Own[] | null; /** Nothing when there is no file for them, or not yet. */ saved: Saved[] | null; /** Files of the program that could not be read, each as a text. */ lost: string[] }
 /** A database of the list people keep in the desktop program. Elsewhere there is no such list. */
+/** New versions of the desktop program: whether it looks for them, the one that is ready, and why there is none. */
+export type Updates = { on: boolean; ready: string | null; note: string | null }
 export type Own = { name: string; url: string; ssh?: string; ca_cert?: string; manage?: boolean }
 export type Indices = {
   indices?: { name: string; data_stream?: string }[]
@@ -176,6 +178,10 @@ export const api = {
   async file(name: string, data: Blob) {
     return (JSON.parse((await send(`file/${encodeURIComponent(name)}`, { method: 'POST', body: data })).text) as { path: string }).path
   },
+  updates: () => call<Updates>('updates'),
+  wantUpdates: (on: boolean) => call<Updates>('updates', { on }),
+  /** Answers only when the new version could not be put in place. */
+  restart: () => call('updates/restart', {}),
   putSaved: (all: Saved[]) => call('saved', all),
   alerts: () => call<AlertList>('alerts'),
   putAlert: (old: string | undefined, alert: Alert) => call('alerts', { old, new: alert }),

@@ -112,6 +112,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | fastrand 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/fastrand |
 | fdeflate 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
 | field-offset 0.3.8 | MIT OR Apache-2.0 | https://github.com/Diggsey/rust-field-offset |
+| filetime 0.2.30 | MIT/Apache-2.0 | https://github.com/alexcrichton/filetime |
 | find-msvc-tools 0.1.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
 | flate2 1.2.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
 | fnv 1.0.7 | Apache-2.0 / MIT | https://github.com/servo/rust-fnv |
@@ -222,6 +223,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | memchr 2.8.4 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | memoffset 0.9.1 | MIT | https://github.com/Gilnaa/memoffset |
 | mime 0.3.18 | MIT OR Apache-2.0 | https://github.com/hyperium/mime |
+| minisign-verify 0.2.5 | MIT | https://github.com/jedisct1/rust-minisign-verify |
 | miniz_oxide 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | mio 1.2.6 | MIT | https://github.com/tokio-rs/mio |
@@ -248,6 +250,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | objc2-exception-helper 0.1.1 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
 | objc2-foundation 0.3.2 | MIT | https://github.com/madsmtm/objc2 |
 | objc2-io-surface 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
+| objc2-osa-kit 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
 | objc2-quartz-core 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
 | objc2-ui-kit 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
 | objc2-user-notifications 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
@@ -256,6 +259,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | openssl-probe 0.2.2 | MIT OR Apache-2.0 | https://github.com/rustls/openssl-probe |
 | option-ext 0.2.0 | MPL-2.0 | https://github.com/soc/option-ext.git |
 | ordered-stream 0.2.1 | MIT OR Apache-2.0 | https://github.com/z-galaxy/ordered-stream |
+| osakit 0.3.1 | MIT OR Apache-2.0 | https://github.com/mdevils/rust-osakit |
 | pango 0.18.3 | MIT | https://github.com/gtk-rs/gtk-rs-core |
 | pango-sys 0.18.0 | MIT | https://github.com/gtk-rs/gtk-rs-core |
 | parking 2.2.1 | Apache-2.0 OR MIT | https://github.com/smol-rs/parking |
@@ -369,6 +373,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | system-deps 6.2.2 | MIT OR Apache-2.0 | https://github.com/gdesmott/system-deps |
 | tao 0.35.3 | Apache-2.0 | https://github.com/tauri-apps/tao |
 | tao-macros 0.1.4 | MIT OR Apache-2.0 | https://github.com/tauri-apps/tao |
+| tar 0.4.47 | MIT OR Apache-2.0 | https://github.com/composefs/tar-rs |
 | target-lexicon 0.12.16 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/target-lexicon |
 | tauri 2.11.6 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-build 2.6.3 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
@@ -377,6 +382,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | tauri-plugin 2.6.3 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-plugin-notification 2.4.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-plugin-single-instance 2.4.5 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
+| tauri-plugin-updater 2.12.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-plugin-window-state 2.4.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-runtime 2.11.3 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-runtime-wry 2.11.4 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
@@ -521,6 +527,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | wry 0.55.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/wry |
 | x11 2.21.0 | MIT | https://github.com/AltF02/x11-rs.git |
 | x11-dl 2.21.0 | MIT | https://github.com/AltF02/x11-rs.git |
+| xattr 1.7.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/xattr |
 | yoke 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | yoke-derive 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zbus 5.19.3 | MIT | https://github.com/z-galaxy/zbus/ |
@@ -1514,7 +1521,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## cc 1.16.0, cfg-if 1.0.5, cmake 0.1.58, find-msvc-tools 0.1.18, jobserver 0.1.36, js-sys 0.3.109, openssl-probe 0.2.2, pkg-config 0.3.34, socket2 0.6.7, toml_datetime 0.6.3, wasm-bindgen 0.2.132, wasm-bindgen-futures 0.4.82, wasm-bindgen-macro 0.2.132, wasm-bindgen-macro-support 0.2.132, wasm-bindgen-shared 0.2.132, web-sys 0.3.109
+## cc 1.16.0, cfg-if 1.0.5, cmake 0.1.58, filetime 0.2.30, find-msvc-tools 0.1.18, jobserver 0.1.36, js-sys 0.3.109, openssl-probe 0.2.2, pkg-config 0.3.34, socket2 0.6.7, toml_datetime 0.6.3, wasm-bindgen 0.2.132, wasm-bindgen-futures 0.4.82, wasm-bindgen-macro 0.2.132, wasm-bindgen-macro-support 0.2.132, wasm-bindgen-shared 0.2.132, web-sys 0.3.109
 
 ```
 Copyright (c) 2014 Alex Crichton
@@ -5634,6 +5641,70 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## minisign-verify 0.2.5
+
+```
+Copyright (c) 2019-2025 Frank Denis
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+--
+
+Code in the src/crypto folder is derived from the rust-crypto project:
+https://github.com/DaGenix/rust-crypto
+
+Original ISC license follows:
+
+Copyright (c) 2006-2009 Graydon Hoare
+Copyright (c) 2009-2013 Mozilla Foundation
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
 ## miniz_oxide 0.8.9, miniz_oxide 0.9.1
 
 ```
@@ -6270,6 +6341,36 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
+```
+
+## osakit 0.3.1
+
+```
+Copyright (c) 2024 Marat Dulin
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ```
 
 ## parking 2.2.1
@@ -7639,7 +7740,37 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/tao.git
 Creator: Person: Daniel Thompson-Yvetot
 ```
 
-## tauri 2.11.6, tauri-build 2.6.3, tauri-codegen 2.6.3, tauri-macros 2.6.3, tauri-plugin-notification 2.4.0, tauri-plugin-window-state 2.4.1, tauri-runtime 2.11.3, tauri-runtime-wry 2.11.4, tauri-utils 2.9.3, tauri-winrt-notification 0.7.3
+## tar 0.4.47
+
+```
+Copyright (c) The tar-rs Project Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+## tauri 2.11.6, tauri-build 2.6.3, tauri-codegen 2.6.3, tauri-macros 2.6.3, tauri-plugin-notification 2.4.0, tauri-plugin-updater 2.12.0, tauri-plugin-window-state 2.4.1, tauri-runtime 2.11.3, tauri-runtime-wry 2.11.4, tauri-utils 2.9.3, tauri-winrt-notification 0.7.3
 
 ```
 MIT License
@@ -7665,7 +7796,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## tauri-plugin-notification 2.4.0, tauri-plugin-single-instance 2.4.5, tauri-plugin-window-state 2.4.1
+## tauri-plugin-notification 2.4.0, tauri-plugin-single-instance 2.4.5, tauri-plugin-updater 2.12.0, tauri-plugin-window-state 2.4.1
 
 ```
 SPDXVersion: SPDX-2.1
@@ -7773,7 +7904,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/winrt-notification.git
 Creator: Person: Daniel Thompson-Yvetot
 ```
 
-## tempfile 3.27.0
+## tempfile 3.27.0, xattr 1.7.0
 
 ```
 Copyright (c) 2015 Steven Allen

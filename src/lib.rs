@@ -20,6 +20,7 @@ pub mod query;
 pub mod send;
 pub mod server;
 pub mod ssh;
+pub mod updates;
 
 use std::{future::Future, sync::Arc};
 

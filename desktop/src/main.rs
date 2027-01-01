@@ -1,5 +1,7 @@
 //! Ryvista in a window of its own: the same page from the same program inside, and a list of databases.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod updates;
+
 use std::{future::pending, path::PathBuf, sync::Arc};
 
 use ryvista::{alerts::Alerts, follow::Follows, own::Own, server};
@@ -9,21 +11,25 @@ use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
 };
 use tauri_plugin_notification::NotificationExt;
-use tauri_plugin_window_state::StateFlags;
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use tokio::net::TcpListener;
 
 const WINDOW: &str = "main";
+const KEPT: StateFlags = (StateFlags::SIZE.union(StateFlags::POSITION))
+    .union(StateFlags::MAXIMIZED)
+    .union(StateFlags::FULLSCREEN);
 
 fn main() {
-    let state = tauri_plugin_window_state::Builder::new()
-        .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN)
-        .build();
+    #[cfg(target_os = "linux")]
+    updates::certificates();
+    let state = tauri_plugin_window_state::Builder::new().with_state_flags(KEPT).build();
     tauri::Builder::default()
         // (a second start shows the window that is there)
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show(app);
         }))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(state)
         .on_window_event(|window, event| {
             // as other programs of a Mac do: the window goes, the program stays and watches, and its icon brings it back
@@ -41,14 +47,21 @@ fn main() {
         .expect("the window opens")
         .run(|app, event| match event {
             tauri::RunEvent::Exit => {
-                if let Some(app) = app.try_state::<Arc<server::App>>() {
-                    app.close();
-                }
+                end(app);
+                updates::at_exit(app);
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => show(app),
             _ => {}
         });
+}
+
+/// What has to be done before the program is gone.
+fn end(app: &AppHandle) {
+    let _ = app.save_window_state(KEPT);
+    if let Some(app) = app.try_state::<Arc<server::App>>() {
+        app.close();
+    }
 }
 
 fn show(app: &AppHandle) {
@@ -94,6 +107,7 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     let ryvista = Arc::new(ryvista::desktop(own, alerts, follows));
     app.manage(ryvista.clone());
     spawn(ryvista::serve(listener, ryvista, pending()));
+    spawn(updates::watch(app.handle().clone()));
 
     let page: Url = format!("http://127.0.0.1:{port}/window/{key}").parse()?;
     #[cfg(feature = "check")]
@@ -112,6 +126,9 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                 if title == "check close" {
                     let _ = window.close();
                 }
+                if title == "check quit" {
+                    window.app_handle().exit(0);
+                }
             }
             // (empty while a page is changed for another)
             if !title.is_empty() {
@@ -129,17 +146,20 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         })
         // (the page gives its files to the program, see own.rs: each system does downloads in its own way)
         .on_download(|_, _| false)
-        .on_page_load(|_window, load| {
+        .on_page_load(|window, load| {
             if load.event() == PageLoadEvent::Finished && load.url().path() == "/" {
-                println!("Ryvista {}: the page is open", env!("CARGO_PKG_VERSION"));
+                println!("Ryvista {}: the page is open", window.package_info().version);
                 #[cfg(feature = "check")]
                 {
                     let database = std::env::var("RYVISTA_CHECK_DATABASE").unwrap_or_default();
                     let log = std::env::var("RYVISTA_CHECK_LOG").unwrap_or_default();
                     let script = include_str!("../check.js").replace("DATABASE", &database);
                     // (with the marks around it, and two \\ for each \\ of Windows)
-                    let script = script.replace("'LOGFILE'", &format!("{log:?}"));
-                    _window.eval(script).expect("the script runs");
+                    let mut script = script.replace("'LOGFILE'", &format!("{log:?}"));
+                    if let Ok(what) = std::env::var("RYVISTA_CHECK_WHAT") {
+                        script = include_str!("../check-updates.js").replace("WHAT", &what);
+                    }
+                    window.eval(script).expect("the script runs");
                 }
             }
         })

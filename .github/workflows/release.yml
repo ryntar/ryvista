@@ -3,7 +3,9 @@ name: release
 # programs are built, each is started once on its own system, and the image is made from the Linux ones. The installers
 # of the desktop program come from ci.yml.
 # Before the merge: set the version in Cargo.toml and write docs/releases/X.Y.Z.md.
-# Secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token of Docker Hub that may write).
+# Secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token of Docker Hub that may write); UPDATE_KEY, and
+# UPDATE_KEY_PASSWORD when it has one: what new versions of the desktop program are signed with. The programs people have take
+# only what fits the public key in desktop/tauri.conf.json. So the key must never be lost or changed: they would all stay as they are.
 on:
   push:
     branches: [main]
@@ -40,6 +42,13 @@ jobs:
           fi
           [ -s "docs/releases/$v.md" ] || { echo "::error::docs/releases/$v.md is missing"; exit 1; }
           echo "new=true" >> "$GITHUB_OUTPUT"
+      - name: Check the key of the updates
+        if: steps.v.outputs.new == 'true'
+        env:
+          K: ${{ secrets.UPDATE_KEY }}
+        run: |
+          [ -n "$K" ] || { echo "::error::Set the secret UPDATE_KEY"; exit 1; }
+          jq -e '.plugins.updater.pubkey != ""' desktop/tauri.conf.json || { echo "::error::desktop/tauri.conf.json has no public key"; exit 1; }
       - name: Check the Docker Hub secrets
         if: steps.v.outputs.new == 'true'
         env:
@@ -138,6 +147,12 @@ jobs:
             tar -xzf "files/ryvista-$VERSION-linux-${p#*:}.tar.gz" -C "dist/linux-${p%:*}" --strip-components=1
           done
           cd files && sha256sum ./* | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS
+      # (the one step that has the key)
+      - name: Sign what the desktop program loads
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATE_KEY_PASSWORD }}
+        run: python3 scripts/latest.py "$VERSION" files
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:

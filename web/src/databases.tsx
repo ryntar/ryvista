@@ -1,3 +1,4 @@
+import type { ComponentChildren } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Own } from './api.ts'
 import { beside } from './dialog.ts'
@@ -61,17 +62,17 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
 }
 
 /** The list of the desktop program. */
-export function Databases({ own, onDone }: { own: Own[]; onDone: Done }) {
+export function Databases({ own, onDone, below }: { own: Own[]; onDone: Done; below?: ComponentChildren }) {
   const [shown, setShown] = useState(false)
   return (
     <>
       <button class="quiet" onClick={() => setShown(true)}>Databases</button>
-      {shown && <Dialog own={own} onClose={() => setShown(false)} onDone={name => { setShown(false); onDone(name) }} />}
+      {shown && <Dialog own={own} below={below} onClose={() => setShown(false)} onDone={name => { setShown(false); onDone(name) }} />}
     </>
   )
 }
 
-function Dialog({ own, onDone, onClose }: { own: Own[]; onDone: Done; onClose: () => void }) {
+function Dialog({ own, onDone, onClose, below }: { own: Own[]; onDone: Done; onClose: () => void; below?: ComponentChildren }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [form, setForm] = useState<{ old?: Own } | null>(null)
   useEffect(() => dialog.current!.showModal(), [])
@@ -86,6 +87,7 @@ function Dialog({ own, onDone, onClose }: { own: Own[]; onDone: Done; onClose: (
               <button class="quiet" aria-label={`Change ${d.name}`} onClick={() => setForm({ old: d })}>Change</button>
             </li>))}</ul>
           <div class="row"><button class="primary" onClick={() => setForm({})}>Add a database</button><button class="link" onClick={() => dialog.current!.close()}>Close</button></div>
+          {below}
         </>}
       </div>
     </dialog>

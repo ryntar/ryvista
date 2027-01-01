@@ -85,7 +85,7 @@ jobs:
         include:
           # (an older system: the program runs on it and on all newer ones)
           - { os: ubuntu-22.04, bundles: "deb,appimage", screen: xvfb-run -a }
-          - { os: macos-latest, bundles: dmg, target: universal-apple-darwin }
+          - { os: macos-latest, bundles: "app,dmg", target: universal-apple-darwin }
           - { os: windows-latest, bundles: nsis }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -116,6 +116,9 @@ jobs:
         run: |
           cargo build --locked -p ryvista-desktop --features check,tauri/custom-protocol
           ${{ matrix.screen }} python3 scripts/desktop.py target/debug/ryvista-desktop${{ runner.os == 'Windows' && '.exe' || '' }}
+      # two versions are built, and the old one has to find the new one, load it, and change itself for it
+      - name: New versions come
+        run: ${{ matrix.screen }} python3 scripts/updates.py
       - name: The installers
         working-directory: desktop
         run: npx --yes @tauri-apps/cli@2.13.1 build --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- --locked
@@ -125,7 +128,13 @@ jobs:
           for i in $(seq 30); do grep -q "the page is open" out.txt && break; sleep 1; done
           cat out.txt; kill $pid || true
           grep -q "the page is open" out.txt
-      - run: mkdir files && find target -path '*/release/bundle/*' -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) -exec cp {} files/ \; && ls -l files
+      # (a new version for a Mac comes as the program itself: a disk image is for people)
+      - if: runner.os == 'macOS'
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          cd target/universal-apple-darwin/release/bundle/macos
+          COPYFILE_DISABLE=1 tar -czf "Ryvista_${v}_universal.app.tar.gz" Ryvista.app
+      - run: mkdir files && find target -path '*/release/bundle/*' -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' -o -name '*.app.tar.gz' \) -exec cp {} files/ \; && ls -l files
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-${{ runner.os }}

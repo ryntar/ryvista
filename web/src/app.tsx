@@ -13,6 +13,7 @@ import { Export } from './export.tsx'
 import { LogFiles, stuck, useFollows } from './follow.tsx'
 import { Importer } from './importer.tsx'
 import { LoadButton, type Loaded } from './loader.tsx'
+import { NotUpdated, RestartButton, UpdateSettings, useUpdates } from './updates.tsx'
 import { Similar } from './similar.tsx'
 import { COMPUTED, encodeComputed, sent, taken, withComputed, type Computed } from './computed.ts'
 import { ComputedForm } from './computedform.tsx'
@@ -101,6 +102,8 @@ export function App() {
   const { page } = view
   const [alerts, askAlerts] = useAlerts(!!setup?.alerts, page === 'alerts')
   const [follows, askFollows] = useFollows(!!setup?.follows, page === 'files')
+  const [updates, setUpdates] = useUpdates(!!own)
+  const [notUpdated, setNotUpdated] = useState('')
   const title = page === 'files' ? 'Log files' : page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : page === 'alerts' ? 'Alerts' : page === 'manage' ? 'Manage' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
   useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
 
@@ -130,12 +133,14 @@ export function App() {
         {product && <span class="soft product">{product}</span>}
         {pages.length > 0 && <nav class="pages">{pages.map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}{p === 'alerts' && ringing(alerts) > 0 && <span class="badge" title="Alerts that ring or cannot be checked">{ringing(alerts)}</span>}{p === 'files' && stuck(follows) > 0 && <span class="badge" title="Files that are not read">{stuck(follows)}</span>}</button>)}</nav>}
         <span class="space" />
+        {updates?.ready && <RestartButton version={updates.ready} onError={setNotUpdated} />}
         {info?.state === 'ready' && <SavedMenu links={info.links ?? []} desktop={!!own} onImport={() => setImporting({})} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
-        {own && own.length > 0 && <Databases own={own} onDone={listed} />}
+        {own && own.length > 0 && <Databases own={own} onDone={listed} below={updates && <UpdateSettings version={setup!.version} updates={updates} onChange={setUpdates} />} />}
         <Theme />
       </header>
       {setup && setup.lost.length > 0 && !told && <div class="banner lost row" role="alert"><span>{setup.lost.map(t => <span key={t}>{t} </span>)}</span><span class="space" /><button class="link" onClick={() => setTold(true)}>All right</button></div>}
+      {updates?.ready && notUpdated && <NotUpdated version={updates.ready} why={notUpdated} onClose={() => setNotUpdated('')} />}
       <Safe at={`${page} ${db} ${visit}`}>{own && !setup?.databases.length ? <main class="center"><div class="card"><DatabaseForm key={own[0]?.name} {...(own[0] && { old: own[0] })} onDone={listed} /></div></main>
         : open && page === 'alerts' ? (alerts ? <Alerts list={alerts} onChange={askAlerts} change={change} /> : <main class="center"><p class="soft">{setup.alerts ? 'Loading…' : 'There are no alerts here.'}</p></main>)
         : open && page === 'files' ? (follows ? <LogFiles list={follows} db={db} own={own} databases={setup.databases} onChange={askFollows} onAllowed={allowed} change={change} /> : <main class="center"><p class="soft">{setup.follows ? 'Loading…' : 'No files are followed here.'}</p></main>)

@@ -229,6 +229,12 @@ This makes a `.dmg`, an installer for Windows, or a `.deb` and an AppImage: the 
 `libwebkit2gtk-4.1-dev`, `librsvg2-dev` and `patchelf`. The installers are not signed with a paid certificate: macOS asks you to allow
 the program once in System Settings, Privacy & Security, and Windows shows a warning with "More info", "Run anyway".
 
+New versions come by themselves. The program asks GitHub four times a day, loads a new one while you work, and shows "Restart to
+update": one press, and the window opens again where it was. On a Mac a new version also comes when you quit, and the AppImage has it
+with the next start. The package for Debian asks for your password. Only versions signed with the key of this project are taken. The
+question to GitHub says nothing about you or your databases, and you can switch it off under "Databases". Where there is no internet,
+nothing else changes. The program for the browser and the server does not change itself.
+
 The list has names, addresses and the paths of certificates, never a password: you sign in after each start. When the file of the list,
 of the alerts or of what you have saved is broken, it is set aside as `….broken`, and the window says so. The page inside is
 served on this computer only, and only to the window: other programs and other users of the computer are refused.
@@ -237,7 +243,7 @@ served on this computer only, and only to the window: other programs and other u
 
 When the database has users, people sign in with their own name and password or an API key of the database, and see what that
 account may see. Ryvista has no users of its own. It keeps a sign-in only in memory and sends nothing to anyone but
-your database. A sign-in ends when you close the browser, and after 12 hours without a request. Wrong passwords
+your database (the desktop program asks GitHub for new versions, see above). A sign-in ends when you close the browser, and after 12 hours without a request. Wrong passwords
 make the next try wait. A second cookie, kept for 30 days, says only that this browser has signed in before: so nobody who guesses
 at your name keeps you out.
 

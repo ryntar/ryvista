@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::{self, Database, Link},
     keep,
+    updates::Updates,
 };
 
 /// The file with the saved searches, beside the one with the databases.
@@ -23,6 +24,9 @@ struct Kept {
     port: u16,
     #[serde(default)]
     databases: Vec<Database>,
+    /// New versions are not looked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_updates: bool,
 }
 
 /// The address of a view that leads to the database `old`, leading to `new`. None: it does not. Nothing else in it changes.
@@ -57,6 +61,7 @@ pub struct Own {
     views: Mutex<Option<Vec<Link>>>,
     /// What people have to know about files that could not be read.
     pub lost: Vec<String>,
+    pub updates: Updates,
 }
 
 impl Own {
@@ -70,6 +75,7 @@ impl Own {
             kept: Mutex::new(kept),
             views: Mutex::new(views),
             lost: lost.into_iter().chain(more).collect(),
+            updates: Updates::default(),
         };
         if own.port() == 0 {
             // (below the ports systems give to programs that do not care which one they get)
@@ -84,6 +90,20 @@ impl Own {
 
     pub fn port(&self) -> u16 {
         self.kept.lock().unwrap().port
+    }
+
+    /// Whether new versions are looked for and loaded.
+    pub fn wants_updates(&self) -> bool {
+        !self.kept.lock().unwrap().no_updates
+    }
+
+    pub fn want_updates(&self, yes: bool) -> Result<(), String> {
+        self.change(|k| {
+            k.no_updates = !yes;
+            Ok(())
+        })?;
+        self.updates.switch();
+        Ok(())
     }
 
     pub fn views(&self) -> Option<Vec<Link>> {

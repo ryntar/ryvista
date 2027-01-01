@@ -352,3 +352,4 @@ label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseli
   .similar td { border: 0; padding-top: 2px; padding-bottom: 2px; } .similar .said { grid-column: 1 / -1; order: 1; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+.update { height: 30px; padding: 0 12px; flex: none; } .updates { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }

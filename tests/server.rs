@@ -72,8 +72,15 @@ fn bulk(db: &Database, body: &str) -> Response {
 
 /// Removes the folder of a program that still runs, and may be writing into it.
 fn remove(folder: &std::path::Path) {
+    let start = std::time::Instant::now();
     while let Err(e) = std::fs::remove_dir_all(folder) {
-        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+        // (Windows removes no file that is open, and the program keeps one open for as long as it runs: that one stays)
+        let open = cfg!(windows) && e.raw_os_error() == Some(32);
+        if open && start.elapsed() > Duration::from_secs(1) {
+            return;
+        }
+        assert!(open || e.kind() == std::io::ErrorKind::DirectoryNotEmpty, "{e}");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -818,7 +825,8 @@ async fn the_desktop_window_keeps_its_own_list() {
     let app = Arc::new(ryvista::desktop(own, alerts, Default::default()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
+    tokio::spawn(ryvista::serve(listener, app.clone(), std::future::pending()));
+    let updated = app.own.as_ref().unwrap();
     let stay = reqwest::redirect::Policy::none();
     let c = Client::builder().no_proxy().redirect(stay).build().unwrap();
 
@@ -930,6 +938,40 @@ async fn the_desktop_window_keeps_its_own_list() {
     let own = ryvista::own::Own::read(file.clone(), folder.join("files")).unwrap();
     assert_eq!((own.port(), own.databases().len()), (port, 1));
     assert_ne!(own.key, key);
+
+    // new versions: looked for until someone says no, and that is kept
+    let read = async || {
+        let r = c
+            .get(format!("{url}/api/updates"))
+            .header("cookie", &window)
+            .send()
+            .await
+            .unwrap();
+        r.json::<Value>().await.unwrap()
+    };
+    assert_eq!(read().await, json!({"on": true, "ready": null, "note": null}));
+    let (status, said) = ask(&c, &format!("{url}/api/updates/restart"), &window, json!({})).await;
+    assert!(
+        status.is_client_error() && said["error"] == "There is no new version here",
+        "{status} {said}"
+    );
+    updated.updates.restart_with(|| Err("no place for it".into()));
+    updated.updates.set(ryvista::updates::Now {
+        ready: Some("9.9.9".into()),
+        note: None,
+    });
+    let (_, said) = ask(&c, &format!("{url}/api/updates/restart"), &window, json!({})).await;
+    assert_eq!(said["error"], "no place for it");
+    let (_, now) = ask(&c, &format!("{url}/api/updates"), &window, json!({"on": false})).await;
+    assert_eq!(now, json!({"on": false, "ready": "9.9.9", "note": null}));
+    tokio::time::timeout(Duration::from_secs(1), updated.updates.switched())
+        .await
+        .unwrap();
+    assert!(
+        !ryvista::own::Own::read(file.clone(), folder.join("files"))
+            .unwrap()
+            .wants_updates()
+    );
     std::fs::write(&file, "{").unwrap();
     assert!(
         ryvista::own::Own::read(file.clone(), folder.join("files"))

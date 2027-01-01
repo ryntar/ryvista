@@ -7,6 +7,13 @@
     "windows": [],
     "security": { "capabilities": [] }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/ryntar/ryvista/releases/latest/download/latest.json"],
+      "pubkey": "",
+      "requireSignedVersion": true
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["app", "dmg", "nsis", "deb", "appimage"],
