@@ -20,6 +20,8 @@ const MARK: u64 = 1024;
 const ENOUGH: u64 = 256;
 /// So long a new file with less waits: a copy that is just being made begins like this.
 const YOUNG: i64 = 3000;
+/// So many copies of one file are remembered.
+const COPIES: usize = 20;
 /// The most files of one folder.
 pub const MOST: usize = 2000;
 /// Nothing came for so long: the last document is finished.
@@ -68,6 +70,9 @@ pub struct Place {
     /// The name it had when it was found, if that one fits and the one it has now does not.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     root: String,
+    /// What the system calls the copies of this file that were seen, each with nothing of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copies: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -303,6 +308,7 @@ impl Place {
             lines: Lines::default(),
             gone: false,
             root: String::new(),
+            copies: Vec::new(),
         }
     }
 
@@ -348,13 +354,21 @@ impl Place {
         false
     }
 
-    /// Whether `f` is the beginning of this file: a copy that is being made, or was.
-    fn began_like(&self, f: &Found) -> bool {
-        if f.len < ENOUGH || f.len > self.offset || f.id == self.id && f.path == self.path {
+    /// Whether `f` is a copy of this file that is being made, or was: then this one is emptied in a moment, and is found again in
+    /// the copy. A file with more in it than this one has is none, however it begins.
+    fn copied_to(&self, f: &Found) -> bool {
+        if f.len < ENOUGH || f.id == self.id && f.path == self.path {
             return false;
         }
-        let of = |path: &Path| File::open(path).and_then(|mut file| mark_of(&mut file, f.len));
-        matches!((of(&f.path), of(&self.path)), (Ok(a), Ok(b)) if a == b)
+        // (as it is now: when `f` was looked at a moment ago, it could not have more)
+        match Found::of(self.path.clone()) {
+            Ok(now) if now.id == self.id && now.len >= self.len => {
+                let of = |path: &Path| File::open(path).and_then(|mut file| mark_of(&mut file, f.len));
+                f.len <= now.len && matches!((of(&f.path), of(&self.path)), (Ok(a), Ok(b)) if a == b)
+            }
+            // (it was emptied or got another name since the folder was read: the next look knows which is which)
+            _ => self.sure() && self.goes_on_in(f),
+        }
     }
 
     fn now_in(&mut self, f: &Found, now: i64) {
@@ -529,7 +543,8 @@ impl Places {
         }
         let mut new = Vec::new();
         for (n, f) in files.iter().enumerate() {
-            let copy = |t: &Place| !t.gone && (t.sure() && t.goes_on_in(f) || t.began_like(f));
+            // (a copy that was made while this one was still read: it has less in it than is known, also when this one is gone)
+            let copy = |t: &Place| t.copies.contains(&f.id) && f.len <= t.offset || !t.gone && t.copied_to(f);
             if taken[n] || followed(&self.files, f) {
                 continue;
             }
@@ -545,7 +560,14 @@ impl Places {
                 }
             }
             let young = f.len < ENOUGH && (0..YOUNG).contains(&(now - f.changed));
-            if self.files.iter().any(copy) || young && self.files.iter().any(|t| !t.gone && t.sure()) {
+            if let Some(t) = self.files.iter_mut().find(|t| copy(t)) {
+                if !t.copies.contains(&f.id) {
+                    t.copies.push(f.id.clone());
+                    t.copies.drain(..t.copies.len().saturating_sub(COPIES));
+                }
+                continue;
+            }
+            if young && self.files.iter().any(|t| !t.gone && t.sure()) {
                 continue;
             }
             let mut t = Place::new(f, 0);
@@ -745,6 +767,47 @@ mod tests {
             assert_eq!(got, all(22, 60), "{name}");
             assert_eq!(take(&mut anew(&t), &p), all(0, 0), "{name}");
         }
+    }
+
+    /// Each start of a program writes the same first lines into a file of its own.
+    #[test]
+    fn files_that_begin_alike() {
+        for name in ["*.log", ""] {
+            let (f, mut t) = (Folder::new(), Places::default());
+            let p = f.pattern(name);
+            f.add("1.log", &lines(0, 10));
+            assert_eq!(take(&mut t, &p), all(0, 10));
+            // (so far it may be a copy)
+            f.add("2.log", &lines(0, 10));
+            assert_eq!(take(&mut t, &p), all(0, 0), "{name}");
+            f.add("2.log", &lines(10, 11));
+            assert_eq!(take(&mut t, &p), all(0, 11), "{name}");
+            f.add("3.log", &lines(0, 15));
+            assert_eq!(take(&mut t, &p), all(0, 15), "{name}");
+            f.add("1.log", &lines(20, 21));
+            f.add("2.log", &lines(30, 31));
+            let mut got = take(&mut anew(&t), &p);
+            got.sort_unstable();
+            assert_eq!(got, [20, 30], "{name}");
+            assert_eq!(t.files.len(), 3);
+        }
+    }
+
+    /// A copy has what was written since the last look, too.
+    #[test]
+    fn a_copy_of_a_file_that_goes_on() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("");
+        f.add("a.log", &lines(0, 10));
+        take(&mut t, &p);
+        f.add("a.log", &lines(10, 20));
+        fs::copy(f.0.join("a.log"), f.0.join("a.log.1")).unwrap();
+        f.add("a.log", &lines(20, 21));
+        assert_eq!(take(&mut t, &p), all(10, 21));
+        File::create(f.0.join("a.log")).unwrap();
+        f.add("a.log", &lines(21, 22));
+        assert_eq!(take(&mut t, &p), [21]);
+        assert_eq!(t.files.len(), 2);
     }
 
     /// The program was killed, and what is kept on the disk is older than what was sent.
