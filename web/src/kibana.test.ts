@@ -132,7 +132,7 @@ test('filters, controls and the time', () => {
 test('formulas', () => {
   assert.equal(formula("average('http bytes') / max(ms, kql='a: \"shift=\"')"), "average(`http bytes`) / max(ms, kql='a: \"shift=\"')")
   // (in Kibana this counts the documents that have the field)
-  assert.deepEqual(["count('service')", 'count(http.status) / count()', "count(service, kql='a: 1')", "count(Records, kql='a: 1')"].map(formula), ['count(service: *)', 'count(http.status: *) / count()', 'count((service: *) and (a: 1))', 'count(a: 1)'])
+  assert.deepEqual(["count('service')", 'count(http.status) / count()', "count(service, kql='a: 1')", "count(Records, kql='a: 1')"].map(f => formula(f)), ['count(service: *)', 'count(http.status: *) / count()', 'count((service: *) and (a: 1))', 'count(a: 1)'])
   assert.equal(formula('percentile(ms, percentile=99)'), 'percentile(ms, percentile=99)')
   for (const bad of ["count(shift='1w')", 'moving_average(count(), window=5)', 'round(count() / 2)']) assert.throws(() => formula(bad), /which Ryvista does not have/)
 })
@@ -161,7 +161,7 @@ test('the order, sections, and more panels than fit', () => {
 
 test('names of fields as the database has them', () => {
   const { d } = read(view, board([lens('a', 'lnsXY', { b: terms('host.keyword'), c: { operationType: 'sum', sourceField: 'gone' } }, { layers: [{ layerId: 'L', xAccessor: 'b', accessors: ['c'], seriesType: 'bar' }] })]))
-  const fields: Field[] = [{ name: 'host', type: 'text', exact: 'host.keyword', nanos: false }]
+  const fields: Field[] = [{ name: 'host', type: 'text', exact: 'host.keyword', nanos: false }, { name: '@timestamp', type: 'date', exact: '@timestamp', nanos: false }]
   const set = settle(d, () => fields)
   assert.deepEqual([set.view.panels[0]!.by, set.notes.map(n => n.text)], ['host', ['There is no field gone in logs-*']])
   assert.deepEqual(settle(d, () => null).notes.map(n => n.text), ['This database has no index logs-*'])
@@ -195,6 +195,70 @@ test('nothing is lost without a word', () => {
   const words = (query: string, language = 'lucene') => read(view, board([], { kibanaSavedObjectMeta: { searchSourceJSON: s({ query: { query, language } }) } })).said.length
   assert.deepEqual(['a b', 'x:1 y:2', '(a b)', '"a b"', 'a AND b', 'NOT a', 'x: 1', 'x:[1 TO 5]', '+a +b', 'a OR (b AND NOT c)'].map(q => words(q)), [1, 1, 1, 0, 0, 0, 0, 0, 0, 0])
   assert.equal(words('a b', 'kuery'), 0)
+})
+
+/** A panel of each kind, with one thing that Ryvista does not have. */
+test('each setting that changes something is named', () => {
+  const xy = (more: J = {}) => ({ layers: [{ layerId: 'L', xAccessor: 'a', splitAccessor: 'b', accessors: ['c'], seriesType: 'line', ...more }] })
+  const sum = { operationType: 'sum', sourceField: 'bytes' }
+  const of = (p: unknown) => { const r = read(view, board([p])); assert.deepEqual(r.lost, []); return r }
+  const said = (p: unknown) => of(p).said.join('\n')
+  const top = (params: J, columns: J = {}) => lens('p', 'lnsXY', { b: { ...terms('host', 10), params: { size: 10, orderDirection: 'desc', orderBy: { type: 'column', columnId: 'c' }, ...params } }, c: count, ...columns }, { layers: [{ layerId: 'L', xAccessor: 'b', accessors: ['c'], seriesType: 'bar' }] })
+  const visual = (state: J) => { const r = read(view, old('v', state), board([{ panelRefName: 'panel_0', panelIndex: '0', gridData: grid(12, 0) }], {}, [{ name: 'panel_0', type: 'visualization', id: 'v' }])); assert.deepEqual(r.lost, []); return r.said.join('\n') }
+  const metric = { id: '1', enabled: true, type: 'count', schema: 'metric', params: {} }
+  const bars = (params: J, more: J = {}) => visual({ type: 'histogram', params: more, aggs: [metric, { id: '2', enabled: true, type: 'date_histogram', schema: 'segment', params: { field: '@timestamp', ...params } }] })
+  const values = (params: J, type = 'terms') => visual({ type: 'pie', aggs: [metric, { id: '3', enabled: true, type: 'sum', schema: 'metric', params: { field: 'bytes' } }, { id: '2', enabled: true, type, schema: 'segment', params: { field: 'host', size: 5, ...params } }].filter(a => a.id !== '3' || params.orderBy === '3') })
+  assert.equal(said(top({})), '')
+  assert.equal(bars({ interval: 'auto' }, { addLegend: true }), '')
+  assert.equal(values({ orderBy: '1' }), '')
+  for (const [text, wanted] of [
+    [said(top({ orderBy: { type: 'custom' }, orderAgg: sum })), /largest "Sum of bytes".*largest "Documents"/], [said(top({ orderBy: { type: 'column', columnId: 'e' } }, { e: sum })), /largest "Sum of bytes"/],
+    [values({ orderBy: 'custom', orderAgg: { type: 'sum', params: { field: 'bytes' } } }), /largest "Sum of bytes"/], [values({}, 'significant_terms'), /unusual values/],
+    [said(top({ size: 3 })), /It showed 3 values of host. Here it shows the 5/], [said(top({ otherBucket: true })), /"Other"/], [said(top({ missingBucket: true })), /without a value/],
+    [said(lens('t', 'lnsDatatable', { b: terms('host'), g: terms('path', 20), c: count }, { columns: [{ columnId: 'b' }, { columnId: 'g' }, { columnId: 'c' }] })), /20 values of path for each of host.*the 5/],
+    [said(lens('d', 'lnsXY', { a: { ...date, params: { interval: '1d' } }, c: count }, xy())), /bars stood for 1d/], [bars({ interval: 'd' }), /bars stood for a day/], [bars({ interval: 'custom', customInterval: '3h' }), /stood for 3h/],
+    [bars({}, { valueAxes: [{ scale: { mode: 'percentage' } }] }), /shares of 100%/], [said(lens('c', 'lnsXY', { a: date, b: terms('host'), c: count }, xy({ collapseFn: 'sum' }))), /several values together/],
+    [said(lens('m', 'lnsMetric', { c: count, e: count }, { metricAccessor: 'c', maxAccessor: 'e' })), /largest number it could be/],
+    // (and what nobody here has heard of)
+    [said(top({ shinyNew: 5 })), /"shinyNew" is not known/], [said(lens('m', 'lnsMetric', { c: { ...count, turned: 'left' } }, { metricAccessor: 'c', odd: [1] })), /"turned"[^]*"odd"|"odd"[^]*"turned"/],
+    [bars({ bent: true }), /"bent"/], [bars({}, { glow: 'much' }), /"glow"/],
+  ] as [string, RegExp][]) assert.match(text, wanted)
+  // (a table is put in order by its first number: that is the one)
+  const rows = of(lens('t', 'lnsDatatable', { b: { ...terms('host'), params: { size: 5, orderDirection: 'desc', orderBy: { type: 'column', columnId: 'e' } } }, c: count, e: sum }, { columns: [{ columnId: 'b' }, { columnId: 'c' }, { columnId: 'e' }] }))
+  assert.deepEqual([rows.said, rows.panels[0]!.op, rows.panels[0]!.more], [[], 'sum', [{ op: 'count', field: '' }]])
+})
+
+test('queries mean what they meant in Kibana', () => {
+  const one = (query: string, language: string, more: J = {}) => read(view, board([lens('n', 'lnsMetric', { c: count }, { metricAccessor: 'c' }, { query: { query, language }, ...more })]))
+  for (const [query, wanted] of [
+    ['message: connection refused', 'message: (connection or refused)'], ['connection lost request', 'connection or lost or request'], ['url.path: /api/users', 'url.path: \\/api\\/users'], ['temp: -5', 'temp: \\-5'],
+    ['level: error', 'level: error'], ['not found', 'not (found)'], ['NOT a: (b AND "c d")', 'not a: (b and "c d")'], ['items: { n > 5 }', 'items: { n > 5 }'], ['x: a?b*', 'x: a\\?b*'],
+  ] as const) { const r = one(query, 'kuery'); assert.deepEqual([r.panels[0]!.query, r.said], [wanted, []], query) }
+  const filters = [{ meta: {}, query: { match_phrase: { q: 'z' } } }]
+  assert.equal(one('host: web?', 'lucene', { filters }).panels[0]!.query, '(host: web?) AND (q: "z")')
+  assert.equal(one('error and warn', 'lucene').panels[0]!.query, 'error \\and warn')
+  assert.equal(one('a b', 'kuery', { filters }).panels[0]!.query, '(a or b) and (q: "z")')
+  assert.match(one('a: b c: d', 'kuery').said[0]!, /none that Kibana could read/)
+  assert.equal(formula("count(kql='a: x y')"), "count(kql='a: (x or y)')")
+  // (two languages in one panel: what Kibana says can be said in the other one, but for nested documents)
+  const two = (query: string) => { const p = lens('n', 'lnsMetric', { c: count }, { metricAccessor: 'c' }, { query: { query, language: 'kuery' } }); Object.assign(p.embeddableConfig, { query: { query: 'host: web?', language: 'lucene' } }); return read(view, board([p])) }
+  assert.equal(two('ms >= 5 and not b: c d').panels[0]!.query, '(host: web?) AND (ms:>=5 AND NOT b: (c OR d))')
+  assert.match(two('a: { b: 1 }').lost[0]!, /two languages/)
+})
+
+test('the time of a data view, and one that stands in the chart', () => {
+  const other = { ...view, attributes: { title: 'logs-*', timeFieldName: 'event.created' } }
+  const bars = (sourceField: string) => lens('b', 'lnsXY', { a: { ...date, sourceField }, c: count }, { layers: [{ layerId: 'L', xAccessor: 'a', accessors: ['c'], seriesType: 'bar' }] })
+  const { d, said } = read(other, board([bars('event.created')]))
+  assert.deepEqual([d.view.timeField, said], ['event.created', []])
+  assert.match(read(other, board([bars('order_date')])).said.join(), /stood on the time order_date/)
+  const day = (name: string): Field => ({ name, type: 'date', exact: name, nanos: false })
+  assert.deepEqual(settle(d, () => [day('@timestamp'), day('event.created')]).notes, [])
+  assert.match(settle(d, () => [day('@timestamp')]).notes[0]!.text, /went by the time event.created. Here it goes by @timestamp/)
+  const search = (index: unknown) => ({ id: 's', type: 'search', attributes: { title: 's', columns: [], sort: [['when', 'desc']], kibanaSavedObjectMeta: { searchSourceJSON: s({ index }) } }, references: [] })
+  const got = bring(readExport([view, { id: '9', type: 'config', attributes: { defaultIndex: 'dv' }, references: [] }, search({ id: 'x', title: 'payments-*', timeFieldName: 'when' })].map(t => s(t)).join('\n')))
+  const v = got.searches[0]!.view
+  assert.deepEqual([v.index, v.timeField, v.sort, got.searches[0]!.needs], ['payments-*', 'when', '', []])
 })
 
 test('what is chosen holds, also in fields that do not fit', () => {

@@ -167,12 +167,14 @@ pub fn read(text: &str, of: Around) -> Option<Value> {
             || (small(at, "not") && at + 1 < t.len() && (asks(&t, at + 1) || t[at + 1] == Open) && begins(&t, at))
             || (matches!(t[at], Than(_)) && at > 0 && asks(&t, at - 1))
             || (t[at] == Begin && at > 0 && t[at - 1] == Colon)
-            || (t[at] == Colon && at > 0 && matches!(&t[at - 1], Word { text, .. } if of.computed(text)))
+            || (t[at] == Colon && at > 0 && matches!(&t[at - 1], Word { text, stars, .. } if of.computed(text) || (!stars.is_empty() && text != "*")))
     });
     // (a range as the database writes it)
     let theirs = t
         .windows(2)
-        .any(|w| matches!(w, [Colon, Word { text, bare: true, .. }] if text.starts_with(['[', '/'])));
+        .any(|w| matches!(w, [Colon, Word { text, bare: true, .. }] if text.starts_with(['[', '/'])))
+        || t.windows(4)
+            .any(|w| matches!(w, [Colon, Begin, _, Word { text, bare: true, .. }] if text == "TO"));
     if !ours || theirs {
         return None;
     }
@@ -508,6 +510,7 @@ mod tests {
             "level:error AND status:500",
             "NOT level:error",
             "status:[400 TO 499] and level:error",
+            "status:{400 TO 499}",
             "path:/a.*/ and x:1",
             "status:>=500",
             "a -> b",
@@ -595,6 +598,7 @@ mod tests {
                 words("a")
             ])
         );
+        assert_eq!(q("machine.os*: win"), like("machine.os*", "win"));
         // what would have a meaning, without it
         assert_eq!(q("a: x\\:y\\* and \\and"), all_of(vec![is_("a", "x:y*"), words("and")]));
         assert_eq!(
