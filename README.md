@@ -72,8 +72,9 @@ view = "https://logs.example.com/#db=logs&index=logs-*&q=level%3Aerror&time=1d"
 ## In a window of its own
 
 The desktop program for macOS, Windows and Linux shows the same page in a window and keeps a list of your databases, so there is
-nothing to start and no address to remember. It is about 7 MB, because it uses the browser the system has anyway
-(WebKit, WebView2, WebKitGTK). Files go to your folder Downloads.
+nothing to start and no address to remember. It is small, because it uses the browser the system has anyway (WebKit, WebView2,
+WebKitGTK): the installer for Windows has 2.4 MB, the one for a Mac 2.8 MB. Only the AppImage for Linux, which brings that browser
+with it, has over 100 MB. Files go to your folder Downloads.
 
 ```bash
 cd desktop && npx @tauri-apps/cli@2.13.1 build
