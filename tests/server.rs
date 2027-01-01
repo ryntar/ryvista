@@ -404,3 +404,135 @@ async fn a_search_ends_when_the_page_goes_away() {
         .await
         .expect("the search goes on without a reader");
 }
+
+#[tokio::test]
+async fn the_desktop_window_keeps_its_own_list() {
+    let (db, users) = (
+        Database::default(),
+        Database {
+            users: true,
+            ..Default::default()
+        },
+    );
+    let mut to = Vec::new();
+    for d in [&db, &users] {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        to.push(format!("http://{}", l.local_addr().unwrap()));
+        let router = Router::new().fallback(database).with_state(d.clone());
+        tokio::spawn(async move { axum::serve(l, router).await });
+    }
+    let folder = std::env::temp_dir().join(format!("ryvista-own-{}", std::process::id()));
+    let file = folder.join("desktop.json");
+    let own = ryvista::own::Own::read(file.clone()).unwrap();
+    let (key, port) = (own.key.clone(), own.port());
+    assert!((20_000..32_000).contains(&port));
+    let app = Arc::new(ryvista::desktop(own));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
+    let stay = reqwest::redirect::Policy::none();
+    let c = Client::builder().no_proxy().redirect(stay).build().unwrap();
+
+    // another program on the computer gets nothing, not even the page
+    for path in ["/", "/app.js", "/api/state", "/window/", "/window/abc"] {
+        let r = c.get(format!("{url}{path}")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    let r = c.get(format!("{url}/window/{key}")).send().await.unwrap();
+    assert_eq!(
+        (r.status(), &r.headers()["location"]),
+        (StatusCode::SEE_OTHER, &"/".parse().unwrap())
+    );
+    let window = r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let state = async || {
+        let r = c
+            .get(format!("{url}/api/state"))
+            .header("cookie", &window)
+            .send()
+            .await
+            .unwrap();
+        r.json::<Value>().await.unwrap()
+    };
+    assert_eq!(state().await["databases"], json!([]));
+
+    let put = async |body: Value| ask(&c, &format!("{url}/api/databases"), &window, body).await;
+    assert_eq!(
+        put(json!({"name": " one ", "url": format!("{}/", to[0])})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(put(json!({"name": "two", "url": to[1]})).await.0, StatusCode::OK);
+    for bad in [
+        json!({"name": "one", "url": to[1]}),
+        json!({"name": "two", "url": to[1], "old": "one"}),
+        json!({"name": "", "url": to[1]}),
+        json!({"name": "x", "url": "localhost:9200"}),
+        json!({"name": "x", "url": "https://a:b@localhost:9200"}),
+        json!({"name": "x", "url": to[1], "ca_cert": "/no/such/file"}),
+    ] {
+        assert_eq!(put(bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(
+        state().await["own"],
+        json!([{"name": "one", "url": to[0]}, {"name": "two", "url": to[1]}])
+    );
+
+    // a login is for the address it was given to
+    let login = json!({"db": "two", "user": "reader", "password": "secret"});
+    let r = c
+        .post(format!("{url}/api/login"))
+        .header("x-ryvista", "1")
+        .header("cookie", &window)
+        .json(&login);
+    let r = r.send().await.unwrap();
+    let both = format!(
+        "{window}; {}",
+        r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap()
+    );
+    let fields = async || {
+        ask(&c, &format!("{url}/api/db/two/fields"), &both, json!({"index": "a"}))
+            .await
+            .0
+    };
+    assert_eq!(fields().await, StatusCode::OK);
+    assert_eq!(
+        put(json!({"name": "two", "url": format!("{}/other", to[1]), "old": "two"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(fields().await, StatusCode::UNAUTHORIZED);
+
+    // what is kept: the same after a new start, and a new key
+    ask(
+        &c,
+        &format!("{url}/api/databases/remove"),
+        &window,
+        json!({"name": "one"}),
+    )
+    .await;
+    assert_eq!(state().await["databases"], json!(["two"]));
+    let own = ryvista::own::Own::read(file.clone()).unwrap();
+    assert_eq!((own.port(), own.databases().len()), (port, 1));
+    assert_ne!(own.key, key);
+    std::fs::write(&file, "{").unwrap();
+    assert!(ryvista::own::Own::read(file.clone()).unwrap().databases().is_empty());
+    assert!(folder.join("desktop.broken").exists());
+    std::fs::remove_dir_all(folder).unwrap();
+
+    // the program for the browser has no such list
+    let (url, c) = start(&Database::default(), &[]).await.unwrap();
+    let r = ask(
+        &c,
+        &format!("{url}/api/databases"),
+        "",
+        json!({"name": "x", "url": "http://a"}),
+    )
+    .await;
+    assert_eq!(r.0, StatusCode::NOT_FOUND);
+}

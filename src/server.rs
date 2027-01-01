@@ -1,7 +1,7 @@
 //! The page and the short API behind it.
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -10,20 +10,24 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::{
-    config::Link,
+    config::{Database, Link},
     console,
     db::{self, Db, Error},
+    own::Own,
     query::{self, Chart, Docs, Histogram, Scope, Search, Values},
 };
 
 const COOKIE: &str = "ryvista";
+/// The cookie of the desktop window.
+const WINDOW: &str = "ryvista-window";
 /// A session ends after this time without a request.
 const IDLE: Duration = Duration::from_secs(12 * 3600);
 const SESSIONS: usize = 10_000;
@@ -31,7 +35,11 @@ const SESSIONS: usize = 10_000;
 const REQUEST: usize = 512 << 10;
 
 pub struct App {
-    pub databases: Vec<Db>,
+    pub databases: RwLock<Vec<Arc<Db>>>,
+    /// Requests to all databases wait for their turn here.
+    pub turns: Arc<Semaphore>,
+    /// In the desktop program: the list people change themselves.
+    pub own: Option<Own>,
     /// The hosts the page may be opened under, when it is for this computer only.
     pub hosts: Option<Vec<String>>,
     /// The page is reached by HTTPS.
@@ -81,9 +89,7 @@ impl Sessions {
                 all.remove(&oldest);
             }
         }
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).expect("the system gives random numbers");
-        let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let id = crate::random();
         all.insert(
             id.clone(),
             Session {
@@ -92,6 +98,13 @@ impl Sessions {
             },
         );
         id
+    }
+
+    /// Nobody is signed in to this database any longer.
+    fn forget(&self, db: &str) {
+        for s in self.0.lock().unwrap().values_mut() {
+            s.logins.remove(db);
+        }
     }
 
     fn remove(&self, id: &str, db: &str) {
@@ -110,6 +123,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/state", get(state))
         .route("/login", post(login))
         .route("/logout", post(logout))
+        .route("/databases", post(put_database))
+        .route("/databases/remove", post(remove_database))
         .route("/db/{db}/info", get(info))
         .route("/db/{db}/indices", get(indices))
         .route("/db/{db}/fields", post(fields))
@@ -183,6 +198,16 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         )
         .into_response();
     }
+    if let Some(own) = &app.own {
+        // the window comes with the key once, and gets a cookie for it
+        if request.uri().path().strip_prefix("/window/") == Some(own.key.as_str()) {
+            let cookie = format!("{WINDOW}={}; Path=/; HttpOnly; SameSite=Strict", own.key);
+            return ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response();
+        }
+        if cookie(h, WINDOW) != Some(&own.key) {
+            return Error::new(StatusCode::FORBIDDEN, "Only the window of Ryvista can open this").into_response();
+        }
+    }
     if request.method() == Method::POST && !h.contains_key("x-ryvista") {
         return Error::new(StatusCode::FORBIDDEN, "This request did not come from the page").into_response();
     }
@@ -228,15 +253,29 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
     }
 }
 
-fn session(headers: &HeaderMap) -> Option<&str> {
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let all = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok());
     all.flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
+}
+
+fn session(headers: &HeaderMap) -> Option<&str> {
+    cookie(headers, COOKIE)
 }
 
 impl App {
-    fn db(&self, name: &str) -> Result<&Db, Error> {
-        let found = self.databases.iter().find(|d| d.name == name);
+    /// Connects to the databases of the list as it is now. One that cannot be (its certificate file is gone) is left out.
+    pub fn reopen(&self) {
+        if let Some(own) = &self.own {
+            let all = own.databases().into_iter();
+            *self.databases.write().unwrap() = all
+                .filter_map(|d| Db::new(&d, self.turns.clone()).ok().map(Arc::new))
+                .collect();
+        }
+    }
+
+    fn db(&self, name: &str) -> Result<Arc<Db>, Error> {
+        let found = self.databases.read().unwrap().iter().find(|d| d.name == name).cloned();
         found.ok_or_else(|| Error::new(StatusCode::NOT_FOUND, format!("There is no database {name:?} here")))
     }
 
@@ -245,7 +284,7 @@ impl App {
     }
 
     /// The database and the login for a request that reads from it.
-    fn with(&self, name: &str, headers: &HeaderMap) -> Result<(&Db, Option<HeaderValue>), Error> {
+    fn with(&self, name: &str, headers: &HeaderMap) -> Result<(Arc<Db>, Option<HeaderValue>), Error> {
         let (db, auth) = (self.db(name)?, self.login(name, headers));
         if auth.is_none() && !self.open {
             return Err(Error::new(StatusCode::UNAUTHORIZED, "Sign in to this database"));
@@ -261,10 +300,10 @@ impl App {
 }
 
 async fn state(State(app): Shared) -> Json<Value> {
-    let names: Vec<&str> = app.databases.iter().map(|d| d.name.as_str()).collect();
+    let names: Vec<String> = app.databases.read().unwrap().iter().map(|d| d.name.clone()).collect();
     Json(
         json!({"version": env!("CARGO_PKG_VERSION"), "databases": names, "rows": query::ROWS, "ids": query::IDS,
-                "console": app.console, "links": app.links}),
+                "console": app.console, "links": app.links, "own": app.own.as_ref().map(Own::databases)}),
     )
 }
 
@@ -364,6 +403,54 @@ async fn logout(State(app): Shared, headers: HeaderMap, Body(l): Body<Logout>) -
         app.sessions.remove(id, &l.db);
     }
     Json(json!({}))
+}
+
+fn own(app: &App) -> Result<&Own, Error> {
+    let none = || Error::new(StatusCode::NOT_FOUND, "The databases are set where Ryvista is started");
+    app.own.as_ref().ok_or_else(none)
+}
+
+#[derive(Deserialize)]
+struct Put {
+    /// The name of the one that is changed.
+    old: Option<String>,
+    name: String,
+    url: String,
+    #[serde(default)]
+    ca_cert: String,
+}
+
+async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Value>, Error> {
+    let own = own(&app)?;
+    let d = Database {
+        name: p.name.trim().into(),
+        url: p.url.trim().into(),
+        ca_cert: Some(p.ca_cert.trim()).filter(|c| !c.is_empty()).map(Into::into),
+        user: None,
+        password_file: None,
+        api_key_file: None,
+    };
+    // (says what is wrong with the certificate before anything is kept)
+    Db::new(&d, app.turns.clone())?;
+    own.put(p.old.as_deref(), d)?;
+    // (the password was for the address as it was)
+    for name in [Some(p.name.trim()), p.old.as_deref()].into_iter().flatten() {
+        app.sessions.forget(name);
+    }
+    app.reopen();
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+async fn remove_database(State(app): Shared, Body(r): Body<Named>) -> Result<Json<Value>, Error> {
+    own(&app)?.remove(&r.name)?;
+    app.sessions.forget(&r.name);
+    app.reopen();
+    Ok(Json(json!({})))
 }
 
 async fn indices(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) -> Answer {

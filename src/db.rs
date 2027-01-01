@@ -79,16 +79,16 @@ fn secret(text: String) -> Result<HeaderValue, String> {
     Ok(v)
 }
 
-pub fn all(databases: &[Database]) -> Result<Vec<Db>, String> {
-    let turns = Arc::new(Semaphore::new(AT_ONCE));
-    databases
-        .iter()
-        .map(|d| Db::new(d, turns.clone()).map_err(|e| format!("{}: {e}", d.name)))
-        .collect()
+pub fn turns() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(AT_ONCE))
 }
 
 impl Db {
-    fn new(d: &Database, turns: Arc<Semaphore>) -> Result<Self, String> {
+    pub fn new(d: &Database, turns: Arc<Semaphore>) -> Result<Self, String> {
+        Self::open(d, turns).map_err(|e| format!("{}: {e}", d.name))
+    }
+
+    fn open(d: &Database, turns: Arc<Semaphore>) -> Result<Self, String> {
         let read = |p: &std::path::Path| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
         let mut http = reqwest::Client::builder()
             // (a redirect or a proxy would take the password to another address)

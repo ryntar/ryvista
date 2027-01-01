@@ -2,16 +2,29 @@
 pub mod config;
 pub mod console;
 pub mod db;
+pub mod own;
 pub mod query;
 pub mod server;
 
 use std::{future::Future, sync::Arc, time::Duration};
 
+use db::Db;
+use own::Own;
 use server::App;
+
+/// A name nobody can guess.
+fn random() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the system gives random numbers");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 pub fn app(c: &config::Config) -> Result<App, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let databases = db::all(&c.databases)?;
+    let turns = db::turns();
+    let databases: Vec<_> = (c.databases.iter())
+        .map(|d| Db::new(d, turns.clone()).map(Arc::new))
+        .collect::<Result<_, _>>()?;
     let local = c.listen.ip().is_loopback();
     let public = c.url.as_deref().and_then(|u| reqwest::Url::parse(u).ok());
     if !local && !c.open_to_all {
@@ -25,13 +38,15 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         }
     }
     let hosts = local.then(|| {
-        let mut hosts: Vec<String> = ["localhost", "127.0.0.1", "[::1]"].map(String::from).into();
+        let mut hosts: Vec<String> = LOCAL.map(String::from).into();
         hosts.extend(public.as_ref().and_then(|u| u.host_str()).map(String::from));
         hosts
     });
     let secure = public.is_some_and(|u| u.scheme() == "https");
     Ok(App {
-        databases,
+        databases: databases.into(),
+        turns,
+        own: None,
         hosts,
         secure,
         open: local || c.open_to_all,
@@ -39,6 +54,26 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         links: c.links.clone(),
         sessions: Default::default(),
     })
+}
+
+const LOCAL: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+/// For the window of the desktop program: one person, who keeps a list of databases.
+pub fn desktop(own: Own) -> App {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let app = App {
+        databases: Default::default(),
+        turns: db::turns(),
+        own: Some(own),
+        hosts: Some(LOCAL.map(String::from).into()),
+        secure: false,
+        open: true,
+        console: true,
+        links: Vec::new(),
+        sessions: Default::default(),
+    };
+    app.reopen();
+    app
 }
 
 pub async fn serve(

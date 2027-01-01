@@ -46,15 +46,19 @@ pub struct Link {
     pub view: String,
 }
 
-#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
     pub name: String,
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<PathBuf>,
     /// Everyone who opens the page reads with this user. Without it people sign in themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub password_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_file: Option<PathBuf>,
 }
 
@@ -178,7 +182,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     }))
 }
 
-fn check(d: &mut Database) -> Result<(), String> {
+pub(crate) fn check(d: &mut Database) -> Result<(), String> {
     let name = &d.name;
     if name.is_empty() || name.len() > 100 || name.contains(char::is_control) {
         return Err(format!("{name:?} cannot be the name of a database"));
