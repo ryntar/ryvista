@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 NAMES = re.compile(r"^(un)?licen[cs]e|^copying|^notice|^copyright", re.I)
 HEAD = """# Third-party code
 
-The page contains Preact. The program is built from the crates below (some are for the tests or for other systems
+The page contains Preact, and a map of the world made from world-atlas, whose data is from Natural Earth and in the public
+domain. The program is built from the crates below (some are for the tests or for other systems
 only), under the terms named here; then come the licence texts and notices of their sources, equal ones once. Written
 by `scripts/licences.py`.
 
@@ -63,11 +64,12 @@ def write(packages, every, path):
             apache = "apache license version 2 0 january 2004" in plain(text)[:200] and "llvm" not in text.lower()
             if text and not apache:
                 texts.setdefault(plain(text), (text, []))[1].append(name)
-    page = ROOT / "web/node_modules/preact"
-    name = f"preact {json.loads((page / 'package.json').read_text())['version']}"
-    crates.append((name, "MIT", "https://github.com/preactjs/preact"))
-    text = (page / "LICENSE").read_text().strip()
-    texts.setdefault(plain(text), (text, []))[1].append(name)
+    for package, terms, source in (("preact", "MIT", "https://github.com/preactjs/preact"), ("world-atlas", "ISC", "https://github.com/topojson/world-atlas")):
+        page = ROOT / "web/node_modules" / package
+        name = f"{package} {json.loads((page / 'package.json').read_text())['version']}"
+        crates.append((name, terms, source))
+        text = next(f for f in page.iterdir() if NAMES.match(f.name)).read_text().strip()
+        texts.setdefault(plain(text), (text, []))[1].append(name)
     lines = [HEAD, "| Name | Terms | Source |\n|---|---|---|\n"]
     lines += [f"| {n} | {t} | {r} |\n" for n, t, r in sorted(set(crates))]
     # (features nobody turns on have their crates in Cargo.lock too, and nowhere else)

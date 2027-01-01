@@ -323,6 +323,22 @@ impl App {
         Ok((db, auth))
     }
 
+    /// Where many people reach the page, only those who signed in themselves change things. Nobody does with the user of the
+    /// config file, or in a database that asks nobody who they are.
+    fn changes(&self, db: &Db, signed_in: bool) -> bool {
+        db.manage && (signed_in || self.hosts.is_some())
+    }
+
+    /// As `with`, for the page that changes things.
+    fn changing(&self, name: &str, headers: &HeaderMap) -> Result<(Arc<Db>, Option<HeaderValue>), Error> {
+        let (db, auth) = self.with(name, headers)?;
+        if !self.changes(&db, auth.is_some()) {
+            let text = "Changes are switched off for this database";
+            return Err(Error::new(StatusCode::FORBIDDEN, text));
+        }
+        Ok((db, auth))
+    }
+
     fn cookie(&self, id: &str, age: u64) -> HeaderValue {
         let secure = if self.secure { "; Secure" } else { "" };
         let text = format!("{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}");
@@ -342,6 +358,7 @@ async fn state(State(app): Shared) -> Json<Value> {
 async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) -> Result<Json<Value>, Error> {
     let (db, auth) = (app.db(&name)?, app.login(&name, &headers));
     let signed_in = auth.is_some();
+    let changes = app.changes(&db, signed_in);
     match db.read(auth.as_ref(), Method::GET, "/", None).await {
         Ok(_) if !signed_in && !app.open => Err(closed()),
         Ok(v) => {
@@ -352,7 +369,7 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
             };
             let version = &v["version"]["number"];
             Ok(Json(
-                json!({"state": "ready", "signed_in": signed_in, "product": product, "version": version, "manage": db.manage}),
+                json!({"state": "ready", "signed_in": signed_in, "product": product, "version": version, "manage": changes}),
             ))
         }
         Err(e) if e.status == StatusCode::UNAUTHORIZED && db.fixed.is_none() => Ok(Json(json!({"state": "sign_in"}))),
@@ -362,7 +379,7 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
         )),
         // (a user may read indices without being allowed to ask for the version)
         Err(e) if e.status == StatusCode::FORBIDDEN => Ok(Json(
-            json!({"state": "ready", "signed_in": signed_in, "manage": db.manage}),
+            json!({"state": "ready", "signed_in": signed_in, "manage": changes}),
         )),
         Err(e) => Err(e),
     }
@@ -605,7 +622,7 @@ async fn manage(
     headers: HeaderMap,
     Body(action): Body<Action>,
 ) -> Result<Json<Value>, Error> {
-    let (db, auth) = app.with(&name, &headers)?;
+    let (db, auth) = app.changing(&name, &headers)?;
     action.run(&db, auth.as_ref()).await.map(Json)
 }
 
@@ -618,13 +635,7 @@ async fn managed_of(
     Path((name, what, of)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
-    if !db.manage {
-        return Err(Error::new(
-            StatusCode::FORBIDDEN,
-            "Changes are switched off for this database",
-        ));
-    }
+    let (db, auth) = app.changing(&name, &headers)?;
     db.pass(auth.as_ref(), Method::GET, &manage::list(&what, &of)?, None)
         .await
 }

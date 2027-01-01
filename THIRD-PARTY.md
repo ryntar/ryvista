@@ -1,6 +1,7 @@
 # Third-party code
 
-The page contains Preact. The program is built from the crates below (some are for the tests or for other systems
+The page contains Preact, and a map of the world made from world-atlas, whose data is from Natural Earth and in the public
+domain. The program is built from the crates below (some are for the tests or for other systems
 only), under the terms named here; then come the licence texts and notices of their sources, equal ones once. Written
 by `scripts/licences.py`.
 
@@ -11,6 +12,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
 | adler32furious 0.1.3 | MIT OR Apache-2.0 | https://github.com/srijs/adler32furious |
 | android_system_properties 0.1.7 | MIT OR Apache-2.0 | https://github.com/nical/android_system_properties |
+| async-trait 0.1.96 | MIT OR Apache-2.0 | https://github.com/dtolnay/async-trait |
 | atomic-waker 1.1.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/atomic-waker |
 | aws-lc-rs 1.20.0 | ISC AND (Apache-2.0 OR ISC) | https://github.com/aws/aws-lc-rs |
 | aws-lc-sys 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | https://github.com/aws/aws-lc-rs |
@@ -29,6 +31,8 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | crc32fast 1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |
 | displaydoc 0.2.7 | MIT OR Apache-2.0 | https://github.com/yaahc/displaydoc |
 | dunce 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://gitlab.com/kornelski/dunce |
+| email-encoding 0.4.4 | MIT OR Apache-2.0 | https://github.com/lettre/email-encoding |
+| email_address 0.3.1 | MIT OR Apache-2.0 | https://github.com/johnstonskj/rust-email_address.git |
 | equivalent 1.0.3 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
 | errno 0.3.15 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno |
 | find-msvc-tools 0.1.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
@@ -70,6 +74,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | jni-sys-macros 0.4.1 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-sys |
 | jobserver 0.1.36 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
 | js-sys 0.3.109 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
+| lettre 0.11.27 | MIT | https://github.com/lettre/lettre |
 | libc 0.2.192 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | litemap 0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | log 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
@@ -78,6 +83,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | mime 0.3.18 | MIT OR Apache-2.0 | https://github.com/hyperium/mime |
 | miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | mio 1.2.6 | MIT | https://github.com/tokio-rs/mio |
+| nom 8.0.0 | MIT | https://github.com/rust-bakery/nom |
 | once_cell 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
 | openssl-probe 0.2.2 | MIT OR Apache-2.0 | https://github.com/rustls/openssl-probe |
 | percent-encoding 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
@@ -87,6 +93,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | preact 11.3.0 | MIT | https://github.com/preactjs/preact |
 | proc-macro2 1.0.113 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
 | quote 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
+| quoted_printable 0.5.2 | 0BSD | https://github.com/staktrace/quoted-printable |
 | r-efi 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | https://github.com/r-efi/r-efi |
 | reqwest 0.13.6 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
 | ring 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring |
@@ -172,6 +179,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | windows_x86_64_gnullvm 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | winnow 1.0.5 | MIT | https://github.com/winnow-rs/winnow |
+| world-atlas 2.0.2 | ISC | https://github.com/topojson/world-atlas |
 | writeable 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | yoke 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | yoke-derive 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -201,7 +209,7 @@ AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
 OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
-## adler2 2.0.1, atomic-waker 1.1.2, displaydoc 0.2.7, itoa 1.0.19, once_cell 1.21.4, pin-project-lite 0.2.19, proc-macro2 1.0.113, quote 1.0.47, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.158, serde_path_to_error 0.1.20, simd_cesu8 1.2.1, syn 2.0.119, syn 3.0.15, thiserror 2.0.30, thiserror-impl 2.0.30, unicode-ident 1.0.27, wasi 0.11.1+wasi-snapshot-preview1, wasm-streams 0.5.0, winnow 1.0.5, zmij 1.0.23
+## adler2 2.0.1, async-trait 0.1.96, atomic-waker 1.1.2, displaydoc 0.2.7, itoa 1.0.19, once_cell 1.21.4, pin-project-lite 0.2.19, proc-macro2 1.0.113, quote 1.0.47, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.158, serde_path_to_error 0.1.20, simd_cesu8 1.2.1, syn 2.0.119, syn 3.0.15, thiserror 2.0.30, thiserror-impl 2.0.30, unicode-ident 1.0.27, wasi 0.11.1+wasi-snapshot-preview1, wasm-streams 0.5.0, winnow 1.0.5, zmij 1.0.23
 
 ```
 Permission is hereby granted, free of charge, to any
@@ -1116,6 +1124,56 @@ express Statement of Purpose.
     this CC0 or use of the Work.
 ```
 
+## email-encoding 0.4.4
+
+```
+MIT License
+
+Copyright (c) 2021-2026 Paolo Barbolini <paolo@paolobarbolini.it>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## email_address 0.3.1
+
+```
+Copyright 2025 Simon Johnston <johnstonskj@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## equivalent 1.0.3
 
 ```
@@ -1742,6 +1800,38 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## lettre 0.11.27
+
+```
+Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
+Copyright (c) 2019-2026 Paolo Barbolini <paolo@paolobarbolini.it>
+Copyright (c) 2018 K. <kayo@illumium.org>
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
 ## libc 0.2.192
 
 ```
@@ -1992,6 +2082,31 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## nom 8.0.0
+
+```
+Copyright (c) 2014-2019 Geoffroy Couprie
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
 ## preact 11.3.0
 
 ```
@@ -2016,6 +2131,23 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## quoted_printable 0.5.2
+
+```
+Copyright (C) 2019 by Kartikaya Gupta
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
 ```
 
 ## reqwest 0.13.6
@@ -3324,6 +3456,24 @@ MIT License
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
+```
+
+## world-atlas 2.0.2
+
+```
+Copyright 2013-2019 Michael Bostock
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 ```
 
 ## zeroize 1.9.2

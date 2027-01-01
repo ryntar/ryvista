@@ -52,7 +52,11 @@ pub fn check(method: &str, path: &str, body: Option<&Value>) -> Result<(Method, 
     let method = match method {
         "GET" => Method::GET,
         "POST" => Method::POST,
-        m => return Err(format!("Ryvista only reads: {m} is not possible here, use GET or POST")),
+        m => {
+            return Err(format!(
+                "The console only reads: {m} is not possible here, use GET or POST"
+            ));
+        }
     };
     let path = path.trim().trim_start_matches('/');
     let (path, mut params) = match path.split_once('?') {
@@ -93,7 +97,7 @@ pub fn check(method: &str, path: &str, body: Option<&Value>) -> Result<(Method, 
     };
     if !allowed {
         return Err(format!(
-            "Ryvista only reads, and does not know {method} /{path} as a request that does"
+            "The console only reads, and does not know {method} /{path} as a request that does"
         ));
     }
     let has = |name: &str| params.split('&').any(|p| p.split('=').next() == Some(name));

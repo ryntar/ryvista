@@ -42,8 +42,11 @@ def person(n):
         over = {"interval_ms": 1_800_000, "time_zone": "Asia/Bishkek"}
         ms = {"op": "percentile", "field": "took_ms", "percent": 95}
         for panel in ({"metric": {"op": "count"}}, {"metric": ms}, {"metric": {"op": "count"}, "over": over, "split": {"field": "level", "size": 5}},
+                      {"metric": {"op": "count"}, "more": [ms], "split": {"field": "service", "size": 10}, "and": {"field": "level", "size": 5}},
                       {"metric": ms, "over": over, "split": {"field": "service", "size": 5}}, {"metric": {"op": "count"}, "split": {"field": "host.name", "size": 10}}):
             ask("chart", {"scope": scope, **panel})
+        ask("values", {"scope": scope, "field": "took_ms", "about": "numbers"})
+        ask("esql", {"query": "FROM logs-* | STATS n = COUNT(*) BY level | SORT n DESC"})
 
 
 threads = [threading.Thread(target=person, args=(n,)) for n in range(people)]

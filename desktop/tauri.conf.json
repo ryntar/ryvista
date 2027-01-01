@@ -16,7 +16,7 @@
     "licenseFile": "../LICENSE",
     "category": "DeveloperTool",
     "shortDescription": "A light view into Elasticsearch and Ryntar",
-    "longDescription": "Search logs and documents in Elasticsearch and Ryntar, see them over time, follow new ones and put them on a dashboard. It only reads.",
+    "longDescription": "Search logs and documents in Elasticsearch and Ryntar, see them over time, put them on dashboards and maps, and be told when something is wrong. It only reads, unless you allow it to change things.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "resources": { "../LICENSE": "licenses/LICENSE", "../NOTICE": "licenses/NOTICE", "THIRD-PARTY.md": "licenses/THIRD-PARTY.md" },
     "macOS": { "signingIdentity": "-", "minimumSystemVersion": "11.0" },

@@ -6,6 +6,10 @@ is open: the measurements, also those of Kibana, are in the README, and the chec
 Added the same day, before the release: saved searches and dashboards, CSV and JSON files, the documents before and after one,
 dashboards, suggestions in the query, a console that only reads, the overview of the database, and the desktop window.
 
+Added after that: more kinds of panels, fields to choose from, other indices and earlier times on a dashboard, sorting by any field,
+numbers about a field, documents beside each other, ES|QL, alerts, changes in the database where they are switched on, and maps.
+Where this differs from the text below, which is as it was written at first, the README is right.
+
 **Promise.** See the logs in your Elasticsearch in a minute: one file, 64 MB of memory, nothing you can break.
 
 **For whom.** Developers and administrators who have Elasticsearch 7, 8 or 9, or Ryntar, and want to look at documents

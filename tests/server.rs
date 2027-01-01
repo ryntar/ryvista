@@ -118,6 +118,16 @@ async fn only_reading_requests_reach_the_database() {
             "console",
             json!({"method": "POST", "path": "/logs/_count", "body": {"query": {"match_all": {}}}}),
         ),
+        (
+            "spread",
+            json!({"scope": scope, "field": "ms", "from": 0, "to": 10, "interval": 1}),
+        ),
+        (
+            "places",
+            json!({"scope": scope, "field": "at", "metric": {"op": "count"},
+                   "part": {"top": 1, "left": 0, "bottom": 0, "right": 1, "zoom": 3}}),
+        ),
+        ("esql", json!({"query": "FROM logs | LIMIT 1"})),
         ("ids", scope.clone()),
         ("docs", json!({"index": "logs-*", "docs": [{"index": "a", "id": "1"}]})),
         ("close", json!({"pit": "x"})),
@@ -156,6 +166,7 @@ async fn only_reading_requests_reach_the_database() {
         "GET /_cluster/health",
         "GET /_resolve/index/*",
         "GET /logs-*/_field_caps",
+        "POST /_query",
         "POST /_search",
         "POST /logs-*/_pit",
         "POST /logs-*/_search",
@@ -808,4 +819,23 @@ async fn nothing_is_changed_where_it_was_not_switched_on() {
         let users = c.get(format!("{url}/api/db/db/manage/users")).send().await.unwrap();
         assert_eq!(users.status(), status);
     }
+}
+
+#[tokio::test]
+async fn on_a_server_only_those_who_signed_in_change_things() {
+    let db = Database::default();
+    let (url, c) = start(&db, &["--manage", "--open-to-all", "--listen", "0.0.0.0:0"])
+        .await
+        .unwrap();
+    let api = format!("{url}/api/db/db");
+    let info: Value = c.get(format!("{api}/info")).send().await.unwrap().json().await.unwrap();
+    assert_eq!((&info["state"], &info["manage"]), (&json!("ready"), &json!(false)));
+    let change = json!({"do": "delete_index", "index": "a"});
+    assert_eq!(
+        ask(&c, &format!("{api}/manage"), "", change).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let users = c.get(format!("{api}/manage/users")).send().await.unwrap();
+    assert_eq!(users.status(), StatusCode::FORBIDDEN);
+    assert!(!db.asked.lock().unwrap().iter().any(|(p, _)| p.starts_with("DELETE")));
 }

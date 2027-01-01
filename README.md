@@ -1,8 +1,8 @@
 # Ryvista
 
 A light view into Elasticsearch and [Ryntar](https://github.com/ryntar/ryntar): search your logs and documents, see them
-over time, follow new ones and put them on a dashboard, without running Kibana. One file of 3.5 MB, a few megabytes of
-memory, and it can only read.
+over time, put them on dashboards and maps, and be told when something is wrong, without running Kibana. One file of 4.5 MB, a few
+megabytes of memory, no internet and no server needed. It only reads, unless you allow it to change things.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/dark.jpg">
@@ -20,15 +20,22 @@ memory, and it can only read.
 
 * **Search** an index, a pattern, an alias or a data stream with the query language of Elasticsearch:
   `timeout`, `level:error AND status:>=500`, `"card expired"`. Names of fields and their values are suggested as you type.
-* **Filter** by a click on a value. Every field shows its most frequent values.
+* **Filter** by a click on a value. Every field shows its most frequent values, and of numbers the range, the average and how they
+  are spread.
+* **Sort** by any field, and put documents beside each other to see where they differ.
 * **See** the number of documents over time. Drag over the chart to look closer.
 * **Follow** new documents as they are written.
 * **Look around** a document: what was written right before and after it, whatever you searched for.
-* **Dashboards** of lines, bars, top values and numbers: counts, averages, sums, percentiles, different values. Ryvista
-  suggests the first panels from the fields of your index.
+* **Dashboards** of numbers, lines, bars, parts of the whole, heat maps, tables, maps, top values and text: counts, averages, sums,
+  percentiles, different values, also beside the time before. Fields to choose from stand above them, and a panel can look at
+  another index. Ryvista suggests the first panels from the fields of your index.
+* **Maps** of where documents are. The outlines of the countries are in the program; there are no streets.
+* **ES|QL**: questions in the language of the database, as a table and a chart.
+* **Alerts**: a message on your computer, in Telegram, by mail or to a web address when a number passes a limit.
 * **Save** what was found as CSV or JSON, up to 100,000 documents a file.
 * **Console** for requests of your own, as `GET logs-*/_search`. Only requests that read pass.
 * **Overview** of the indices, their size, and the health of the database.
+* **Manage** indices, data streams, how long data stays, backups, users and roles, where you switch it on.
 * **Share** what you see: a search or a whole dashboard is in the address of the page. Give it a name to find it again
   in your browser, or put it in the config file for everyone.
 * Light and dark, on a computer and on a phone, in the browser or in a window of its own.
@@ -38,8 +45,8 @@ It works with Elasticsearch 7.10 and later, 8 and 9, and with Ryntar. It has bee
 
 ## What it does not do
 
-Maps, alerts, reports, machine learning, security analytics, APM, and managing indices or users. Use Kibana for
-those. Ryvista has no code of Kibana, and the two can run beside each other.
+Streets on maps, reports as PDF, machine learning, security analytics, APM, graphs of the load of the nodes over time. Use Kibana
+for those. Ryvista has no code of Kibana, and the two can run beside each other.
 
 ## Build and start
 
@@ -68,6 +75,63 @@ browser. To give some to everyone, copy their addresses into the config file:
 name = "Errors of the last day"
 view = "https://logs.example.com/#db=logs&index=logs-*&q=level%3Aerror&time=1d"
 ```
+
+## Alerts
+
+Search for what should not happen, press "Alert", and choose the limit: the form shows what the number was before, and how often it
+would have rung. Ryvista asks the database itself, every 10 seconds to once a day, and tells you once when the limit is passed and once
+when it is over. After three checks that failed it tells you that nobody is watching.
+
+In the desktop program you set alerts up in the window. They are checked while it is open; on a Mac it stays open when you close its
+window, until you quit it. After a start an alert waits until you have signed in, if the database has users. Alerts and the
+tokens and passwords of where they go are kept in a file only you can read, and the page never gets a token back.
+
+On a server they stand in the config file, and the page only shows them:
+
+```toml
+[[alert]]
+name = "Many errors"
+database = "logs"                  # it needs a user in this file, or no users at all
+index = "logs-*"
+query = "level:error"
+more_than = 100                    # or less_than
+last = "5m"
+every = "1m"                       # this is the default
+send = ["team"]
+# measure = "p95", field = "took_ms" (count, avg, sum, min, max, unique, p50, p99); time_field = "@timestamp"
+
+[[send]]
+name = "team"
+kind = "telegram"                  # a bot of your own, from @BotFather
+chat = "-100123456"
+token_file = "/etc/ryvista/token"
+
+[[send]]
+name = "mail"
+kind = "mail"
+server = "smtp.example.com"
+port = 465
+security = "tls"                   # or "starttls", "none"
+user = "alerts@example.com"
+password_file = "/etc/ryvista/mail"
+from = "alerts@example.com"
+to = "ann@example.com, ben@example.com"
+
+[[send]]
+name = "chat"
+kind = "web"                       # Slack, Mattermost, Discord, or anything that takes JSON
+url_file = "/etc/ryvista/hook"
+```
+
+## Changing things in the database
+
+This is switched off until you switch it on for a database: in the desktop program when you add or change it, elsewhere with
+`manage = true` in its entry or with `--manage`. On a server only people who signed in to the database themselves can use it, nobody
+through `open_to_all` or the user of the config file. Then there is a page "Manage": make, close and delete indices, give them other names, decide
+how long data stays, back up and bring back, and manage users and roles. The account of the database decides what is really allowed.
+
+Each change is for one thing with its whole name, never for a pattern. What cannot be undone asks you to type the name first. A backup
+comes back under new names, beside what is there.
 
 ## In a window of its own
 
@@ -127,7 +191,7 @@ Ryvista refuses to show a database that needs no sign-in to everyone who reaches
 ## What it cannot break
 
 * The page talks to a short API of Ryvista, never to the database itself. Ryvista writes the requests to the database, and
-  all of them only read.
+  all of them only read, except those of the page "Manage" where you switched it on.
 * The console is the one place where people write requests themselves. It has a list of what may be asked, all of it
   reading; everything else is refused before it reaches the database. What people may see is still up to their account there.
 * Every search has limits: 20 seconds in the database, 500 documents and 32 MB an answer, 64 requests at a time. A request
@@ -141,8 +205,8 @@ On a Mac mini (M-series, 16 GB), 2027-01-01, with 100,000 log documents:
 
 | | |
 |---|---|
-| The program | 3.5 MB on macOS, 3.6 MB on Linux |
-| The Docker image | 6 MB |
+| The program | 4.5 MB on macOS and on Linux |
+| The Docker image | 7.7 MB |
 | From start to the first page | 13 ms (the very first start 0.4 s) |
 | Memory in a container, nobody there | 1 MB |
 | Memory in a container, 20 people searching and opening dashboards without a pause | at most 7.4 MB with Elasticsearch 9.5.7 and with Ryntar 1.5.2 |
@@ -159,7 +223,7 @@ pause (the fields, the chart, the newest 500 documents, the top values of a fiel
 | Memory, nobody there | 1 MB | 1.3 GB |
 | Memory, 20 people | 5 MB | 1.4 GB |
 | Opening a search, median | 183 and 199 ms | 354 and 374 ms |
-| Image, as `docker images` shows it | 6 MB | 2.5 GB |
+| Image, as `docker images` shows it | 7.7 MB | 2.5 GB |
 
 Kibana had a limit of 2 GB and its default settings, without sign-in. It does far more than Ryvista, and this is the price of it;
 with less memory allowed it may use less. Other programs were running on the machine, so look at the ratio more than at

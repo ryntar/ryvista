@@ -335,12 +335,6 @@ impl Action {
     }
 
     pub async fn run(&self, db: &Db, auth: Option<&axum::http::HeaderValue>) -> Result<Value, Error> {
-        if !db.manage {
-            return Err(Error::new(
-                StatusCode::FORBIDDEN,
-                "Changes are switched off for this database",
-            ));
-        }
         let (method, path, mut body) = self.request()?;
         if let Some(at) = self.taken()? {
             match db.read(auth, Method::GET, &at, None).await {
