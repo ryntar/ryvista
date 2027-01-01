@@ -165,6 +165,12 @@ impl Formula {
         Ok(Self { term, parts })
     }
 
+    /// The fields that are measured in it.
+    pub fn fields(&self) -> Result<Vec<String>, String> {
+        let all = self.parts.iter().filter_map(|p| p.of.as_ref()).map(Metric::fields);
+        Ok(all.collect::<Result<Vec<_>, _>>()?.concat())
+    }
+
     /// What the database is asked, each with its name.
     pub fn aggs(&self, name: &str, made: &[Computed]) -> Result<Vec<(String, Value)>, String> {
         let mut out = Vec::new();

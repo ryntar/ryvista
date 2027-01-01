@@ -4,7 +4,7 @@ import type { Change } from './ask.tsx'
 import { withComputed } from './computed.ts'
 import { readFields, type Field } from './fields.ts'
 import { FieldSelect, FormulaInput } from './panelform.tsx'
-import { measurable, metricOf, opOf, OPS, short, stacks, type Op, SERIES } from './panels.ts'
+import { measurable, metricOf, opName, opOf, OPS, short, stacks, type Op, SERIES } from './panels.ts'
 import { SeriesChart } from './series.tsx'
 import { TargetForm, wayOf } from './targets.tsx'
 import { fill, moment, stepName } from './time.ts'
@@ -54,7 +54,7 @@ export function Alerts({ list, onChange, change }: { list: AlertList; onChange: 
 
 const measured = (a: Alert) => {
   const { op, field } = opOf(a.metric)
-  return op === 'count' ? 'documents' : op === 'formula' ? `as ${field}` : `${OPS.find(([o]) => o === op)![1].toLowerCase()} of ${field}`
+  return op === 'count' ? 'documents' : op === 'formula' ? `as ${field}` : `${opName(op).toLowerCase()} of ${field}`
 }
 
 function One({ alert: a, status: s, changeable, onEdit, onTurn, onRemove, onOpen }: Alerted & { changeable: boolean; onEdit: () => void; onTurn: () => void; onRemove: () => void; onOpen: (group?: string) => void }) {
@@ -67,6 +67,7 @@ function One({ alert: a, status: s, changeable, onEdit, onTurn, onRemove, onOpen
         <button class="quiet" onClick={() => onOpen()}>Show the documents</button>
         {changeable && <><button class="quiet" onClick={onTurn}>{a.on ? 'Switch off' : 'Switch on'}</button><button class="quiet" onClick={onEdit}>Edit</button></>}</div>
       <p class="soft">{a.above ? 'More' : 'Less'} than <b>{short(a.limit)}</b> {measured(a)} in the last {stepName(a.last_ms)}{a.by && <>, for any <b>{a.by}</b></>}, {a.index} in {a.db}{a.query && <>, <code>{a.query}</code></>}{a.filters.map(f => `, ${words(f)[0]}${f.field}${words(f)[1]}`)}. Checked every {stepName(a.every_ms)}{a.send.length > 0 && `, tells ${a.send.join(', ')}`}.</p>
+      {a.on && s.warning && <p class="warn-text">It cannot ring: {s.warning}.</p>}
       {a.on && !s.error && s.groups.length > 0 && <ul class="groups small">{s.groups.map(g => <li key={g.name}><button class="link" title="Show its documents" onClick={() => onOpen(g.name)}>{g.name || '(empty)'}</button> <b>{short(g.value)}</b> <span class="soft">since {on(g.since)}</span></li>)}</ul>}
       {a.on && (s.error ? <p class="error">{s.error}</p> : s.checked > 0 && <p><b>{s.value === null ? 'Nothing to measure' : a.by ? `${a.above ? 'At most' : 'At least'} ${short(s.value)}` : short(s.value)}</b> <span class="soft">at {on(s.checked)}, {name.toLowerCase()} since {on(s.since)}</span></p>)}
       <p class="row small">{s.log.length > 0 && <button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>What happened</button>}<span class="space" />{open && changeable && <button class="link danger" onClick={onRemove}>Remove this alert</button>}</p>
@@ -98,9 +99,9 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
     <dialog ref={dialog} onClose={p.onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
       <form class="panel-form" onSubmit={send}>
         <h1>{p.old === undefined ? 'Tell me when' : 'Edit the alert'}</h1>
-        <label>this <select value={op} onChange={e => measure(e.currentTarget.value as Op, field)}>{OPS.map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
+        <label>this <select value={op} onChange={e => measure(e.currentTarget.value as Op, field)}>{[...OPS, ...(OPS.some(([o]) => o === op) ? [] : [[op, opName(op)] as const])].map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
         {op === 'formula' ? <FormulaInput value={field} onValue={f => measure(op, f)} /> : op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, op)} value={field} none="Choose a field" onField={f => measure(op, f)} /></label>}
-        <label>for <FieldSelect fields={fields.filter(f => f.exact && f.type !== 'date')} value={fields.find(f => f.exact === a.by)?.name ?? a.by ?? ''} none="everything together" onField={f => setA(({ by: _, ...old }) => (f ? { ...old, by: fields.find(x => x.name === f)?.exact ?? f } : old))} />{a.by && <span class="soft small">Each value is measured for itself, and the message says which one it is.{!a.above && ' One that had documents today and has none now counts as 0.'}</span>}</label>
+        <label>for <FieldSelect fields={fields.filter(f => f.exact && f.type !== 'date')} value={fields.find(f => f.exact === a.by)?.name ?? a.by ?? ''} none="everything together" onField={f => setA(({ by: _, ...old }) => (f ? { ...old, by: fields.find(x => x.name === f)?.exact ?? f } : old))} />{a.by && <span class="soft small">Each value is measured for itself, and the message says which one it is.{!a.above && ' One that had documents today and has none now counts as 0, until it has some again.'}</span>}</label>
         <div class="row two">
           <select aria-label="More or less"  value={a.above ? 'more' : 'less'} onChange={e => set({ above: e.currentTarget.value === 'more' })}><option value="more">more than</option><option value="less">less than</option></select>
           <input type="number" step="any" required aria-label="The limit" value={Number.isNaN(a.limit) ? '' : a.limit} onInput={e => set({ limit: e.currentTarget.value === '' ? NaN : Number(e.currentTarget.value) })} />

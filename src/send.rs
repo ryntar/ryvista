@@ -2,7 +2,8 @@
 use std::{sync::LazyLock, time::Duration};
 
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox,
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    message::{Mailbox, header::ContentType},
     transport::smtp::authentication::Credentials,
 };
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     alerts::{Notice, named},
     db::why,
+    lines::moment,
 };
 
 const TELEGRAM: &str = "https://api.telegram.org";
@@ -178,22 +180,73 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("a client")
 });
 
+/// The longest messages Telegram and Discord take, with some room, as they count: a picture in the text is two letters.
+const LETTERS: usize = 4_000;
+const DISCORD: usize = 1_900;
+
+/// Title, text and link within so many letters. The text gives way.
+fn fitted(title: &str, text: &str, link: &str, most: usize) -> String {
+    let long = |t: &str| t.encode_utf16().count();
+    let cut = |t: &str, most: usize| {
+        if long(t) <= most {
+            return t.to_string();
+        }
+        let (mut out, mut n) = (String::new(), 1);
+        for c in t.chars() {
+            n += c.len_utf16();
+            if n > most {
+                break;
+            }
+            out.push(c);
+        }
+        out + "…"
+    };
+    let link = if long(link) > most / 2 { "" } else { link };
+    let text = cut(&format!("{title}\n{text}"), most - long(link));
+    text + link
+}
+
+/// Words out of documents call nobody, and lead nowhere under another name: `@everyone`, `[text](address)`.
+fn harmless(text: &str) -> String {
+    let (mut out, mut before) = (String::with_capacity(text.len()), ' ');
+    for c in text.chars() {
+        if before == ']' && c == '(' {
+            out.push('\u{200b}');
+        }
+        out.push(c);
+        // (the address of a mailbox is none of these)
+        if c == '@' && !before.is_alphanumeric() {
+            out.push('\u{200b}');
+        }
+        before = c;
+    }
+    out
+}
+
+/// What goes to a web address. Slack and Mattermost read `text`, Discord reads `content`.
+fn web(n: &Notice, link: &str) -> Value {
+    let (title, text) = (harmless(&n.title), harmless(&n.text));
+    let escaped = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    json!({
+        "text": fitted(&escaped(&title), &escaped(&text), &escaped(link), LETTERS),
+        "content": fitted(&title, &text, link, DISCORD),
+        "allowed_mentions": {"parse": []},
+        "title": n.title, "message": n.text, "link": n.link, "at": moment(n.at),
+    })
+}
+
 /// Errors never have a token or an address with one in them.
 pub async fn send(target: &Target, n: &Notice) -> Result<(), String> {
     let link = n.link.as_ref().map(|l| format!("\n{l}")).unwrap_or_default();
-    let text = format!("{}\n{}{link}", n.title, n.text);
     match &target.way {
         Way::Telegram { token, chat, server } => {
             let server = if server.is_empty() { TELEGRAM } else { server };
             let url = format!("{}/bot{token}/sendMessage", server.trim_end_matches('/'));
+            let text = fitted(&n.title, &n.text, &link, LETTERS);
             let body = json!({"chat_id": chat.trim(), "text": text, "link_preview_options": {"is_disabled": true}});
             post(&url, &body).await
         }
-        // (Slack, Mattermost and others read `text`, Discord reads `content`)
-        Way::Web { url } => {
-            let body = json!({"text": text, "content": text, "title": n.title, "message": n.text, "link": n.link});
-            post(url, &body).await
-        }
+        Way::Web { url } => post(url, &web(n, &link)).await,
         Way::Mail {
             server,
             port,
@@ -203,7 +256,8 @@ pub async fn send(target: &Target, n: &Notice) -> Result<(), String> {
             from,
             to,
         } => {
-            let mut mail = Message::builder().from(mailbox(from)?).subject(&n.title);
+            let mail = Message::builder().header(ContentType::TEXT_PLAIN).message_id(None);
+            let mut mail = mail.from(mailbox(from)?).subject(&n.title);
             for to in mailboxes(to)? {
                 mail = mail.to(to);
             }
@@ -280,6 +334,44 @@ mod tests {
         let mut new = target(elsewhere);
         new.keep(&mail);
         assert!(matches!(&new.way, Way::Mail { password, .. } if password.is_empty()));
+    }
+
+    #[test]
+    fn documents_do_not_speak_to_everyone() {
+        let n = Notice::new(
+            "a & b".into(),
+            "<!channel> @everyone @here ann@x.example [log in](http://evil.example) <http://evil.example|ok>".into(),
+        );
+        let v = web(&n, "\nhttps://a.example/#q=1&b=2");
+        let (text, content) = (v["text"].as_str().unwrap(), v["content"].as_str().unwrap());
+        for t in [text, content] {
+            assert!(
+                !t.contains("@everyone") && !t.contains("@here") && !t.contains("](") && t.contains("ann@x.example"),
+                "{t}"
+            );
+        }
+        assert!(
+            text.starts_with("a &amp; b\n&lt;!channel&gt;") && !text.contains('<'),
+            "{text}"
+        );
+        assert!(content.ends_with("\nhttps://a.example/#q=1&b=2"), "{content}");
+        assert_eq!(v["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(v["message"], n.text);
+    }
+
+    #[test]
+    fn long_messages_are_cut_and_keep_their_link() {
+        let n = Notice::new("t".into(), "😀".repeat(5000));
+        let v = web(&n, "\nhttps://a.example/");
+        for (name, most) in [("text", LETTERS), ("content", DISCORD)] {
+            let t = v[name].as_str().unwrap();
+            let long = t.encode_utf16().count();
+            assert!(
+                long <= most && long > most - 5 && t.ends_with("…\nhttps://a.example/"),
+                "{long}"
+            );
+        }
+        assert_eq!(fitted("a", "b", &"x".repeat(4000), LETTERS), "a\nb");
     }
 
     #[test]

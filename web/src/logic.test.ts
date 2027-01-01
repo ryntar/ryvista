@@ -9,7 +9,7 @@ import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
 import { drawn, indexOf, ordered } from './esql.ts'
 import { decodeComputed, encodeComputed, used, withComputed } from './computed.ts'
-import { changed, colours, decodePanel, EMPTY, encodePanel, missing, short, ticks, tidy, type Panel } from './panels.ts'
+import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, opOf, short, ticks, tidy, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
 import { fieldsLike, quoted, wantedAt } from './suggest.ts'
 import { bounds, decodeRange, encodeRange, endOf, fill, nearest, step, stepName } from './time.ts'
@@ -355,4 +355,10 @@ test('one field with different types of one family', () => {
 test('a value for a filter is never more than JSON can say', () => {
   const field = (type: string): Field => ({ name: 'a', type, exact: 'a', nanos: false })
   assert.deepEqual([valueOf(field('long'), { key: 2n ** 60n }), valueOf(field('boolean'), { key: 1, key_as_string: 'true' }), valueOf(field('long'), { key: 5 }), valueOf(undefined, {})], ['1152921504606846976', true, 5, ''])
+})
+
+test('every percentile has a name', () => {
+  assert.deepEqual([50, 90, 99.9].map(percent => measureName(opOf({ op: 'percentile', field: 'ms', percent }))), ['Median of ms', '90th percentile of ms', '99.9th percentile of ms'])
+  assert.deepEqual([metricOf({ op: 'p90' as 'p95', field: 'ms' }), metricOf({ op: 'avg', field: 'ms' })], [{ op: 'percentile', field: 'ms', percent: 90 }, { op: 'avg', field: 'ms' }])
+  assert.equal(opName('unheard'), 'unheard')
 })

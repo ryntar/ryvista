@@ -27,8 +27,10 @@ struct Database {
     given_up: Option<mpsc::UnboundedSender<()>>,
     /// What was written, by its name.
     kept: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
-    /// So many requests to write are refused.
+    /// So many requests to write, or messages, are refused.
     busy: Arc<Mutex<u32>>,
+    /// How many documents are found in `counted`.
+    count: Arc<Mutex<u32>>,
 }
 
 /// Takes documents as a database does: none twice, no number that is a word, and sometimes nothing at all.
@@ -103,6 +105,16 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
         "/broken/_refresh" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         p if p.ends_with("/_bulk") => bulk(&db, &body),
         p if m == Method::GET && p.ends_with("/_mapping") => StatusCode::NOT_FOUND.into_response(),
+        "/counted/_search" => {
+            axum::Json(json!({"hits": {"total": {"value": *db.count.lock().unwrap()}}})).into_response()
+        }
+        "/silent/_search" => std::future::pending().await,
+        "/nothing-*/_field_caps" => axum::Json(json!({"indices": [], "fields": {}})).into_response(),
+        "/counted/_field_caps" => axum::Json(json!({"indices": ["counted"], "fields": {"t": {}}})).into_response(),
+        "/late" if *db.busy.lock().unwrap() > 0 => {
+            *db.busy.lock().unwrap() -= 1;
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
         "/ringing/_search" => axum::Json(json!({"hits": {"total": {"value": 132}}})).into_response(),
         p if p.ends_with("/_pit") && m == Method::POST => axum::Json(json!({"id": "pit-1"})).into_response(),
         _ => axum::Json(json!({"hits": {"hits": []}})).into_response(),
@@ -952,6 +964,10 @@ async fn alerts_ring_and_tell_everyone() {
         .unwrap()
         .unwrap();
     assert!(
+        mail.contains("Content-Type: text/plain; charset=utf-8") && mail.contains("Message-ID: <"),
+        "{mail}"
+    );
+    assert!(
         mail.contains("Subject: Errors") && mail.contains(text) && mail.contains("RCPT TO:<c@d.example>"),
         "{mail}"
     );
@@ -1008,6 +1024,105 @@ async fn alerts_ring_and_tell_everyone() {
     assert_eq!(post("alerts/remove", json!({"name": "Errors"})).await.0, StatusCode::OK);
     assert_eq!(list().await["alerts"].as_array().unwrap().len(), 1);
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Alerts of a config file, all in one database, and a web address that hears of them.
+async fn watched(db: &Database, alerts: &str) -> (String, Client) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", l.local_addr().unwrap());
+    let router = Router::new().fallback(database).with_state(db.clone());
+    tokio::spawn(async move { axum::serve(l, router).await });
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!("ryvista-watched-{}-{n}.toml", std::process::id()));
+    let text = format!(
+        "[[database]]\nname = 'db'\nurl = '{to}'\n[[send]]\nname = 'late'\nkind = 'web'\nurl = '{to}/late'\n{alerts}"
+    );
+    std::fs::write(&file, text).unwrap();
+    let args = ["--config".to_string(), file.to_str().unwrap().to_string()];
+    let Args::Run(config) = parse(args).unwrap() else {
+        unreachable!()
+    };
+    std::fs::remove_file(file).unwrap();
+    let app = Arc::new(ryvista::app(&config).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
+    (url, Client::builder().no_proxy().build().unwrap())
+}
+
+#[tokio::test]
+async fn a_late_message_is_not_lost_and_comes_in_its_order() {
+    let db = Database::default();
+    *db.busy.lock().unwrap() = 1;
+    *db.count.lock().unwrap() = 9;
+    let alert = "[[alert]]\nname = 'Many'\ndatabase = 'db'\nindex = 'counted'\nmore_than = 5\nlast = '1m'\nevery = '10s'\nsend = ['late']\n";
+    let (_, _) = watched(&db, alert).await;
+    let told = async |n: usize| {
+        for _ in 0..300 {
+            let all = db.asked.lock().unwrap().clone();
+            let all: Vec<Value> = (all.iter())
+                .filter(|(p, _)| p == "POST /late")
+                .map(|(_, b)| serde_json::from_str(b).unwrap())
+                .collect();
+            if all.len() == n {
+                return all[n - 1].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("there was no message {n}");
+    };
+    // the first time nobody takes it, and after five seconds it comes again
+    assert_eq!(told(1).await["title"], "Many");
+    *db.count.lock().unwrap() = 1;
+    assert_eq!(told(2).await["title"], "Many");
+    assert_eq!(told(3).await["title"], "Over: Many");
+}
+
+#[tokio::test]
+async fn a_silent_database_holds_up_only_its_own_alerts() {
+    let (db, still) = (Database::default(), Database::default());
+    *db.count.lock().unwrap() = 1;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = format!("http://{}", l.local_addr().unwrap());
+    let router = Router::new().fallback(database).with_state(still.clone());
+    tokio::spawn(async move { axum::serve(l, router).await });
+    let mut all = format!("[[database]]\nname = 'still'\nurl = '{other}'\n");
+    for (i, (base, index)) in [("still", "silent"); 10]
+        .into_iter()
+        .chain([("db", "counted"), ("db", "nothing-*")])
+        .enumerate()
+    {
+        all += &format!(
+            "[[alert]]\nname = 'a{i}'\ndatabase = '{base}'\nindex = '{index}'\ntime_field = 't'\nless_than = 0\nlast = '1m'\nevery = '10s'\n"
+        );
+    }
+    let (url, c) = watched(&db, &all).await;
+    let mut seen = Value::Null;
+    for _ in 0..100 {
+        seen = c
+            .get(format!("{url}/api/alerts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if seen["alerts"][10]["status"]["state"] == "quiet" && seen["alerts"][11]["status"]["state"] == "quiet" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = |i: usize| &seen["alerts"][i]["status"];
+    assert_eq!(
+        (&status(0)["state"], &status(10)["state"]),
+        (&json!("new"), &json!("quiet"))
+    );
+    // and what does not exist is told
+    assert_eq!(
+        (&status(10)["warning"], &status(11)["warning"]),
+        (&json!(""), &json!("there is no index nothing-* now"))
+    );
 }
 
 #[tokio::test]

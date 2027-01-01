@@ -4,7 +4,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,12 +18,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::Notify, task::JoinSet};
+use tokio::sync::{Notify, Semaphore};
 
 use crate::{
     computed::Computed,
     db::Error,
-    keep,
+    keep, post,
     query::{self, Chart, Filter, Metric, Scope},
     send::{self, Target},
     server::{App, Body},
@@ -28,8 +31,13 @@ use crate::{
 
 const SECOND: i64 = 1_000;
 const DAY: i64 = 86_400 * SECOND;
-/// So many are checked at the same time.
+/// So many are checked at the same time in one database.
 const AT_ONCE: usize = 8;
+/// How often it is looked whether the index and its fields are there: when they are, and when something was missing.
+const LOOKED: [Duration; 2] = [Duration::from_secs(3600), Duration::from_secs(60)];
+/// The longest name of a value, and the longest error, in a message.
+const NAME: usize = 80;
+const ERROR: usize = 300;
 /// After so many checks in a row that failed, people are told that nobody is watching any longer.
 const FAILED: u32 = 3;
 const LOG: usize = 50;
@@ -132,7 +140,7 @@ impl Alert {
         match value {
             Some(1.0) if matches!(self.metric, Metric::Count {}) => format!("1 document in the last {last}"),
             Some(v) => format!("{} {what} in the last {last}", plain(v)),
-            None => format!("no {what} in the last {last}"),
+            None => format!("nothing to measure in the last {last}"),
         }
     }
 }
@@ -166,8 +174,11 @@ enum State_ {
 /// What a check found.
 enum Found {
     One(Option<f64>),
-    /// A number for each value of a field.
-    Each(Vec<(String, Option<f64>)>),
+    /// A number for each value of a field. `all`: there are no others.
+    Each {
+        found: Vec<(String, Option<f64>)>,
+        all: bool,
+    },
 }
 
 /// A value of the field that is over the limit.
@@ -188,6 +199,8 @@ struct Status {
     /// Why it could not be checked.
     error: String,
     log: VecDeque<Entry>,
+    /// What is wrong with the alert itself: it would be quiet for ever.
+    warning: String,
     /// The values that are over the limit, the worst first.
     groups: Vec<Group>,
     /// Checks that failed in a row.
@@ -196,6 +209,12 @@ struct Status {
     /// Whether people were told last that it rings.
     #[serde(skip)]
     told: bool,
+    /// It rings, and there is nothing to measure any longer.
+    #[serde(skip)]
+    empty: bool,
+    /// When it was looked the last time whether the index and its fields are there.
+    #[serde(skip)]
+    looked: Option<Instant>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -223,6 +242,7 @@ impl Status {
             Ok(v) => v,
             Err(e) => {
                 self.failed += 1;
+                let e = short(&e, ERROR);
                 let news = self.failed == FAILED;
                 if self.failed == 1 || self.error != e {
                     self.note(format!("Not checked: {e}"));
@@ -234,9 +254,26 @@ impl Status {
         };
         let (value, over) = match found {
             Found::One(v) => (v, None),
-            Found::Each(all) => {
+            Found::Each { found, all: whole } => {
                 let worse = |x: f64, y: f64| if a.above { y.total_cmp(&x) } else { x.total_cmp(&y) };
-                let mut all: Vec<_> = all.into_iter().filter_map(|(n, v)| Some((n, v?))).collect();
+                let (mut all, mut silent): (Vec<_>, Vec<_>) = (vec![], vec![]);
+                for (name, v) in found {
+                    match v {
+                        Some(v) => all.push((name, v)),
+                        None => silent.push(name),
+                    }
+                }
+                // (what was too little and is not there at all now has not become more)
+                let still = |g: &&Group| {
+                    !a.above && (silent.contains(&g.name) || whole && all.iter().all(|(n, _)| *n != g.name))
+                };
+                let counted = matches!(a.metric, Metric::Count {});
+                let still: Vec<_> = self.groups.iter().filter(still).collect();
+                let still = still
+                    .into_iter()
+                    .map(|g| (g.name.clone(), if counted { 0.0 } else { g.value }));
+                let still: Vec<_> = still.take(query::GROUPS).collect();
+                all.extend(still);
                 all.sort_by(|x, y| worse(x.1, y.1));
                 let value = all.first().map(|g| g.1);
                 all.retain(|g| a.over(Some(g.1)));
@@ -254,6 +291,22 @@ impl Status {
         let was_silent = self.failed >= FAILED;
         (self.failed, self.value) = (0, value);
         self.error.clear();
+        if self.told && over.is_none() && value.is_none() {
+            // (less than the limit is also nothing at all; but it is something else, and people should know)
+            let news = !self.empty;
+            self.told = !a.above;
+            self.empty = self.told;
+            self.turn(if self.told { State_::Ringing } else { State_::Quiet });
+            let text = format!("{said}. Before, it was {}", a.limit());
+            if news {
+                self.note(text.clone());
+                return Some(Notice::new(format!("Nothing to measure: {}", a.name), text));
+            }
+            return was_silent.then(|| Notice::new(format!("Checked again: {}", a.name), text));
+        }
+        if std::mem::take(&mut self.empty) {
+            self.note(format!("There is something to measure again: {said}"));
+        }
         let rings = a.over(value);
         let (mut new, mut gone) = (vec![], vec![]);
         if let Some(over) = over {
@@ -280,7 +333,7 @@ impl Status {
                 text.push(format!("{}, {}", listed(a, &new), a.limit()));
             }
             if !gone.is_empty() {
-                text.push(format!("no longer {}: {}", a.limit(), some(gone)));
+                text.push(format!("no longer {}: {}", a.limit(), some(gone, NAME)));
             }
             let title = if new.is_empty() {
                 format!("Partly over: {}", a.name)
@@ -299,7 +352,7 @@ impl Status {
                 let text = if gone.is_empty() {
                     format!("{said}, no longer {limit}")
                 } else {
-                    format!("no longer {limit}: {}", some(gone))
+                    format!("no longer {limit}: {}", some(gone, NAME))
                 };
                 (format!("Over: {}", a.name), text)
             };
@@ -310,12 +363,21 @@ impl Status {
     }
 }
 
+/// A text on one line, and not too long for a message.
+fn short(text: &str, most: usize) -> String {
+    let plain = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    if text.chars().count() <= most {
+        return plain.collect();
+    }
+    plain.take(most - 1).chain(['…']).collect()
+}
+
 /// Names, and not too many of them for a message.
-fn some(mut names: Vec<String>) -> String {
+fn some(mut names: Vec<String>, long: usize) -> String {
     const MOST: usize = 10;
     let more = names.len().saturating_sub(MOST);
     names.truncate(MOST);
-    let text = names.join(", ");
+    let text = names.iter().map(|n| short(n, long)).collect::<Vec<_>>().join(", ");
     if more > 0 {
         format!("{text} and {more} more")
     } else {
@@ -326,10 +388,14 @@ fn some(mut names: Vec<String>) -> String {
 /// "pay: 132 documents in the last 5 minutes, web: 120"
 fn listed(a: &Alert, groups: &[(String, f64)]) -> String {
     let one = |(i, (name, v)): (usize, &(String, f64))| {
-        let name = if name.is_empty() { "(empty)" } else { name };
+        let name = if name.is_empty() {
+            "(empty)".into()
+        } else {
+            short(name, NAME)
+        };
         format!("{name}: {}", if i == 0 { a.said(Some(*v)) } else { plain(*v) })
     };
-    some(groups.iter().enumerate().map(one).collect())
+    some(groups.iter().enumerate().map(one).collect(), NAME + 120)
 }
 
 /// What people are told.
@@ -337,6 +403,7 @@ fn listed(a: &Alert, groups: &[(String, f64)]) -> String {
 pub struct Notice {
     pub title: String,
     pub text: String,
+    pub at: i64,
     /// The page that shows it, when it has an address others can open.
     pub link: Option<String>,
 }
@@ -346,7 +413,27 @@ impl Notice {
         Self {
             title,
             text,
+            at: now(),
             link: None,
+        }
+    }
+}
+
+/// An alert while it is watched.
+struct Watch {
+    next: Instant,
+    /// The number of the check that is running. 0: none is.
+    turn: u64,
+    status: Status,
+}
+
+impl Watch {
+    /// To be checked at once.
+    fn new(status: Status) -> Self {
+        Self {
+            next: Instant::now(),
+            turn: 0,
+            status,
         }
     }
 }
@@ -360,7 +447,10 @@ pub struct Alerts {
     /// The address of the page, for a link in a message.
     pub url: Option<String>,
     kept: Mutex<Kept>,
-    now: Mutex<HashMap<String, (Instant, Status)>>,
+    now: Mutex<HashMap<String, Watch>>,
+    turns: AtomicU64,
+    /// Messages that did not arrive yet.
+    pub letters: post::Letters,
     changed: Notify,
     /// Shows a message of the system.
     pub tell: Option<Tell>,
@@ -419,18 +509,36 @@ impl Alerts {
         let kept = self.kept.lock().unwrap();
         let mut now = self.now.lock().unwrap();
         for a in kept.alerts.iter().filter(|a| a.db == db) {
-            if let Some((next, status)) = now.get_mut(&a.name)
-                && status.failed > 0
+            if let Some(w) = now.get_mut(&a.name)
+                && w.status.failed > 0
             {
-                *next = Instant::now();
+                w.next = Instant::now();
             }
         }
         drop((now, kept));
         self.changed.notify_one();
     }
 
-    /// The alerts that are to be checked now, and how long it is until the next one.
-    fn due(&self) -> (Vec<Alert>, Duration) {
+    pub fn target(&self, name: &str) -> Option<Target> {
+        self.kept
+            .lock()
+            .unwrap()
+            .targets
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+    }
+
+    /// Writes down what happened to an alert.
+    pub fn note(&self, alert: &str, text: String) {
+        if let Some(w) = self.now.lock().unwrap().get_mut(alert) {
+            w.status.note(text);
+        }
+    }
+
+    /// The alerts that are to be checked now, with a number for each check, and how long it is until the next one. One that
+    /// is still being checked is not among them.
+    fn due(&self) -> (Vec<(Alert, u64)>, Duration) {
         let all: Vec<Alert> = self
             .kept
             .lock()
@@ -445,47 +553,97 @@ impl Alerts {
         let mut due = Vec::new();
         let mut wait = Duration::from_secs(3600);
         for a in all {
-            let (next, _) = now.entry(a.name.clone()).or_insert_with(|| (t, Status::default()));
-            let every = Duration::from_millis(a.every_ms as u64);
-            if *next <= t {
-                // (a computer that slept does not catch up on what it missed)
-                *next = t + every;
-                due.push(a);
+            let w = now
+                .entry(a.name.clone())
+                .or_insert_with(|| Watch::new(Status::default()));
+            if w.turn != 0 {
+                continue;
             }
-            wait = wait.min(next.saturating_duration_since(t));
+            let every = Duration::from_millis(a.every_ms as u64);
+            if w.next <= t {
+                // (a computer that slept does not catch up on what it missed)
+                w.next = t + every;
+                w.turn = self.turns.fetch_add(1, Ordering::Relaxed) + 1;
+                due.push((a, w.turn));
+            } else {
+                wait = wait.min(w.next - t);
+            }
         }
         (due, wait)
     }
 }
 
 pub async fn run(app: Arc<App>) {
+    // (a database that does not answer holds up only its own alerts)
+    let mut places = HashMap::<String, Arc<Semaphore>>::new();
     loop {
         let (due, wait) = app.alerts.due();
-        for some in due.chunks(AT_ONCE) {
-            let mut all = JoinSet::new();
-            for a in some {
-                all.spawn(one(app.clone(), a.clone()));
-            }
-            all.join_all().await;
+        for (a, turn) in due {
+            let place = places.entry(a.db.clone());
+            let place = place.or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE))).clone();
+            let run = Turn(app.clone(), a.name.clone(), turn);
+            tokio::spawn(async move {
+                let _place = place.acquire().await;
+                one(&run.0, &a, turn).await;
+            });
         }
         tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = app.alerts.changed.notified() => {} }
     }
 }
 
-async fn one(app: Arc<App>, a: Alert) {
-    let found = value(&app, &a).await;
+/// A check that is running. When it ends, however it does, the alert can be checked again.
+struct Turn(Arc<App>, String, u64);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let Turn(app, name, turn) = self;
+        if let Ok(mut now) = app.alerts.now.lock()
+            && let Some(w) = now.get_mut(name)
+            && w.turn == *turn
+        {
+            w.turn = 0;
+        }
+        app.alerts.changed.notify_one();
+    }
+}
+
+async fn one(app: &Arc<App>, a: &Alert, turn: u64) {
+    let found = value(app, a).await;
+    let looked = {
+        let now = app.alerts.now.lock().unwrap();
+        let Some(w) = now.get(&a.name).filter(|w| w.turn == turn) else {
+            return;
+        };
+        let every = LOOKED[usize::from(!w.status.warning.is_empty())];
+        w.status.looked.is_some_and(|at| at.elapsed() < every)
+    };
+    // (what does not exist has no documents, and that looks as if all was well)
+    let warning = match &found {
+        Ok(_) if !looked => wrong(app, a).await,
+        _ => None,
+    };
     // (it may have been changed or removed in the meantime)
     let targets = {
         let kept = app.alerts.kept.lock().unwrap();
-        if !kept.alerts.contains(&a) {
+        if !kept.alerts.contains(a) {
             return;
         }
         let wanted = kept.targets.iter().filter(|t| a.send.contains(&t.name));
-        wanted.cloned().collect::<Vec<_>>()
+        wanted.map(|t| t.name.clone()).collect::<Vec<_>>()
     };
     let notice = match app.alerts.now.lock().unwrap().get_mut(&a.name) {
-        Some((_, status)) => status.take(&a, found),
-        None => None,
+        Some(w) if w.turn == turn => {
+            if let Some(warning) = warning {
+                w.status.looked = Some(Instant::now());
+                if w.status.warning != warning && !warning.is_empty() {
+                    w.status.note(warning.clone());
+                    eprintln!("ryvista: the alert {:?}: {warning}", a.name);
+                }
+                w.status.warning = warning;
+            }
+            w.status.take(a, found)
+        }
+        _ => None,
     };
     let Some(mut notice) = notice else { return };
     notice.link = (app.alerts.url.as_ref())
@@ -495,21 +653,32 @@ async fn one(app: Arc<App>, a: Alert) {
         tell(&notice);
     }
     for target in targets {
-        let (app, name, notice) = (app.clone(), a.name.clone(), notice.clone());
-        tokio::spawn(async move {
-            let mut last = String::new();
-            for wait in [0, 5, 30, 120] {
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                match send::send(&target, &notice).await {
-                    Ok(()) => return,
-                    Err(e) => last = e,
-                }
-            }
-            if let Some((_, s)) = app.alerts.now.lock().unwrap().get_mut(&name) {
-                s.note(format!("{} was not told: {last}", target.name));
-            }
-        });
+        post::tell(app, &target, &a.name, &notice);
     }
+}
+
+/// What of an alert is not there: its index, or fields it needs. Empty: all of it is. Nothing when it cannot be found out.
+async fn wrong(app: &App, a: &Alert) -> Option<String> {
+    let mut fields = a.metric.fields().ok()?;
+    fields.extend([a.time_field.clone()]);
+    fields.extend(a.by.clone());
+    fields.retain(|f| !f.contains([',', '*']) && a.computed.iter().all(|c| c.name != *f));
+    fields.dedup();
+    let asked = query::index_path(&fields.join(",")).ok()?;
+    let path = format!("/{}/_field_caps?fields={asked}", query::index_path(&a.index).ok()?);
+    let db = app.at_work(&a.db).ok()?;
+    let auth = app.own.as_ref().and_then(|_| app.sessions.any(&a.db));
+    let v = db.read(auth.as_ref(), Method::GET, &path, None).await.ok()?;
+    if v["indices"].as_array()?.is_empty() {
+        return Some(format!("there is no index {} now", a.index));
+    }
+    let there = v["fields"].as_object()?;
+    fields.retain(|f| !there.contains_key(f));
+    Some(match fields.len() {
+        0 => String::new(),
+        1 => format!("no document in {} has the field {}", a.index, fields[0]),
+        _ => format!("no document in {} has the fields {}", a.index, fields.join(", ")),
+    })
 }
 
 /// The number of an alert now. None when there was nothing to measure.
@@ -531,7 +700,9 @@ async fn value(app: &App, a: &Alert) -> Result<Found, String> {
         return Err(format!("{} gave only a part of the answer", a.db));
     }
     if a.by.is_some() {
-        return query::grouped(&a.metric, &v).map(Found::Each);
+        let found = query::grouped(&a.metric, &v)?;
+        let all = found.len() < query::GROUPS;
+        return Ok(Found::Each { found, all });
     }
     let docs = v["hits"]["total"]["value"].as_f64().unwrap_or(0.0);
     a.metric.value(&v["aggregations"], docs).map(Found::One)
@@ -582,7 +753,7 @@ pub async fn list(State(app): Shared, headers: HeaderMap) -> Json<Value> {
     let now = app.alerts.now.lock().unwrap();
     let alerts: Vec<Value> = (kept.alerts.iter())
         .filter(|a| app.own.is_some() || app.with(&a.db, &headers).is_ok())
-        .map(|a| json!({"alert": a, "status": now.get(&a.name).map(|(_, s)| s.clone()).unwrap_or_default()}))
+        .map(|a| json!({"alert": a, "status": now.get(&a.name).map(|w| w.status.clone()).unwrap_or_default()}))
         .collect();
     let mut targets: Vec<Value> = kept.targets.iter().map(Target::shown).collect();
     let changeable = app.alerts.path.is_some();
@@ -623,12 +794,18 @@ pub async fn put(State(app): Shared, Body(p): Body<Put<Alert>>) -> Reply {
     app.alerts.change(|k| place(&mut k.alerts, |a| &a.name, old, p.new))?;
     let mut now = app.alerts.now.lock().unwrap();
     // (what was found belongs to the alert as it was; what happened stays)
-    let log = now.remove(old.unwrap_or(&name)).map(|(_, s)| s.log).unwrap_or_default();
+    let log = now
+        .remove(old.unwrap_or(&name))
+        .map(|w| w.status.log)
+        .unwrap_or_default();
+    if let Some(old) = old {
+        app.alerts.letters.alert_renamed(old, &name);
+    }
     let status = Status {
         log,
         ..Default::default()
     };
-    now.insert(name, (Instant::now(), status));
+    now.insert(name, Watch::new(status));
     drop(now);
     app.alerts.changed.notify_one();
     Ok(Json(json!({})))
@@ -640,6 +817,7 @@ pub async fn remove(State(app): Shared, Body(n): Body<Named>) -> Reply {
         Ok(())
     })?;
     app.alerts.now.lock().unwrap().remove(&n.name);
+    app.alerts.letters.alert_removed(&n.name);
     Ok(Json(json!({})))
 }
 
@@ -666,6 +844,9 @@ pub async fn put_target(State(app): Shared, Body(p): Body<Put<Target>>) -> Reply
         }
         Ok(())
     })?;
+    if let Some(old) = &p.old {
+        app.alerts.letters.target_renamed(old, &name);
+    }
     Ok(Json(json!({})))
 }
 
@@ -743,7 +924,9 @@ mod tests {
         a.by = Some("service".into());
         let mut take = |all: &[(&str, f64)]| {
             let all = all.iter().map(|(n, v)| (n.to_string(), Some(*v))).collect();
-            let told = s.take(&a, Ok(Found::Each(all))).map(|n| (n.title, n.text));
+            let told = s
+                .take(&a, Ok(Found::Each { found: all, all: true }))
+                .map(|n| (n.title, n.text));
             let names: Vec<_> = s.groups.iter().map(|g| g.name.clone()).collect();
             (told, names.join(" "))
         };
@@ -775,6 +958,75 @@ mod tests {
             .map(|(i, _)| (&"abcdefghijkl"[i..=i], 200.0))
             .collect();
         assert!(take(&many).0.unwrap().1.contains("j: 200 and 2 more, more than 100"));
+    }
+
+    #[test]
+    fn nothing_to_measure_is_not_the_end() {
+        let none = || Ok(Found::One(None));
+        let ms = json!({"op": "avg", "field": "ms"});
+        for above in [false, true] {
+            let (mut a, mut s) = (alert(above, 50.0), Status::default());
+            a.metric = serde_json::from_value(ms.clone()).unwrap();
+            let bad = if above { 90.0 } else { 10.0 };
+            assert!(s.take(&a, Ok(Found::One(Some(bad)))).is_some());
+            let told = s.take(&a, none()).unwrap();
+            assert_eq!(told.title, "Nothing to measure: Errors");
+            let limit = if above { "more" } else { "less" };
+            assert_eq!(
+                told.text,
+                format!("nothing to measure in the last 5 minutes. Before, it was {limit} than 50")
+            );
+            assert!(s.take(&a, none()).is_none());
+            assert_eq!(s.state, if above { State_::Quiet } else { State_::Ringing });
+            let good = s.take(&a, Ok(Found::One(Some(50.0))));
+            assert_eq!(good.map(|n| n.title), (!above).then(|| "Over: Errors".to_string()));
+        }
+    }
+
+    #[test]
+    fn what_is_silent_stays_so() {
+        let (mut a, mut s) = (alert(false, 10.0), Status::default());
+        a.by = Some("service".into());
+        let each = |found: &[(&str, Option<f64>)], all| {
+            let found = found.iter().map(|(n, v)| (n.to_string(), *v)).collect();
+            Ok(Found::Each { found, all })
+        };
+        let text = s
+            .take(&a, each(&[("pay", Some(0.0)), ("web", Some(50.0))], true))
+            .unwrap()
+            .text;
+        assert_eq!(text, "pay: 0 documents in the last 5 minutes, less than 10");
+        // after a day the database does not know it any longer
+        assert!(s.take(&a, each(&[("web", Some(50.0))], true)).is_none());
+        assert!(s.take(&a, each(&[], true)).is_none());
+        assert_eq!((s.state, s.groups.len(), s.value), (State_::Ringing, 1, Some(0.0)));
+        assert_eq!(
+            s.take(&a, each(&[("pay", Some(10.0))], true)).unwrap().title,
+            "Over: Errors"
+        );
+        // (among very many values one that is missing may only be less frequent)
+        assert!(s.take(&a, each(&[("pay", Some(1.0))], false)).is_some());
+        assert!(s.take(&a, each(&[("web", Some(50.0))], false)).is_some());
+        // a number that cannot be measured any longer
+        a.metric = serde_json::from_value(json!({"op": "avg", "field": "ms"})).unwrap();
+        assert!(s.take(&a, each(&[("pay", Some(1.0))], true)).is_some());
+        assert!(s.take(&a, each(&[("pay", None)], true)).is_none());
+        assert_eq!(s.groups[0].value, 1.0);
+    }
+
+    #[test]
+    fn messages_are_short_and_on_one_line() {
+        let (mut a, mut s) = (alert(true, 1.0), Status::default());
+        a.by = Some("service".into());
+        let found = (0..50)
+            .map(|i| (format!("{i}\n{}", "ж".repeat(600)), Some(5.0)))
+            .collect();
+        let text = s.take(&a, Ok(Found::Each { found, all: true })).unwrap().text;
+        assert!(text.chars().count() < 1500 && !text.contains('\n'), "{text}");
+        for _ in 0..FAILED - 1 {
+            s.take(&a, Err("x".repeat(9000)));
+        }
+        assert!(s.take(&a, Err("x".repeat(9000))).unwrap().text.len() < 400);
     }
 
     #[test]

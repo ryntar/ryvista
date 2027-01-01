@@ -59,7 +59,7 @@ export type Alert = {
 }
 export type Alerted = {
   alert: Alert
-  status: { state: 'new' | 'quiet' | 'ringing' | 'failed'; value: number | null; checked: number; since: number; error: string; log: { at: number; text: string }[]; groups: { name: string; value: number; since: number }[] }
+  status: { state: 'new' | 'quiet' | 'ringing' | 'failed'; value: number | null; checked: number; since: number; error: string; warning: string; log: { at: number; text: string }[]; groups: { name: string; value: number; since: number }[] }
 }
 /** Where messages go. The page never gets a token or a password back. */
 export type Target = { name: string } & (

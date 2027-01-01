@@ -102,7 +102,13 @@ and filters written as JSON. Kibana itself is not asked, and the file stays on y
 Search for what should not happen, press "Alert", and choose the limit: the form shows what the number was before, and how often it
 would have rung. Ryvista asks the database itself, every 10 seconds to once a day, and tells you once when the limit is passed and once
 when it is over. With `by` it watches each value of a field, up to 100 of them, and tells you of each that passes the limit or comes
-back; with `less_than` also one that had documents in the last day and has none now, like a service that went silent. After three checks that failed it tells you that nobody is watching.
+back; with `less_than` also one that had documents in the last day and has none now, like a service that went silent, and that one rings
+until it is back. When there is nothing to measure any longer, the message says that, and not that it is over. After three checks that
+failed it tells you that nobody is watching. An alert whose index or field does not exist is marked on the page, and once in the output
+of the program.
+
+A message that does not arrive is sent again for a day. What happened in the meantime comes with it, in order and with its time. Names
+out of documents are shortened and cannot call a whole channel (`@everyone`) or hide a link.
 
 In the desktop program you set alerts up in the window. They are checked while it is open; on a Mac it stays open when you close its
 window, until you quit it. After a start an alert waits until you have signed in, if the database has users. Alerts and the

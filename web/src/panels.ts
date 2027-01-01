@@ -119,15 +119,18 @@ export function nameOf(p: Panel): string {
   return `${measureName(p)}${p.by ? ` by ${p.by}` : ''}${p.and ? ` and ${p.and}` : ''}${p.query ? `: ${p.query}` : ''}${p.index ? ` (${p.index})` : ''}`
 }
 
-export const measureName = (m: Measure) => (m.op === 'count' ? 'Documents' : m.op === 'formula' ? m.field : `${OPS.find(([o]) => o === m.op)![1]} of ${m.field}`)
+export const measureName = (m: Measure) => (m.op === 'count' ? 'Documents' : m.op === 'formula' ? m.field : `${opName(m.op)} of ${m.field}`)
+
+/** (the config file takes every percentile, and the lists here have only the usual ones) */
+export const opName = (op: string) => OPS.find(([o]) => o === op)?.[1] ?? (/^p[\d.]+$/.test(op) ? `${op.slice(1)}th percentile` : op)
 
 /** The measure a request of `metricOf` was made from. */
-export const opOf = (m: Metric): Measure => ({ op: (m.percent ? `p${m.percent}` : m.op) as Op, field: m.field ?? '' })
+export const opOf = (m: Metric): Measure => ({ op: (m.percent !== undefined ? `p${m.percent}` : m.op) as Op, field: m.field ?? '' })
 
 export function metricOf(p: Measure): Metric {
   if (p.op === 'count') return { op: 'count' }
-  const percent = { p50: 50, p95: 95, p99: 99 }[p.op as string]
-  return percent ? { op: 'percentile', field: p.field, percent } : { op: p.op, field: p.field }
+  const percent = Number(/^p([\d.]+)$/.exec(p.op)?.[1] ?? NaN)
+  return !Number.isNaN(percent) ? { op: 'percentile', field: p.field, percent } : { op: p.op, field: p.field }
 }
 
 const NUMBERS = /^(long|integer|short|byte|double|float|half_float|scaled_float|unsigned_long)$/

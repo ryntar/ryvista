@@ -749,6 +749,20 @@ enum And {
 }
 
 impl Metric {
+    /// The fields it is made from.
+    pub fn fields(&self) -> Result<Vec<String>, String> {
+        Ok(match self {
+            Metric::Count {} => vec![],
+            Metric::Formula { field } => Formula::read(field)?.fields()?,
+            Metric::Avg { field }
+            | Metric::Sum { field }
+            | Metric::Min { field }
+            | Metric::Max { field }
+            | Metric::Unique { field }
+            | Metric::Percentile { field, .. } => vec![field.clone()],
+        })
+    }
+
     pub fn words(&self) -> String {
         match self {
             Metric::Count {} => "documents".into(),

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import type { ComponentChildren } from 'preact'
+import { useCallback, useEffect, useErrorBoundary, useMemo, useRef, useState } from 'preact/hooks'
 import { api, Refused, scope, warning, type Alert, type Info, type Setup, type Target } from './api.ts'
 import { AlertForm, Alerts, ringing, useAlerts } from './alerts.tsx'
 import { Chart } from './chart.tsx'
@@ -120,7 +121,7 @@ export function App() {
         {own && own.length > 0 && <Databases own={own} onDone={listed} />}
         <Theme />
       </header>
-      {own && !setup?.databases.length ? <main class="center"><div class="card"><DatabaseForm key={own[0]?.name} {...(own[0] && { old: own[0] })} onDone={listed} /></div></main>
+      <Safe at={`${page} ${db} ${visit}`}>{own && !setup?.databases.length ? <main class="center"><div class="card"><DatabaseForm key={own[0]?.name} {...(own[0] && { old: own[0] })} onDone={listed} /></div></main>
         : error ? <main class="center"><div class="card message" role="alert"><h1>{db ? `No connection to ${db}` : 'Something is wrong'}</h1><p>{error}</p><button class="primary" onClick={() => (setup ? again() : location.reload())}>Try again</button></div></main>
         : !setup || !info ? <main class="center"><p class="soft">Connecting…</p></main>
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
@@ -131,10 +132,18 @@ export function App() {
         : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
         : page === 'esql' ? (setup.console ? <Esql key={`${db}/${visit}`} view={view} change={change} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">ES|QL is switched off here.</p></main>)
         : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} />{loader && <p class="row load-row">{loader}<span class="soft small">CSV, JSON or a log: it becomes an index. You can also drop it here.</span></p>}{follows?.changeable && <p class="row load-row"><button type="button" class="second" onClick={() => change({ page: 'files' })}>Follow a log file</button><span class="soft small">Each line that comes can be searched at once.</span></p>}<List links={setup.links} /></div></main>
-        : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} onImport={() => setImporting({})} />}
+        : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} onImport={() => setImporting({})} />}</Safe>
       {importing && info?.state === 'ready' && <Importer db={db} {...importing} onClose={() => setImporting(null)} onDone={hash => { setImporting(null); change(decodeView(hash)) }} />}
     </>
   )
+}
+
+/** A mistake in one page leaves the others, and says what it was: an empty window says nothing. */
+function Safe({ at, children }: { at: string; children: ComponentChildren }) {
+  const [error, again] = useErrorBoundary(e => console.error(e))
+  useEffect(() => { if (error) again() }, [at])
+  if (!error) return <>{children}</>
+  return <main class="center"><div class="card message" role="alert"><h1>This page cannot be shown</h1><p>That is a mistake in Ryvista: {String((error as Error).message ?? error)}</p><button class="primary" onClick={again}>Try again</button></div></main>
 }
 
 const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['esql', 'ES|QL'], ['console', 'Console'], ['overview', 'Overview'], ['alerts', 'Alerts'], ['files', 'Log files'], ['manage', 'Manage']]

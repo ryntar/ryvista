@@ -13,6 +13,7 @@ pub mod load;
 pub mod manage;
 pub mod own;
 mod places;
+mod post;
 pub mod query;
 pub mod send;
 pub mod server;
