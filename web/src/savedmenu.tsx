@@ -2,8 +2,8 @@ import { useState } from 'preact/hooks'
 import { Popover } from './pickers.tsx'
 import { forget, save, saved, type Saved } from './saved.ts'
 
-export function SavedMenu({ links, desktop }: { links: Saved[]; desktop: boolean }) {
-  return <Popover title="Saved searches and dashboards" plain label="Saved">{close => <List links={links} onPick={close} withForm desktop={desktop} />}</Popover>
+export function SavedMenu({ links, desktop, onImport }: { links: Saved[]; desktop: boolean; onImport: () => void }) {
+  return <Popover title="Saved searches and dashboards" plain label="Saved">{close => <><List links={links} onPick={close} withForm desktop={desktop} /><p class="small"><button class="link" onClick={() => { close(); onImport() }}>Bring dashboards from Kibana</button></p></>}</Popover>
 }
 
 /** The views of the config file, and those of this browser. */

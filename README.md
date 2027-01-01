@@ -33,6 +33,7 @@ megabytes of memory, no internet and no server needed. It only reads, unless you
 * **Dashboards** of numbers, lines, bars, parts of the whole, heat maps, tables, maps, top values and text: counts, averages, sums,
   percentiles, different values and formulas, as `count(level: error) / count() * 100`, also beside the time before. Fields to choose from stand above them, and a panel can look at
   another index. Ryvista suggests the first panels from the fields of your index.
+* **Dashboards from Kibana**: choose the file that Kibana exports, and see what came over and what could not.
 * **Maps** of where documents are. The outlines of the countries are in the program; there are no streets.
 * **ES|QL**: questions in the language of the database, as a table and a chart.
 * **Alerts**: a message on your computer, in Telegram, by mail or to a web address when a number passes a limit,
@@ -82,6 +83,17 @@ browser. To give some to everyone, copy their addresses into the config file:
 name = "Errors of the last day"
 view = "https://logs.example.com/#db=logs&index=logs-*&q=level%3Aerror&time=1d"
 ```
+
+### From Kibana
+
+In Kibana choose the dashboards under "Stack Management", "Saved Objects", and export them with their related objects. In Ryvista open
+"Saved", "Bring dashboards from Kibana", and choose that file. Before anything is saved you see for each dashboard how many of
+its panels come over, and for each other one why it does not.
+
+What comes over: charts of Lens, of the older editors and of TSVB, with their queries, filters and formulas; texts, maps of documents,
+the fields to choose from, and the time. Saved searches and questions in ES|QL become saved searches. A chart with several numbers
+becomes several panels. What does not: Vega, Timelion and Canvas, moving averages and other numbers made of a row of numbers, ranges,
+and filters written as JSON. Kibana itself is not asked, and the file stays on your computer.
 
 ## Alerts
 

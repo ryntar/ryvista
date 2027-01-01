@@ -53,7 +53,7 @@ export const WITHIN = 5
 /** Further numbers in a table. */
 export const MORE = 5
 export const BEFORE: [Before, string][] = [['', 'nothing'], ['same', 'the same time right before'], ['day', 'a day before'], ['week', 'a week before']]
-const ROWS: Rows[] = [5, 10, 25, 50]
+export const ROWS: Rows[] = [5, 10, 25, 50]
 
 /** Parts of a bar are put on each other: that is only right for numbers that can be added. */
 export const stacks = (p: { op: Op }) => p.op === 'count' || p.op === 'sum'

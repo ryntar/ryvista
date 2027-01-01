@@ -18,7 +18,7 @@ const EVERY = 10_000
 const DAY = 24 * 3_600_000
 const NEW: Panel = { ...EMPTY, kind: 'line', width: 2 }
 
-export function Dashboard({ view, change, fields, time, onSignIn }: { view: View; change: Change; fields: Field[] | null; time: Field | null; onSignIn: () => void }) {
+export function Dashboard({ view, change, fields, time, onSignIn, onImport }: { view: View; change: Change; fields: Field[] | null; time: Field | null; onSignIn: () => void; onImport: () => void }) {
   const [turn, setTurn] = useState(0)
   const [editing, setEditing] = useState<{ at: number; panel: Panel } | null>(null)
   const { panels } = view
@@ -48,7 +48,7 @@ export function Dashboard({ view, change, fields, time, onSignIn }: { view: View
       {fields && !panels.length && (
         <div class="empty"><h2>An empty dashboard</h2>
           <p class="soft">Begin with panels that fit the fields of {view.index}, or add your own.</p>
-          <p class="row"><button class="primary" onClick={() => change({ panels: suggest(fields, !!time) })}>Suggest panels</button><button class="second" onClick={() => setEditing({ at: 0, panel: NEW })}>Add a panel</button></p>
+          <p class="row"><button class="primary" onClick={() => change({ panels: suggest(fields, !!time) })}>Suggest panels</button><button class="second" onClick={() => setEditing({ at: 0, panel: NEW })}>Add a panel</button><button class="second" onClick={onImport}>Bring one from Kibana</button></p>
         </div>
       )}
       <div class="panels">

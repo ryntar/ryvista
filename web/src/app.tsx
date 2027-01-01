@@ -9,6 +9,7 @@ import { DatabaseForm, Databases, keepLast, last, Steps } from './databases.tsx'
 import { Dashboard } from './dashboard.tsx'
 import { Esql } from './esql.tsx'
 import { Export } from './export.tsx'
+import { Importer } from './importer.tsx'
 import { LoadButton, type Loaded } from './loader.tsx'
 import { Similar } from './similar.tsx'
 import { COMPUTED, encodeComputed, sent, withComputed, type Computed } from './computed.ts'
@@ -96,9 +97,10 @@ export function App() {
   const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : page === 'alerts' ? 'Alerts' : page === 'manage' ? 'Manage' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
   useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
 
+  const [importing, setImporting] = useState<{ file?: File } | null>(null)
   const mine = own?.find(d => d.name === db)
   const loaded: Loaded = (index, range) => change({ ...START, db, index, ...(range && { range }) })
-  const loader = info?.state === 'ready' && (info.manage || mine) ? <LoadButton db={db} allowed={!!info.manage} own={mine} onDone={loaded} onAllowed={() => { setInfo({ ...info, manage: true }); void begin() }} /> : null
+  const loader = info?.state === 'ready' && (info.manage || mine) ? <LoadButton db={db} allowed={!!info.manage} own={mine} onKibana={file => setImporting({ file })} onDone={loaded} onAllowed={() => { setInfo({ ...info, manage: true }); void begin() }} /> : null
   const product = info?.product === 'Ryntar' ? 'Ryntar' : info?.product && `${info.product} ${info.version}`
   return (
     <>
@@ -111,7 +113,7 @@ export function App() {
         {product && <span class="soft product">{product}</span>}
         {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => (p !== 'console' && p !== 'esql') || setup?.console).filter(([p]) => (p !== 'alerts' || setup?.alerts) && (p !== 'manage' || info.manage)).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}{p === 'alerts' && ringing(alerts) > 0 && <span class="badge" title="Alerts that ring or cannot be checked">{ringing(alerts)}</span>}</button>)}</nav>}
         <span class="space" />
-        {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} desktop={!!own} />}
+        {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} desktop={!!own} onImport={() => setImporting({})} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
         {own && own.length > 0 && <Databases own={own} onDone={listed} />}
         <Theme />
@@ -126,7 +128,8 @@ export function App() {
         : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
         : page === 'esql' ? (setup.console ? <Esql key={`${db}/${visit}`} view={view} change={change} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">ES|QL is switched off here.</p></main>)
         : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} />{loader && <p class="row load-row">{loader}<span class="soft small">CSV, JSON or a log: it becomes an index. You can also drop it here.</span></p>}<List links={setup.links} /></div></main>
-        : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} />}
+        : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} onImport={() => setImporting({})} />}
+      {importing && info?.state === 'ready' && <Importer db={db} {...importing} onClose={() => setImporting(null)} onDone={hash => { setImporting(null); change(decodeView(hash)) }} />}
     </>
   )
 }
@@ -134,7 +137,7 @@ export function App() {
 const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['esql', 'ES|QL'], ['console', 'Console'], ['overview', 'Overview'], ['alerts', 'Alerts'], ['manage', 'Manage']]
 
 /** The fields of the index, which the search and the dashboard both need. */
-function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => void }) {
+function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => void; onImport: () => void }) {
   const { db, index, timeField: wanted } = p.view
   const [fields, setFields] = useState<{ index: string; list: Field[] } | null>(null)
   const [error, setError] = useState('')

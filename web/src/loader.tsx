@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Own } from './api.ts'
 import { write } from './json.ts'
+import { isKibana } from './kibana.ts'
 import { ready, records, shapeOf, textOf, TYPES, typesOf, type Doc, type Shape, type Type } from './load.ts'
 import { readFields, timeField, type Field } from './fields.ts'
 import { bytes } from './overview.tsx'
@@ -157,20 +158,26 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
 }
 
 /** A button, and the page itself: a file can be dropped on it. */
-export function LoadButton({ db, allowed, own, onAllowed, onDone, plain }: { db: string; allowed: boolean; own?: Own | undefined; onAllowed: () => void; onDone: Loaded; plain?: boolean }) {
+export function LoadButton({ db, allowed, own, onKibana, onAllowed, onDone, plain }: { db: string; allowed: boolean; own?: Own | undefined; onKibana: (file: File) => void; onAllowed: () => void; onDone: Loaded; plain?: boolean }) {
   const [file, setFile] = useState<File | null>(null)
   const [asking, setAsking] = useState<File | null>(null)
   const [over, setOver] = useState(false)
   const [error, setError] = useState('')
   const input = useRef<HTMLInputElement>(null)
-  const take = (f: File | undefined) => { if (f) (allowed ? setFile : setAsking)(f) }
+  const take = async (f: File | undefined) => {
+    if (!f) return
+    // (dashboards that were exported from Kibana are no documents)
+    const start = await f.slice(0, 1 << 20).text().catch(() => '')
+    if (isKibana(start)) onKibana(f)
+    else (allowed ? setFile : setAsking)(f)
+  }
   const latest = useRef(take)
   latest.current = take
   useEffect(() => {
     const files = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files') && !document.querySelector('dialog[open]')
     const move = (e: DragEvent) => { if (files(e)) { e.preventDefault(); setOver(true) } }
     const leave = (e: DragEvent) => { if (!e.relatedTarget) setOver(false) }
-    const drop = (e: DragEvent) => { if (!files(e)) return; e.preventDefault(); setOver(false); latest.current(e.dataTransfer!.files[0]) }
+    const drop = (e: DragEvent) => { if (!files(e)) return; e.preventDefault(); setOver(false); void latest.current(e.dataTransfer!.files[0]) }
     addEventListener('dragover', move); addEventListener('dragleave', leave); addEventListener('drop', drop)
     return () => { removeEventListener('dragover', move); removeEventListener('dragleave', leave); removeEventListener('drop', drop) }
   }, [])
@@ -180,7 +187,7 @@ export function LoadButton({ db, allowed, own, onAllowed, onDone, plain }: { db:
   return (
     <>
       <button type="button" class={plain ? 'link' : 'second'} onClick={() => input.current!.click()}>Load a file</button>
-      <input ref={input} type="file" hidden accept=".csv,.tsv,.json,.ndjson,.jsonl,.log,.txt,.gz" onChange={e => { take(e.currentTarget.files?.[0]); e.currentTarget.value = '' }} />
+      <input ref={input} type="file" hidden accept=".csv,.tsv,.json,.ndjson,.jsonl,.log,.txt,.gz" onChange={e => { void take(e.currentTarget.files?.[0]); e.currentTarget.value = '' }} />
       {over && <div class="drop"><p>Drop a CSV, JSON or log file here</p></div>}
       {asking && <Allow db={db} error={error} onYes={allow} onClose={() => setAsking(null)} />}
       {file && <Loader db={db} file={file} onClose={() => setFile(null)} onDone={(i, r) => { setFile(null); onDone(i, r) }} />}
