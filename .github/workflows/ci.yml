@@ -134,7 +134,8 @@ jobs:
           v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           cd target/universal-apple-darwin/release/bundle/macos
           COPYFILE_DISABLE=1 tar -czf "Ryvista_${v}_universal.app.tar.gz" Ryvista.app
-      - run: mkdir files && find target -path '*/release/bundle/*' -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' -o -name '*.app.tar.gz' \) -exec cp {} files/ \; && ls -l files
+      # (beside ours lie the tools that made the AppImage)
+      - run: mkdir files && find target -path '*/release/bundle/*' -type f -name 'Ryvista_*' \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' -o -name '*.app.tar.gz' \) -exec cp {} files/ \; && ls -l files
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-${{ runner.os }}

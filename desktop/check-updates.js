@@ -4,6 +4,9 @@
   const say = async text => { document.title = `check ${text}`; await wait(200) }
   const button = text => [...document.querySelectorAll('button')].find(b => b.innerText.trim().startsWith(text))
   const asked = async () => (await fetch('/api/updates')).json()
+  // (the page gives itself a title when it is there, and would write over what is said before)
+  while (!document.querySelector('form')) await wait(50)
+  await wait(500)
   for (let i = 0; i < 300; i++) {
     const now = await asked()
     if (now.note) { await say(`note ${now.note}; button ${!!button('Restart to update')}`); return }
