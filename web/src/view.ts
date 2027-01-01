@@ -7,8 +7,8 @@ export type Filter =
   | { op: 'between'; field: string; from: number | null; to: number | null }
   | { op: 'exists' | 'missing'; field: string }
 
-export type Page = 'search' | 'dashboard' | 'console' | 'overview'
-const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview']
+export type Page = 'search' | 'dashboard' | 'console' | 'overview' | 'esql'
+const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview', 'esql']
 
 /** All that is being looked at. It is kept in the address, so that a link shows the same to someone else. */
 export type View = {
@@ -27,6 +27,8 @@ export type View = {
   /** Or the smallest, when it is sorted by a field. */
   oldestFirst: boolean
   live: boolean
+  /** The question of the page for ES|QL. */
+  esql: string
   /** Of the dashboard. */
   panels: Panel[]
   /** The fields that can be chosen from above its panels. What is chosen is a filter as any other. */
@@ -34,7 +36,7 @@ export type View = {
 }
 
 export const START: View = {
-  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], sort: '', oldestFirst: false, live: false, panels: [], controls: [],
+  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], sort: '', oldestFirst: false, live: false, esql: '', panels: [], controls: [],
 }
 
 /** It stands behind a #, and so never reaches a server or its log. */
@@ -52,6 +54,7 @@ export function encodeView(v: View): string {
   set('sort', v.sort)
   set('order', v.oldestFirst ? 'oldest' : '')
   set('live', v.live ? '1' : '')
+  set('ask', v.esql)
   for (const x of v.panels) p.append('p', encodePanel(x))
   for (const c of v.controls) p.append('o', c)
   return `#${p}`
@@ -71,6 +74,7 @@ export function decodeView(hash: string): View {
     sort: p.get('sort') ?? '',
     oldestFirst: p.get('order') === 'oldest',
     live: p.get('live') === '1',
+    esql: p.get('ask') ?? '',
     panels: p.getAll('p').map(decodePanel).filter(x => x !== null).slice(0, PANELS),
     controls: [...new Set(p.getAll('o').filter(Boolean))].slice(0, CONTROLS),
   }

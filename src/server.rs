@@ -24,7 +24,7 @@ use crate::{
     console,
     db::{self, Db, Error},
     own::Own,
-    query::{self, Chart, Docs, Histogram, Scope, Search, Spread, Values},
+    query::{self, Chart, Docs, Esql, Histogram, Scope, Search, Spread, Values},
 };
 
 const COOKIE: &str = "ryvista";
@@ -137,6 +137,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/spread", post(spread))
         .route("/db/{db}/chart", post(chart))
         .route("/db/{db}/console", post(ask))
+        .route("/db/{db}/esql", post(esql))
         .route("/db/{db}/overview/{part}", get(overview))
         .route("/db/{db}/ids", post(ids))
         .route("/db/{db}/docs", post(docs))
@@ -558,6 +559,15 @@ struct Ask {
     method: String,
     path: String,
     body: Option<Value>,
+}
+
+async fn esql(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Esql>) -> Answer {
+    if !app.console {
+        return Err(Error::new(StatusCode::FORBIDDEN, "ES|QL is switched off here"));
+    }
+    let (db, auth) = app.with(&name, &headers)?;
+    let path = "/_query?filter_path=error,columns,values,is_partial,took";
+    db.pass(auth.as_ref(), Method::POST, path, Some(r.body()?)).await
 }
 
 /// A request people wrote themselves. What the database answers is shown as it is, also when it is an error.

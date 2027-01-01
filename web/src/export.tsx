@@ -3,6 +3,7 @@ import { api, type Scope, type Sort } from './api.ts'
 import { head, row } from './csv.ts'
 import type { Field } from './fields.ts'
 import { write } from './json.ts'
+import { fileName, saveFile } from './files.ts'
 import { Popover } from './pickers.tsx'
 
 const PAGE = 500
@@ -10,15 +11,6 @@ const PAGE = 500
 const MOST = 100_000
 
 type Props = { db: string; scope: () => Scope; time: Field | null; columns: string[]; fields: Field[]; sort: Sort | undefined; oldestFirst: boolean; index: string; desktop: boolean }
-
-function download(name: string, data: Blob): string {
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(data)
-  a.download = name
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
-  return ''
-}
 
 /** Saves what was found as a file. */
 export function Export(p: Props) {
@@ -47,9 +39,7 @@ export function Export(p: Props) {
         setState({ done })
         if (hits.length < PAGE || done >= MOST) break
       }
-      const data = new Blob(parts, { type: kind === 'csv' ? 'text/csv' : 'application/x-ndjson' })
-      const name = `${p.index.replace(/[^\w.-]+/g, '_').replace(/^[.]+|[-_.]+$/g, '') || 'documents'}.${kind === 'csv' ? 'csv' : 'ndjson'}`
-      const place = p.desktop ? ` in ${await api.file(name, data)}` : download(name, data)
+      const place = await saveFile(p.desktop, fileName(p.index, kind === 'csv' ? 'csv' : 'ndjson'), new Blob(parts, { type: kind === 'csv' ? 'text/csv' : 'application/x-ndjson' }))
       setState({ text: `Saved ${done >= MOST ? `the first ${MOST.toLocaleString('en')} documents, the most one file may have,` : `${done.toLocaleString('en')} documents`}${place}` })
     } catch (e) {
       setState(stop.signal.aborted ? null : { text: (e as Error).message })

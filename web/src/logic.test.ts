@@ -4,6 +4,7 @@ import { cell } from './csv.ts'
 import { flatten, readFields, timeField, usualColumns, show, valuesOf, type Field } from './fields.ts'
 import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
+import { drawn, indexOf, ordered } from './esql.ts'
 import { changed, colours, decodePanel, EMPTY, missing, short, ticks, tidy, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
 import { fieldsLike, quoted, wantedAt } from './suggest.ts'
@@ -197,6 +198,21 @@ test('a value keeps its colour', () => {
   assert.deepEqual(of('error', 'info'), [2, 0])
   assert.deepEqual(of('warn', 'a', 'b'), [1, 3, 4])
   assert.deepEqual(of('c', 'warn'), [0, 1])
+})
+
+test('a table of ES|QL is drawn where that makes sense', () => {
+  const c = (...types: string[]) => types.map((type, i) => ({ name: `c${i}`, type }))
+  const day = (n: number, h: number, name = 'a') => [n, `2027-01-01T0${h}:00:00.000Z`, name]
+  const lines = drawn({ columns: c('long', 'date', 'keyword'), values: [day(1, 3), day(2, 1), day(9, 1, 'b')] })
+  assert.ok(lines?.kind === 'time')
+  assert.deepEqual([lines.times.length, lines.step, lines.series], [2, 7_200_000, [{ name: 'b', values: [9, null] }, { name: 'a', values: [2, 1] }]])
+  // the same moment twice is no line
+  assert.equal(drawn({ columns: c('long', 'date'), values: [day(1, 1).slice(0, 2), day(2, 1).slice(0, 2), day(2, 2).slice(0, 2)] }), null)
+  assert.equal(drawn({ columns: c('keyword', 'double'), values: [['a', 1.5], ['b', 2]] })?.kind, 'bars')
+  assert.equal(drawn({ columns: c('keyword', 'double'), values: [['a', 1.5], ['a', 2]] }), null)
+  assert.equal(drawn({ columns: c('geo_point', 'double'), values: [['a', 1.5], ['b', 2]] }), null)
+  assert.deepEqual(['from logs-*, b metadata _id | limit 1', '// x\nFROM "a b"\n| LIMIT 1', 'ROW a = 1'].map(indexOf), ['logs-*,b', 'ab', ''])
+  assert.deepEqual(ordered([[2], [null], [10], [1]], 0, false).map(r => r[0]), [10, 2, 1, null])
 })
 
 test('a change is said in words', () => {

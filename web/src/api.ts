@@ -42,6 +42,9 @@ export function numberOf(b: Numbers, count: boolean, nth = 0): number | null {
   return m?.values ? (m.values[0]?.value ?? null) : (m?.value ?? null)
 }
 
+/** A table, as ES|QL gives it. */
+export type Answer = { columns?: { name: string; type: string }[]; values?: unknown[][]; is_partial?: boolean; took?: number }
+
 export type IndexRow = { index: string; health?: string; status?: string; pri?: string; rep?: string; 'docs.count'?: string | null; 'store.size'?: string | null }
 export type Health = { cluster_name: string; status: string; number_of_nodes: number; active_shards: number; unassigned_shards: number }
 export type Node = { name: string; version?: string; 'heap.percent'?: string; 'disk.used_percent'?: string; cpu?: string; uptime?: string }
@@ -122,6 +125,7 @@ export const api = {
   spread: (db: string, scope: Scope, field: string, from: number, to: number, interval: number, s?: AbortSignal) =>
     call<Counts<{ spread: { buckets?: { key: number; doc_count: number }[] } }>>(at(db, 'spread'), { scope, field, from, to, interval }, s),
   chart: (db: string, body: Ask, s?: AbortSignal) => call<Charted>(at(db, 'chart'), body, s),
+  esql: (db: string, query: string, time: NonNullable<Scope['time']> | undefined, s?: AbortSignal) => call<Answer>(at(db, 'esql'), { query, ...(time && { time }) }, s),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
   async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {
     const r = await fetch(`/api/${at(db, 'console')}`, {

@@ -39,6 +39,14 @@ struct Time {
 }
 
 impl Time {
+    fn range(&self) -> Value {
+        let mut range = json!({"gte": self.from, "format": "epoch_millis"});
+        if let Some(to) = self.to {
+            range["lt"] = to.into();
+        }
+        json!({"range": one(&self.field, range)})
+    }
+
     fn sort(&self, order: &str) -> Value {
         let mut sort = json!({"order": order, "format": DATE});
         if self.nanos {
@@ -201,11 +209,7 @@ impl Scope {
     fn query(&self) -> Value {
         let (mut must, mut not) = (Vec::new(), Vec::new());
         if let Some(t) = &self.time {
-            let mut range = json!({"gte": t.from, "format": "epoch_millis"});
-            if let Some(to) = t.to {
-                range["lt"] = to.into();
-            }
-            must.push(json!({"range": one(&t.field, range)}));
+            must.push(t.range());
         }
         let text = self.query.trim();
         if !text.is_empty() && text != "*" {
@@ -359,6 +363,57 @@ impl Values {
 
 /// The most numbers one panel shows beside each other.
 const MEASURES: usize = 6;
+
+/// A question in the database's own language, ES|QL. It can only read.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Esql {
+    query: String,
+    /// Only documents of this time. In the question itself it is `?_tstart` and `?_tend`.
+    time: Option<Time>,
+}
+
+impl Esql {
+    pub fn body(&self) -> Result<Value, String> {
+        if self.query.trim().is_empty() {
+            return Err("Write a question first, for example: FROM logs-* | LIMIT 10".into());
+        }
+        let mut body = json!({"query": self.query});
+        if let Some(t) = &self.time {
+            body["filter"] = t.range();
+            // (old versions refuse parameters a question does not use)
+            let to = t.to.unwrap_or(i64::MAX);
+            let params = [("_tstart", t.from), ("_tend", to)].into_iter();
+            let used = params.filter(|(name, _)| self.query.contains(&format!("?{name}")));
+            let used: Vec<Value> = used
+                .map(|(name, ms)| Ok(one(name, iso(ms)?.into())))
+                .collect::<Result<_, String>>()?;
+            if !used.is_empty() {
+                body["params"] = used.into();
+            }
+        }
+        Ok(body)
+    }
+}
+
+/// A moment as text: a number would not be taken for a date.
+fn iso(ms: i64) -> Result<String, String> {
+    let (days, rest) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // (the calendar of the Gregorian years in eras of 400 years that begin in March)
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return Err("This time is too far away".into());
+    }
+    let (day, s) = (doy - (153 * mp + 2) / 5 + 1, rest / 1_000);
+    let (h, m, s, ms) = (s / 3_600, s / 60 % 60, s % 60, rest % 1_000);
+    Ok(format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{ms:03}Z"))
+}
 
 /// One panel of a dashboard: numbers, over time or for the most frequent values of a field, or both.
 #[derive(Debug, Deserialize)]
@@ -599,6 +654,21 @@ mod tests {
         for bad in ["", "  ", "_all", "a,_cluster", "a,,b", "..", "a,.."] {
             assert!(index_path(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn questions_in_esql() {
+        let ask = |v: Value| serde_json::from_value::<Esql>(v).unwrap().body();
+        let time = json!({"field": "t", "from": 1_798_783_200_001_i64, "to": 1_709_210_096_789_i64});
+        let b = ask(json!({"query": "FROM a | WHERE t < ?_tend", "time": time})).unwrap();
+        assert_eq!(b["params"], json!([{"_tend": "2024-02-29T12:34:56.789Z"}]));
+        assert_eq!(b["filter"]["range"]["t"]["gte"], 1_798_783_200_001_i64);
+        assert!(ask(json!({"query": "FROM a", "time": time})).unwrap()["params"].is_null());
+        assert!(ask(json!({"query": " "})).is_err());
+        assert_eq!(iso(0).unwrap(), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso(-1).unwrap(), "1969-12-31T23:59:59.999Z");
+        assert_eq!(iso(1_798_783_200_001).unwrap(), "2027-01-01T06:00:00.001Z");
+        assert!(iso(i64::MAX).is_err());
     }
 
     #[test]

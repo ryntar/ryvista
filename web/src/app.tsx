@@ -6,6 +6,7 @@ import { Compare } from './compare.tsx'
 import { Console } from './console.tsx'
 import { DatabaseForm, Databases, keepLast, last, Steps } from './databases.tsx'
 import { Dashboard } from './dashboard.tsx'
+import { Esql } from './esql.tsx'
 import { Export } from './export.tsx'
 import { Overview } from './overview.tsx'
 import { List, SavedMenu } from './savedmenu.tsx'
@@ -85,7 +86,7 @@ export function App() {
     return () => { gone = true }
   }, [db, visit])
   const { page } = view
-  const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
+  const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
   useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
 
   const product = info?.product === 'Ryntar' ? 'Ryntar' : info?.product && `${info.product} ${info.version}`
@@ -98,7 +99,7 @@ export function App() {
           ? <select aria-label="Database" value={db} onChange={e => change({ ...START, db: e.currentTarget.value })}>{setup.databases.map(d => <option key={d}>{d}</option>)}</select>
           : <span class="soft name">{db}</span>}
         {product && <span class="soft product">{product}</span>}
-        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => p !== 'console' || setup?.console).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}</button>)}</nav>}
+        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => (p !== 'console' && p !== 'esql') || setup?.console).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}</button>)}</nav>}
         <span class="space" />
         {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} desktop={!!own} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
@@ -111,13 +112,14 @@ export function App() {
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
         : page === 'overview' ? <Overview key={`${db}/${visit}`} db={db} onIndex={index => change({ ...START, db, index })} onSignIn={again} />
         : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
+        : page === 'esql' ? (setup.console ? <Esql key={`${db}/${visit}`} view={view} change={change} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">ES|QL is switched off here.</p></main>)
         : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} /><List links={setup.links} /></div></main>
         : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} />}
     </>
   )
 }
 
-const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['console', 'Console'], ['overview', 'Overview']]
+const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['esql', 'ES|QL'], ['console', 'Console'], ['overview', 'Overview']]
 
 /** The fields of the index, which the search and the dashboard both need. */
 function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => void }) {
