@@ -7,13 +7,17 @@ use std::path::PathBuf;
 use std::{
     io::ErrorKind,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
+    task::AbortHandle,
 };
 
 /// So long a tunnel may take to open: a server behind another one needs some seconds.
@@ -168,7 +172,10 @@ pub struct Way<T> {
     server: String,
     /// The database as the server sees it, `localhost:9200`.
     to: String,
-    now: tokio::sync::Mutex<Now<T>>,
+    now: Arc<tokio::sync::Mutex<Now<T>>>,
+    /// What opens a tunnel right now.
+    opening: Mutex<Option<AbortHandle>>,
+    closed: Arc<AtomicBool>,
 }
 
 enum Now<T> {
@@ -178,15 +185,21 @@ enum Now<T> {
     Failed(Instant, String, Duration),
 }
 
-impl<T> Way<T> {
+impl<T: Send + Sync + 'static> Way<T> {
     pub fn new(server: String, to: String) -> Self {
-        let now = tokio::sync::Mutex::new(Now::None);
-        Self { server, to, now }
+        Self {
+            server,
+            to,
+            now: Arc::new(tokio::sync::Mutex::new(Now::None)),
+            opening: Mutex::default(),
+            closed: Arc::default(),
+        }
     }
 
-    /// What was made for the open tunnel. Opens one when there is none, or when the last one broke.
-    pub async fn open(&self, make: impl FnOnce(&End) -> Result<T, String>) -> Result<Arc<T>, String> {
-        let mut now = self.now.lock().await;
+    /// What was made for the open tunnel. Opens one when there is none, or when the last one broke. That is no matter of the
+    /// request that came first: it may be given up, and the next one finds what came of it.
+    pub async fn open(&self, make: impl FnOnce(&End) -> Result<T, String> + Send + 'static) -> Result<Arc<T>, String> {
+        let mut now = self.now.clone().lock_owned().await;
         let mut wait = AGAIN;
         match &mut *now {
             Now::Open(t, made) => {
@@ -199,20 +212,27 @@ impl<T> Way<T> {
             Now::None => {}
         }
         *now = Now::None;
-        let opened = match Tunnel::open(&self.server, &self.to).await {
-            Ok(t) => make(&t.at).map(|made| (t, Arc::new(made))),
-            Err(e) => Err(e),
-        };
-        match opened {
-            Ok((t, made)) => {
-                *now = Now::Open(t.into(), made.clone());
-                Ok(made)
+        let (server, to, closed) = (self.server.clone(), self.to.clone(), self.closed.clone());
+        let task = tokio::spawn(async move {
+            let opened = match Tunnel::open(&server, &to).await {
+                Ok(t) => make(&t.at).map(|made| (t, Arc::new(made))),
+                Err(e) => Err(e),
+            };
+            match opened {
+                Ok(_) if closed.load(Ordering::SeqCst) => Err("Ryvista ends".into()),
+                Ok((t, made)) => {
+                    *now = Now::Open(t.into(), made.clone());
+                    Ok(made)
+                }
+                Err(e) => {
+                    *now = Now::Failed(Instant::now(), e.clone(), wait);
+                    Err(e)
+                }
             }
-            Err(e) => {
-                *now = Now::Failed(Instant::now(), e.clone(), wait);
-                Err(e)
-            }
-        }
+        });
+        *self.opening.lock().unwrap() = Some(task.abort_handle());
+        task.await
+            .unwrap_or_else(|_| Err("This database was changed or closed".into()))
     }
 
     /// What ssh said of a request that got no answer: whether the server reaches the database is only known to it.
@@ -231,11 +251,28 @@ impl<T> Way<T> {
 
     /// The end of the program.
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(task) = self.opening.lock().unwrap().take() {
+            task.abort();
+        }
         if let Ok(mut now) = self.now.try_lock() {
             *now = Now::None;
         }
     }
 }
+
+/// Nobody can ask for it any longer: what is being opened would be for nobody.
+impl<T> Drop for Way<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.opening.lock().unwrap().take() {
+            task.abort();
+        }
+    }
+}
+
+/// The ssh of this computer is older than this setting (OpenSSH 8.7), and would not start with it.
+static OLD: AtomicBool = AtomicBool::new(false);
+const FORKS: &str = "ForkAfterAuthentication=no";
 
 impl Tunnel {
     fn runs(&mut self) -> bool {
@@ -243,6 +280,18 @@ impl Tunnel {
     }
 
     async fn open(server: &str, to: &str) -> Result<Self, String> {
+        let knows = !OLD.load(Ordering::Relaxed);
+        let opened = Self::start(server, to, knows).await;
+        match &opened {
+            Err(e) if knows && unknown(e) => {
+                OLD.store(true, Ordering::Relaxed);
+                Self::start(server, to, false).await
+            }
+            _ => opened,
+        }
+    }
+
+    async fn start(server: &str, to: &str, knows: bool) -> Result<Self, String> {
         let at = End::new().await?;
         let mut command = Command::new("ssh");
         command.args(["-N", "-T", "-L", &at.forward(to)]);
@@ -265,6 +314,10 @@ impl Tunnel {
             "RemoteCommand=none",
         ] {
             command.args(["-o", option]);
+        }
+        if knows {
+            // (else it would go on by itself, without this program)
+            command.args(["-o", FORKS]);
         }
         command.args(["--", server]);
         command
@@ -294,6 +347,9 @@ impl Tunnel {
                 // (its last words may still be on the way)
                 let _ = tokio::time::timeout(Duration::from_secs(1), &mut listening).await;
                 let said = tunnel.said.lock().unwrap();
+                if knows && unknown(&said.text) {
+                    return Err(said.text.clone());
+                }
                 return Err(explain(server, said.last().unwrap_or("ssh ended and did not say why")));
             }
             if tunnel.at.ready(&tunnel.said).await && tunnel.runs() {
@@ -325,6 +381,12 @@ async fn listen(mut from: impl AsyncRead + Unpin, said: Arc<Mutex<Said>>) {
         }
     }
     said.lock().unwrap().add(&String::from_utf8_lossy(&line));
+}
+
+/// Whether ssh says that it does not know the setting it got from here.
+fn unknown(said: &str) -> bool {
+    said.to_ascii_lowercase()
+        .contains("bad configuration option: forkafterauthentication")
 }
 
 fn explain(server: &str, said: &str) -> String {

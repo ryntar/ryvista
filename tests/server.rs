@@ -33,6 +33,8 @@ struct Database {
     count: Arc<Mutex<u32>>,
     /// A request that is longer is refused, as by a proxy. 0: none is.
     most: Arc<Mutex<usize>>,
+    /// Nobody hears whether a password is right.
+    hangs: bool,
     /// The index is closed: no document is taken, whatever is in it.
     shut: Arc<Mutex<bool>>,
 }
@@ -89,6 +91,7 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
     }
     match path.as_str() {
         "/" => axum::Json(json!({"version": {"number": "9.9.9"}})).into_response(),
+        "/_security/_authenticate" if db.hangs => std::future::pending().await,
         "/_security/_authenticate" if !db.users => StatusCode::BAD_REQUEST.into_response(),
         "/moved/_field_caps" => (StatusCode::FOUND, [("location", "http://127.0.0.1:1/")]).into_response(),
         "/long/_search" => {
@@ -1613,11 +1616,15 @@ async fn files_of_a_server_are_its_own() {
 /// Stands in for ssh: passes connections on, or says what ssh says when it cannot.
 #[cfg(unix)]
 const SSH: &str = r#"#!/usr/bin/env python3
-import socket, sys, threading
+import socket, sys, threading, time
 a = sys.argv[1:]
 open(sys.argv[0] + ".log", "a").write(" ".join(a) + chr(10))
 if a[-1] == "locked":
     sys.exit("me@locked: Permission denied (publickey).")
+if a[-1] == "old" and "ForkAfterAuthentication=no" in a:
+    sys.exit("command-line: line 0: Bad configuration option: forkafterauthentication")
+if a[-1] == "slow":
+    time.sleep(1)
 at, to, to_port = a[a.index("-L") + 1].split(":")
 def copy(x, y):
     try:
@@ -1656,9 +1663,11 @@ async fn a_database_behind_a_server() {
         format!("[[database]]\nname = '{name}'\nurl = 'http://127.0.0.1:{port}'\nssh = '{server}'\n")
     };
     let text = format!(
-        "listen = '{own}'\n{}{}",
+        "listen = '{own}'\n{}{}{}{}",
         entry("far", "me@web:2222"),
-        entry("shut", "locked")
+        entry("shut", "locked"),
+        entry("late", "slow"),
+        entry("old", "old")
     );
     std::fs::write(&config, text).unwrap();
     let path = format!("{}:{}", folder.display(), std::env::var("PATH").unwrap());
@@ -1707,6 +1716,20 @@ async fn a_database_behind_a_server() {
         why.contains("Permission denied (publickey)") && why.contains("terminal"),
         "{why}"
     );
+    // a page that does not wait for its answer leaves what it has begun to the next one
+    for _ in 0..8 {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), info("late"))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(info("late").await.0, StatusCode::OK);
+    let of = |name: &str| started().iter().filter(|l| l.ends_with(name)).count();
+    assert_eq!(of("-- slow"), 1);
+    // an ssh that does not know a setting is started without it, and no other one is asked again
+    assert!(started().iter().all(|l| l.contains("ForkAfterAuthentication=no")));
+    assert_eq!((info("old").await.0, of("-- old")), (StatusCode::OK, 2));
     // a tunnel that broke is opened again
     let ours = |signal: &str| {
         let what = format!("{} -N", ssh.display());
@@ -2005,6 +2028,131 @@ async fn a_restart_does_not_ring_again_and_says_when_it_is_over() {
     messages(&w, 2).await;
 }
 
+/// What had not arrived when the program ended goes on to those who do not have it, and to nobody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_outlive_the_program() {
+    let mut w = Window::new("letters").await;
+    *w.db.count.lock().unwrap() = 9;
+    *w.db.busy.lock().unwrap() = 1000;
+    let url = w.get("state").await["own"][0]["url"].as_str().unwrap().to_string();
+    for (name, path) in [("late", "late"), ("well", "well")] {
+        let target = json!({"new": {"name": name, "kind": "web", "url": format!("{url}/{path}")}});
+        assert_eq!(w.post("targets", target).await.0, StatusCode::OK);
+    }
+    let alert = json!({"name": "Many", "on": true, "db": "one", "index": "counted", "time_field": "t",
+        "metric": {"op": "count"}, "last_ms": 60_000, "every_ms": 600_000, "above": true, "limit": 5, "send": ["late", "well"]});
+    assert_eq!(w.post("alerts", json!({"new": alert})).await.0, StatusCode::OK);
+    messages(&w, 1).await;
+    let well = || {
+        w.db.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.0 == "POST /well")
+            .count()
+    };
+    assert_eq!(well(), 1);
+    w.end().await;
+    *w.db.busy.lock().unwrap() = 0;
+    w.begin().await;
+    assert_eq!(messages(&w, 2).await[1]["title"], "Many");
+    w.begin().await;
+    messages(&w, 2).await;
+    let well = || {
+        w.db.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.0 == "POST /well")
+            .count()
+    };
+    assert_eq!(well(), 1);
+
+    // an alert that went with its database has nothing to do with a new one of its name, and says nothing any longer
+    let gone = json!({"name": "one", "with_all": true});
+    assert_eq!(w.post("databases/remove", gone).await.0, StatusCode::OK);
+    let one = json!({"name": "one", "url": url, "manage": true});
+    assert_eq!(w.post("databases", one).await.0, StatusCode::OK);
+    assert_eq!(w.post("alerts", json!({"new": alert})).await.0, StatusCode::OK);
+    assert_eq!(messages(&w, 3).await[2]["title"], "Many");
+    assert_eq!(
+        w.get("alerts").await["alerts"][0]["status"]["log"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// One mailbox that is gone keeps the message from nobody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_mailbox_is_told() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let w = Window::new("mail").await;
+    *w.db.count.lock().unwrap() = 9;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let taken = Arc::new(Mutex::new(Vec::<String>::new()));
+    let all = taken.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = server.accept().await.unwrap();
+            let all = all.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let (mut to, mut text) = (String::new(), false);
+                write.write_all(b"220 here\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if text {
+                        if line == "." {
+                            text = false;
+                            all.lock().unwrap().push(to.clone());
+                            let _ = write.write_all(b"250 taken\r\n").await;
+                        }
+                        continue;
+                    }
+                    let said = if line.starts_with("RCPT") && line.contains("gone@") {
+                        "550 no such mailbox"
+                    } else if line.starts_with("RCPT") {
+                        to = line;
+                        "250 ok"
+                    } else if line.starts_with("DATA") {
+                        text = true;
+                        "354 go on"
+                    } else {
+                        "250 ok"
+                    };
+                    let _ = write.write_all(format!("{said}\r\n").as_bytes()).await;
+                }
+            });
+        }
+    });
+    let to = "gone@b.example, ann@b.example, ben@b.example";
+    let target = json!({"new": {"name": "mail", "kind": "mail", "server": "127.0.0.1", "port": port, "security": "none",
+        "from": "alerts@b.example", "to": to}});
+    let (status, said) = w.post("targets/try", target.clone()).await;
+    let said = said["error"].as_str().unwrap();
+    assert!(
+        status == 400 && said.contains("gone@b.example: ") && !said.contains("ann@"),
+        "{said}"
+    );
+    assert_eq!(taken.lock().unwrap().len(), 2);
+    assert_eq!(w.post("targets", target).await.0, StatusCode::OK);
+    let alert = json!({"name": "Many", "on": true, "db": "one", "index": "counted", "time_field": "t",
+        "metric": {"op": "count"}, "last_ms": 60_000, "every_ms": 600_000, "above": true, "limit": 5, "send": ["mail"]});
+    assert_eq!(w.post("alerts", json!({"new": alert})).await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(taken.lock().unwrap().len(), 4);
+    // the address is corrected, and the message arrives there at once
+    let right = json!({"old": "mail", "new": {"name": "mail", "kind": "mail", "server": "127.0.0.1", "port": port, "security": "none",
+        "from": "alerts@b.example", "to": to.replace("gone", "new")}});
+    assert_eq!(w.post("targets", right).await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let taken = taken.lock().unwrap();
+    assert!(taken.len() == 5 && taken[4].contains("new@b.example"), "{taken:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_cannot_be_deleted_keeps_no_new_line_away() {
     let w = Window::new("clean").await;
@@ -2104,6 +2252,129 @@ async fn passwords_are_not_guessed_quickly() {
     assert!(refused >= 30, "{refused}");
     assert!(other < Duration::from_secs(1), "{other:?}");
     assert!(began.elapsed() > Duration::from_secs(1));
+}
+
+/// While others try one password after another with someone's name, the browser of this person gets in.
+#[tokio::test(flavor = "multi_thread")]
+async fn guessing_keeps_nobody_out() {
+    let db = Database {
+        users: true,
+        ..Default::default()
+    };
+    let (url, c) = start(&db, &[]).await.unwrap();
+    let to = format!("{url}/api/login");
+    let sign_in = json!({"db": "db", "user": "reader", "password": "secret"});
+    let r = c
+        .post(&to)
+        .header("x-ryvista", "1")
+        .json(&sign_in)
+        .send()
+        .await
+        .unwrap();
+    let all: Vec<&str> = (r.headers().get_all("set-cookie").iter())
+        .map(|c| c.to_str().unwrap())
+        .collect();
+    assert!(all.len() == 2 && all[1].contains("-known=") && all[1].contains("HttpOnly") && all[1].contains("Max-Age"));
+    let known = all[1].split(';').next().unwrap().to_string();
+    assert!(!known.contains("reader"));
+    let wrong = json!({"db": "db", "user": "reader", "password": "x"});
+    let guesses: Vec<_> = (0..40)
+        .map(|_| {
+            let (c, to, wrong) = (c.clone(), to.clone(), wrong.clone());
+            tokio::spawn(async move {
+                loop {
+                    ask(&c, &to, "", wrong.clone()).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let began = std::time::Instant::now();
+    assert_eq!(ask(&c, &to, &known, sign_in.clone()).await.0, StatusCode::OK);
+    assert!(began.elapsed() < Duration::from_secs(1));
+    // (a mark that nobody gave out is worth nothing, and one of another name neither)
+    let (name, _) = known.split_once('=').unwrap();
+    let planted = format!("{name}={}", "a".repeat(32));
+    assert_eq!(ask(&c, &to, &planted, sign_in).await.0, StatusCode::TOO_MANY_REQUESTS);
+    guesses.iter().for_each(|g| g.abort());
+}
+
+/// A database that does not answer has places of its own, for signing in and for formulas.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_database_holds_up_no_other() {
+    let slow = Database {
+        users: true,
+        hangs: true,
+        ..Default::default()
+    };
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = format!("slow=http://{}", upstream.local_addr().unwrap());
+    let router = Router::new().fallback(database).with_state(slow);
+    tokio::spawn(async move { axum::serve(upstream, router).await });
+    let db = Database {
+        users: true,
+        ..Default::default()
+    };
+    let (url, c) = start(&db, &[&other]).await.unwrap();
+    let to = format!("{url}/api/login");
+    let sign_in = |db: &str| json!({"db": db, "user": "reader", "password": "secret"});
+    let post = |to: String, body: Value| {
+        let c = c.clone();
+        tokio::spawn(async move { ask(&c, &to, "", body).await })
+    };
+    let waiting: Vec<_> = (0..6).map(|_| post(to.clone(), sign_in("slow"))).collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let soon = Duration::from_secs(2);
+    let said = tokio::time::timeout(soon, ask(&c, &to, "", sign_in("db")))
+        .await
+        .unwrap();
+    assert_eq!(said.0, StatusCode::OK);
+    waiting.iter().for_each(|w| w.abort());
+
+    let (url, c) = start(&Database::default(), &[]).await.unwrap();
+    let to = format!("{url}/api/db/db/chart");
+    let chart = |index: &str| {
+        json!({"scope": {"index": index, "time": {"field": "t", "from": 0, "to": 1000}},
+            "metric": {"op": "formula", "field": "count() * 2"}})
+    };
+    let waiting: Vec<_> = (0..3).map(|_| post(to.clone(), chart("silent"))).collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, said) = tokio::time::timeout(soon, ask(&c, &to, "", chart("a"))).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{said}");
+    waiting.iter().for_each(|w| w.abort());
+}
+
+/// What was saved goes with the database when that gets another name, and there is room for very much of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_saved_follows_the_name() {
+    let mut w = Window::new("views").await;
+    let long = |n: usize| json!({"name": format!("{n}"), "view": format!("#index=a&db=one&q={}", "x".repeat(9_000))});
+    let mut all: Vec<Value> = (0..80).map(long).collect();
+    all.push(json!({"name": "other", "view": "#db=else&q=db%3Done"}));
+    all.push(json!({"name": "first", "view": "#q=db=one"}));
+    assert_eq!(w.post("saved", json!(all)).await.0, StatusCode::OK);
+    let alert = json!({"name": "a", "on": true, "db": "one", "index": "counted", "time_field": "t", "view": "#db=one&q=x",
+        "metric": {"op": "count"}, "last_ms": 60_000, "every_ms": 600_000, "above": true, "limit": 5, "send": []});
+    assert_eq!(w.post("alerts", json!({"new": alert})).await.0, StatusCode::OK);
+    let url = w.get("state").await["own"][0]["url"].clone();
+    let two = json!({"old": "one", "name": "two & more", "url": url, "manage": true});
+    assert_eq!(w.post("databases", two).await.0, StatusCode::OK);
+    w.begin().await;
+    let saved = w.get("state").await["saved"].as_array().unwrap().clone();
+    assert_eq!(saved.len(), 82);
+    let view = |n: usize| saved[n]["view"].as_str().unwrap();
+    assert!(
+        view(0).starts_with("#index=a&db=two+%26+more&q=xxx"),
+        "{}",
+        &view(0)[..60]
+    );
+    assert_eq!((view(80), view(81)), ("#db=else&q=db%3Done", "#q=db=one"));
+    let of_alert = &w.get("alerts").await["alerts"][0]["alert"];
+    assert_eq!(
+        (&of_alert["db"], &of_alert["view"]),
+        (&json!("two & more"), &json!("#db=two+%26+more&q=x"))
+    );
 }
 
 #[tokio::test]

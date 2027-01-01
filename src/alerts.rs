@@ -2,7 +2,7 @@
 //! program itself, so that one computer is enough. In the desktop program people set them up in the window; elsewhere they
 //! are in the config file, and the page only shows them.
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -192,13 +192,17 @@ enum State_ {
     Failed,
 }
 
+/// So many values over the limit are kept in mind.
+const KNOWN: usize = 1000;
+
 /// What a check found.
 enum Found {
     One(Option<f64>),
-    /// A number for each value of a field. `all`: there are no others.
+    /// A number for each value of a field. All that were over the limit before are among them, unless nothing is left of them.
+    /// `more`: there are others.
     Each {
         found: Vec<(String, Option<f64>)>,
-        all: bool,
+        more: bool,
     },
 }
 
@@ -255,21 +259,23 @@ struct Memory {
     empty: bool,
     groups: Vec<Group>,
     log: VecDeque<Entry>,
+    /// What people are told and has not arrived yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    letters: Vec<post::Letter>,
 }
 
 impl Memory {
-    /// `waiting`: what it had to tell last has not arrived yet, and is told again.
-    fn of(alert: &Alert, s: &Status, waiting: bool) -> Self {
-        let told = if waiting { s.state != State_::Ringing } else { s.told };
+    fn of(alert: &Alert, s: &Status, letters: Vec<post::Letter>) -> Self {
         Self {
             alert: alert.clone(),
             state: s.state,
             since: s.since,
             failed: s.failed.min(FAILED),
-            told,
-            empty: s.empty && told,
-            groups: if told { s.groups.clone() } else { Vec::new() },
+            told: s.told,
+            empty: s.empty,
+            groups: s.groups.clone(),
             log: s.log.clone(),
+            letters,
         }
     }
 
@@ -331,9 +337,10 @@ impl Status {
                 return news.then(|| Notice::new(format!("Not checked: {}", a.name), e));
             }
         };
+        let (mut least, mut beyond) = (false, Vec::new());
         let (value, over) = match found {
             Found::One(v) => (v, None),
-            Found::Each { found, all: whole } => {
+            Found::Each { found, more } => {
                 let worse = |x: f64, y: f64| if a.above { y.total_cmp(&x) } else { x.total_cmp(&y) };
                 let (mut all, mut silent): (Vec<_>, Vec<_>) = (vec![], vec![]);
                 for (name, v) in found {
@@ -343,9 +350,8 @@ impl Status {
                     }
                 }
                 // (what was too little and is not there at all now has not become more)
-                let still = |g: &&Group| {
-                    !a.above && (silent.contains(&g.name) || whole && all.iter().all(|(n, _)| *n != g.name))
-                };
+                let still =
+                    |g: &&Group| !a.above && (silent.contains(&g.name) || all.iter().all(|(n, _)| *n != g.name));
                 let counted = matches!(a.metric, Metric::Count {});
                 let still: Vec<_> = self.groups.iter().filter(still).collect();
                 let still = still
@@ -355,12 +361,16 @@ impl Status {
                 all.extend(still);
                 all.sort_by(|x, y| worse(x.1, y.1));
                 let value = all.first().map(|g| g.1);
+                // (the largest are looked at: when all of them are over the limit, others may be as well)
+                least = more && a.above && all.iter().all(|g| a.over(Some(g.1)));
                 all.retain(|g| a.over(Some(g.1)));
+                // (what does not fit is neither new nor over)
+                beyond = all.split_off(all.len().min(KNOWN));
                 (value, Some(all))
             }
         };
         let said = match &over {
-            Some(over) if !over.is_empty() => listed(a, over),
+            Some(over) if !over.is_empty() => listed(a, over, least),
             Some(_) => "nothing is over the limit".into(),
             None => a.said(value),
         };
@@ -391,10 +401,12 @@ impl Status {
         if let Some(over) = over {
             let before = std::mem::take(&mut self.groups);
             let since = |name: &str| before.iter().find(|g| g.name == name).map(|g| g.since);
-            new = over.iter().filter(|(n, _)| since(n).is_none()).cloned().collect();
+            if before.len() < KNOWN {
+                new = over.iter().filter(|(n, _)| since(n).is_none()).cloned().collect();
+            }
             gone = before
                 .iter()
-                .filter(|g| over.iter().all(|(n, _)| *n != g.name))
+                .filter(|g| over.iter().chain(&beyond).all(|(n, _)| *n != g.name))
                 .map(|g| g.name.clone())
                 .collect();
             let group = |(name, value): (String, f64)| Group {
@@ -409,10 +421,10 @@ impl Status {
         if rings && self.told && !(new.is_empty() && gone.is_empty()) {
             let mut text = vec![];
             if !new.is_empty() {
-                text.push(format!("{}, {}", listed(a, &new), a.limit()));
+                text.push(format!("{}, {}", listed(a, &new, false), a.limit()));
             }
             if !gone.is_empty() {
-                text.push(format!("no longer {}: {}", a.limit(), some(gone, NAME)));
+                text.push(format!("no longer {}: {}", a.limit(), some(gone, NAME, false)));
             }
             let title = if new.is_empty() {
                 format!("Partly over: {}", a.name)
@@ -431,7 +443,7 @@ impl Status {
                 let text = if gone.is_empty() {
                     format!("{said}, no longer {limit}")
                 } else {
-                    format!("no longer {limit}: {}", some(gone, NAME))
+                    format!("no longer {limit}: {}", some(gone, NAME, false))
                 };
                 (format!("Over: {}", a.name), text)
             };
@@ -452,20 +464,21 @@ fn short(text: &str, most: usize) -> String {
 }
 
 /// Names, and not too many of them for a message.
-fn some(mut names: Vec<String>, long: usize) -> String {
+fn some(mut names: Vec<String>, long: usize, least: bool) -> String {
     const MOST: usize = 10;
     let more = names.len().saturating_sub(MOST);
     names.truncate(MOST);
     let text = names.iter().map(|n| short(n, long)).collect::<Vec<_>>().join(", ");
     if more > 0 {
-        format!("{text} and {more} more")
+        format!("{text} and {}{more} more", if least { "at least " } else { "" })
     } else {
         text
     }
 }
 
 /// "pay: 132 documents in the last 5 minutes, web: 120"
-fn listed(a: &Alert, groups: &[(String, f64)]) -> String {
+/// `least`: there may be others.
+fn listed(a: &Alert, groups: &[(String, f64)], least: bool) -> String {
     let one = |(i, (name, v)): (usize, &(String, f64))| {
         let name = if name.is_empty() {
             "(empty)".into()
@@ -474,11 +487,11 @@ fn listed(a: &Alert, groups: &[(String, f64)]) -> String {
         };
         format!("{name}: {}", if i == 0 { a.said(Some(*v)) } else { a.number(*v) })
     };
-    some(groups.iter().enumerate().map(one).collect(), NAME + 120)
+    some(groups.iter().enumerate().map(one).collect(), NAME + 120, least)
 }
 
 /// What people are told.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Notice {
     pub title: String,
     pub text: String,
@@ -561,9 +574,16 @@ impl Alerts {
         };
         // (one that was changed in the meantime begins anew)
         let known = known.into_iter().filter(|m| kept.alerts.contains(&m.alert));
-        let now = known.map(|m| (m.alert.name.clone(), Watch::new(m.status()))).collect();
+        let letters = post::Letters::default();
+        let mut now = HashMap::new();
+        for mut m in known {
+            let name = m.alert.name.clone();
+            letters.restore(&name, std::mem::take(&mut m.letters));
+            now.insert(name, Watch::new(m.status()));
+        }
         Ok(Self {
             kept: Mutex::new(kept),
+            letters,
             now: Mutex::new(now),
             url,
             memory,
@@ -577,10 +597,9 @@ impl Alerts {
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
-        let waiting = self.letters.waiting();
         let all: Vec<Memory> = {
             let (kept, now) = (self.kept.lock().unwrap(), self.now.lock().unwrap());
-            let one = |a: &Alert| Some(Memory::of(a, &now.get(&a.name)?.status, waiting.contains(&a.name)));
+            let one = |a: &Alert| Some(Memory::of(a, &now.get(&a.name)?.status, self.letters.of(&a.name)));
             kept.alerts.iter().filter_map(one).collect()
         };
         keep::write(path, &all).inspect_err(|_| self.dirty.store(true, Ordering::Relaxed))
@@ -647,6 +666,9 @@ impl Alerts {
         self.change(|k| {
             for a in k.alerts.iter_mut().filter(|a| a.db == old) {
                 a.db = new.into();
+                if let Some(view) = crate::own::led_to(&a.view, old, new) {
+                    a.view = view;
+                }
             }
             Ok(())
         })
@@ -656,10 +678,27 @@ impl Alerts {
         if self.of_database(db).is_empty() {
             return Ok(());
         }
+        self.remove(|a| a.db == db)
+    }
+
+    /// Removes alerts, and all that is known of them: another one may get the name.
+    fn remove(&self, which: impl Fn(&Alert) -> bool) -> Result<(), Error> {
+        let mut gone = Vec::new();
         self.change(|k| {
-            k.alerts.retain(|a| a.db != db);
+            gone.extend(k.alerts.iter().filter(|a| which(a)).map(|a| a.name.clone()));
+            k.alerts.retain(|a| !which(a));
             Ok(())
-        })
+        })?;
+        for name in gone {
+            self.forget(&name);
+        }
+        self.new_to_keep();
+        Ok(())
+    }
+
+    fn forget(&self, name: &str) {
+        self.now.lock().unwrap().remove(name);
+        self.letters.alert_removed(name);
     }
 
     /// Someone signed in to this database: what could not be checked is checked at once.
@@ -677,14 +716,12 @@ impl Alerts {
         self.changed.notify_one();
     }
 
-    pub fn target(&self, name: &str) -> Option<Target> {
-        self.kept
-            .lock()
-            .unwrap()
-            .targets
-            .iter()
-            .find(|t| t.name == name)
-            .cloned()
+    /// Where an alert is told, when it still is told there.
+    pub fn target_of(&self, alert: &str, name: &str) -> Option<Target> {
+        let kept = self.kept.lock().unwrap();
+        let a = kept.alerts.iter().find(|a| a.name == alert)?;
+        let told = a.send.iter().any(|s| s == name);
+        kept.targets.iter().find(|t| told && t.name == name).cloned()
     }
 
     /// Writes down what happened to an alert.
@@ -735,8 +772,10 @@ impl Alerts {
 pub async fn run(app: Arc<App>) {
     // (a database that does not answer holds up only its own alerts)
     let mut places = HashMap::<String, Arc<Semaphore>>::new();
+    post::go_on(&app);
     loop {
         app.sessions.clean();
+        app.guesses.clean();
         let saved = app.clone();
         // (a disk may be far away, and slow)
         let saved = tokio::task::spawn_blocking(move || saved.alerts.save()).await;
@@ -774,7 +813,12 @@ impl Drop for Turn {
 }
 
 async fn one(app: &Arc<App>, a: &Alert, turn: u64) {
-    let found = value(app, a).await;
+    let before = {
+        let now = app.alerts.now.lock().unwrap();
+        let w = now.get(&a.name).filter(|w| w.turn == turn);
+        w.map(|w| w.status.groups.iter().map(|g| g.name.clone()).collect())
+    };
+    let found = value(app, a, before.unwrap_or_default()).await;
     let looked = {
         let now = app.alerts.now.lock().unwrap();
         let Some(w) = now.get(&a.name).filter(|w| w.turn == turn) else {
@@ -795,9 +839,9 @@ async fn one(app: &Arc<App>, a: &Alert, turn: u64) {
             return;
         }
         let wanted = kept.targets.iter().filter(|t| a.send.contains(&t.name));
-        wanted.map(|t| t.name.clone()).collect::<Vec<_>>()
+        wanted.cloned().collect::<Vec<_>>()
     };
-    let notice = match app.alerts.now.lock().unwrap().get_mut(&a.name) {
+    let (notice, letters) = match app.alerts.now.lock().unwrap().get_mut(&a.name) {
         Some(w) if w.turn == turn => {
             if let Some(warning) = warning {
                 w.status.looked = Some(Instant::now());
@@ -808,24 +852,27 @@ async fn one(app: &Arc<App>, a: &Alert, turn: u64) {
                 w.status.warning = warning;
             }
             let before = w.status.mark();
-            let notice = w.status.take(a, found);
+            let link = (app.alerts.url.as_ref())
+                .filter(|_| a.view.starts_with('#'))
+                .map(|url| format!("{url}/{}", a.view));
+            let notice = w.status.take(a, found).map(|n| Notice { link, ..n });
             if w.status.mark() != before || notice.is_some() {
                 app.alerts.dirty.store(true, Ordering::Relaxed);
             }
-            notice
+            // (while nobody can write down that it was told, and not what)
+            let tell = |n: &Notice| {
+                let of = |t: &Target| app.alerts.letters.tell(t, &a.name, n);
+                targets.iter().flat_map(of).collect()
+            };
+            let letters: Vec<u64> = notice.as_ref().map(tell).unwrap_or_default();
+            (notice, letters)
         }
-        _ => None,
+        _ => return,
     };
-    let Some(mut notice) = notice else { return };
-    notice.link = (app.alerts.url.as_ref())
-        .filter(|_| a.view.starts_with('#'))
-        .map(|url| format!("{url}/{}", a.view));
-    if let Some(tell) = &app.alerts.tell {
-        tell(&notice);
+    if let (Some(tell), Some(notice)) = (&app.alerts.tell, &notice) {
+        tell(notice);
     }
-    for target in targets {
-        post::tell(app, &target, &a.name, &notice);
-    }
+    post::send_all(app, letters);
 }
 
 /// What of an alert is not there: its index, or fields it needs. Empty: all of it is. Nothing when it cannot be found out.
@@ -852,8 +899,8 @@ async fn wrong(app: &App, a: &Alert) -> Option<String> {
     })
 }
 
-/// The number of an alert now. None when there was nothing to measure.
-async fn value(app: &App, a: &Alert) -> Result<Found, String> {
+/// The number of an alert now. None when there was nothing to measure. `before`: the values that were over the limit.
+async fn value(app: &App, a: &Alert, mut before: Vec<String>) -> Result<Found, String> {
     let text = |e: Error| match e.status {
         StatusCode::UNAUTHORIZED if app.own.is_some() => format!("sign in to {} first", a.db),
         StatusCode::UNAUTHORIZED => format!("{} needs a user in the config file", a.db),
@@ -863,17 +910,26 @@ async fn value(app: &App, a: &Alert) -> Result<Found, String> {
     // (elsewhere there are many people, and none of them has lent a login for this)
     let auth = app.own.as_ref().and_then(|_| app.sessions.any(&a.db));
     let (path, body) = a.request()?;
-    let v = db
-        .read_long(auth.as_ref(), Method::POST, &path, Some(body))
-        .await
-        .map_err(text)?;
-    if v["timed_out"] == true || v["_shards"]["failed"].as_u64().is_some_and(|n| n > 0) {
-        return Err(format!("{} gave only a part of the answer", a.db));
-    }
+    let ask = async |body: Value| {
+        let v = db.read_long(auth.as_ref(), Method::POST, &path, Some(body)).await;
+        let v = v.map_err(text)?;
+        if v["timed_out"] == true || v["_shards"]["failed"].as_u64().is_some_and(|n| n > 0) {
+            return Err(format!("{} gave only a part of the answer", a.db));
+        }
+        Ok(v)
+    };
+    let v = ask(body.clone()).await?;
     if a.by.is_some() {
-        let found = query::grouped(&a.metric, &v)?;
-        let all = found.len() < query::GROUPS;
-        return Ok(Found::Each { found, all });
+        let mut found = query::grouped(&a.metric, &v)?;
+        let more = found.len() >= query::GROUPS;
+        // those that were over the limit may still be, and not be among the first any longer
+        let known: HashSet<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+        before.retain(|name| !known.contains(name.as_str()));
+        if more && !before.is_empty() {
+            let v = ask(query::these_groups(body, &before)).await?;
+            found.extend(query::grouped(&a.metric, &v)?);
+        }
+        return Ok(Found::Each { found, more });
     }
     let docs = v["hits"]["total"]["value"].as_f64().unwrap_or(0.0);
     a.metric.value(&v["aggregations"], docs).map(Found::One)
@@ -965,10 +1021,13 @@ pub async fn put(State(app): Shared, Body(p): Body<Put<Alert>>) -> Reply {
     app.alerts.change(|k| place(&mut k.alerts, |a| &a.name, old, p.new))?;
     let mut now = app.alerts.now.lock().unwrap();
     // (what was found belongs to the alert as it was. What happened stays, and who was told that it rings hears when it is over)
-    let was = now.remove(old.unwrap_or(&name)).map(|w| w.status).unwrap_or_default();
-    if let Some(old) = old {
-        app.alerts.letters.alert_renamed(old, &name);
+    let was = now.remove(old.unwrap_or(&name)).map(|w| w.status);
+    match old {
+        Some(old) => app.alerts.letters.alert_renamed(old, &name),
+        None => app.alerts.letters.alert_removed(&name),
     }
+    // (a new one has nothing to do with one that had its name)
+    let was = was.filter(|_| old.is_some()).unwrap_or_default();
     let status = Status {
         log: was.log,
         told: was.told,
@@ -983,13 +1042,7 @@ pub async fn put(State(app): Shared, Body(p): Body<Put<Alert>>) -> Reply {
 }
 
 pub async fn remove(State(app): Shared, Body(n): Body<Named>) -> Reply {
-    app.alerts.change(|k| {
-        k.alerts.retain(|a| a.name != n.name);
-        Ok(())
-    })?;
-    app.alerts.now.lock().unwrap().remove(&n.name);
-    app.alerts.letters.alert_removed(&n.name);
-    app.alerts.new_to_keep();
+    app.alerts.remove(|a| a.name == n.name)?;
     Ok(Json(json!({})))
 }
 
@@ -1019,6 +1072,7 @@ pub async fn put_target(State(app): Shared, Body(p): Body<Put<Target>>) -> Reply
     if let Some(old) = &p.old {
         app.alerts.letters.target_renamed(old, &name);
     }
+    app.alerts.letters.again();
     Ok(Json(json!({})))
 }
 
@@ -1028,6 +1082,8 @@ pub async fn remove_target(State(app): Shared, Body(n): Body<Named>) -> Reply {
         k.alerts.iter_mut().for_each(|a| a.send.retain(|s| *s != n.name));
         Ok(())
     })?;
+    app.alerts.letters.target_removed(&n.name);
+    app.alerts.new_to_keep();
     Ok(Json(json!({})))
 }
 
@@ -1038,7 +1094,15 @@ pub async fn try_target(State(app): Shared, Body(p): Body<Put<Target>>) -> Reply
     }
     let target = complete(&app, p.old.as_deref(), p.new)?;
     let notice = Notice::new("Ryvista".into(), "This is a test: messages arrive here.".into());
-    send::send(&target, &notice).await?;
+    let mut wrong = Vec::new();
+    for to in target.boxes() {
+        if let Err(e) = send::send(&target, &to, &notice).await {
+            wrong.push(if to.is_empty() { e } else { format!("{to}: {e}") });
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("; ").into());
+    }
     Ok(Json(json!({})))
 }
 
@@ -1097,7 +1161,13 @@ mod tests {
         let mut take = |all: &[(&str, f64)]| {
             let all = all.iter().map(|(n, v)| (n.to_string(), Some(*v))).collect();
             let told = s
-                .take(&a, Ok(Found::Each { found: all, all: true }))
+                .take(
+                    &a,
+                    Ok(Found::Each {
+                        found: all,
+                        more: false,
+                    }),
+                )
                 .map(|n| (n.title, n.text));
             let names: Vec<_> = s.groups.iter().map(|g| g.name.clone()).collect();
             (told, names.join(" "))
@@ -1159,26 +1229,23 @@ mod tests {
     fn what_is_silent_stays_so() {
         let (mut a, mut s) = (alert(false, 10.0), Status::default());
         a.by = Some("service".into());
-        let each = |found: &[(&str, Option<f64>)], all| {
+        let each = |found: &[(&str, Option<f64>)], more| {
             let found = found.iter().map(|(n, v)| (n.to_string(), *v)).collect();
-            Ok(Found::Each { found, all })
+            Ok(Found::Each { found, more })
         };
         let text = s
-            .take(&a, each(&[("pay", Some(0.0)), ("web", Some(50.0))], true))
+            .take(&a, each(&[("pay", Some(0.0)), ("web", Some(50.0))], false))
             .unwrap()
             .text;
         assert_eq!(text, "pay: 0 documents in the last 5 minutes, less than 10");
         // after a day the database does not know it any longer
-        assert!(s.take(&a, each(&[("web", Some(50.0))], true)).is_none());
+        assert!(s.take(&a, each(&[("web", Some(50.0))], false)).is_none());
         assert!(s.take(&a, each(&[], true)).is_none());
         assert_eq!((s.state, s.groups.len(), s.value), (State_::Ringing, 1, Some(0.0)));
         assert_eq!(
             s.take(&a, each(&[("pay", Some(10.0))], true)).unwrap().title,
             "Over: Errors"
         );
-        // (among very many values one that is missing may only be less frequent)
-        assert!(s.take(&a, each(&[("pay", Some(1.0))], false)).is_some());
-        assert!(s.take(&a, each(&[("web", Some(50.0))], false)).is_some());
         // a number that cannot be measured any longer
         a.metric = serde_json::from_value(json!({"op": "avg", "field": "ms"})).unwrap();
         assert!(s.take(&a, each(&[("pay", Some(1.0))], true)).is_some());
@@ -1193,7 +1260,7 @@ mod tests {
         let found = (0..50)
             .map(|i| (format!("{i}\n{}", "ж".repeat(600)), Some(5.0)))
             .collect();
-        let text = s.take(&a, Ok(Found::Each { found, all: true })).unwrap().text;
+        let text = s.take(&a, Ok(Found::Each { found, more: false })).unwrap().text;
         assert!(text.chars().count() < 1500 && !text.contains('\n'), "{text}");
         for _ in 0..FAILED - 1 {
             s.take(&a, Err("x".repeat(9000)));
@@ -1246,25 +1313,63 @@ mod tests {
         assert!(gap.contains("every hour") && gap.contains("last 5 minutes"), "{gap}");
     }
 
+    /// Only the largest hundred come from the database: the others that were over the limit are asked for by their names.
+    #[test]
+    fn very_many_values_are_over_the_limit() {
+        let (mut a, mut s) = (alert(true, 10.0), Status::default());
+        a.by = Some("address".into());
+        let each = |all: &[std::ops::Range<u32>], v: f64| {
+            let all = all.iter().cloned().flatten();
+            let found = all.map(|n| (format!("{n:05}"), Some(v))).collect();
+            Ok(Found::Each { found, more: true })
+        };
+        let text = s.take(&a, each(&[0..50, 50..100], 20.0)).unwrap().text;
+        assert!(text.contains("00009: 20 and at least 90 more, more than 10"), "{text}");
+        let text = s.take(&a, each(&[50..150, 0..50], 20.0)).unwrap().text;
+        assert!(
+            text.contains("00100: 20 documents") && !text.contains("no longer"),
+            "{text}"
+        );
+        assert!(s.take(&a, each(&[20..120, 0..20, 120..150], 21.0)).is_none());
+        // one of them is gone
+        let text = s.take(&a, each(&[20..120, 1..20, 120..150], 21.0)).unwrap().text;
+        assert_eq!(text, "no longer more than 10: 00000");
+        // and there is an end to what is kept in mind
+        assert!(s.take(&a, each(&[0..50, 50..5000], 21.0)).is_some());
+        assert_eq!(s.groups.len(), KNOWN);
+        assert!(s.take(&a, each(&[3000..5000, 0..KNOWN as u32], 21.0)).is_none());
+        let body = query::these_groups(a.request().unwrap().1, &["x".into(), "y".into()]);
+        let terms = &body["aggs"]["split"]["terms"];
+        assert_eq!((&terms["include"], &terms["size"]), (&json!(["x", "y"]), &json!(2)));
+    }
+
     #[test]
     fn what_was_told_is_known_after_a_restart() {
         let a = alert(true, 100.0);
-        let again = |s: &Status, waiting: bool| {
-            let text = serde_json::to_string(&Memory::of(&a, s, waiting)).unwrap();
+        let again = |s: &Status| {
+            let text = serde_json::to_string(&Memory::of(&a, s, Vec::new())).unwrap();
             serde_json::from_str::<Memory>(&text).unwrap().status()
         };
         let take = |s: &mut Status, v: f64| s.take(&a, Ok(Found::One(Some(v)))).map(|n| n.title);
         let mut s = Status::default();
         assert!(take(&mut s, 132.0).is_some());
         // it rings on, and people know
-        let mut same = again(&s, false);
+        let mut same = again(&s);
         assert_eq!((take(&mut same, 140.0), same.since, same.log.len()), (None, s.since, 1));
-        assert_eq!(take(&mut again(&s, false), 3.0).unwrap(), "Over: Errors");
-        // the message was still on its way: it goes out again
-        assert_eq!(take(&mut again(&s, true), 140.0).unwrap(), "Errors");
+        assert_eq!(take(&mut again(&s), 3.0).unwrap(), "Over: Errors");
+        // the database was not there either, when the program ended
+        let mut failed = again(&s);
+        for _ in 0..FAILED {
+            failed.take(&a, Err("gone".into()));
+        }
+        assert_eq!(take(&mut again(&failed), 3.0).unwrap(), "Over: Errors");
+        let mut never = Status::default();
+        for _ in 0..FAILED {
+            never.take(&a, Err("gone".into()));
+        }
+        assert_eq!(take(&mut again(&never), 3.0).unwrap(), "Checked again: Errors");
         assert!(take(&mut s, 3.0).is_some());
-        assert_eq!(take(&mut again(&s, false), 3.0), None);
-        assert_eq!(take(&mut again(&s, true), 3.0).unwrap(), "Over: Errors");
+        assert_eq!(take(&mut again(&s), 3.0), None);
     }
 
     #[test]

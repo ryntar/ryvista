@@ -72,7 +72,7 @@ export function App() {
     try {
       const s = await api.setup()
       if (s.own && !location.hash && last()) { history.replaceState(null, '', last()); dispatchEvent(new PopStateEvent('popstate')) }
-      if (s.own) useFile(s.saved)
+      if (s.own) useFile(s.saved).catch(e => setError(`What you have saved is not in the file of Ryvista yet: ${(e as Error).message}`))
       setSetup(s)
     } catch (e) { setError((e as Error).message) }
   }, [])

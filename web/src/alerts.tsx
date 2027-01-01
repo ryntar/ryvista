@@ -17,6 +17,8 @@ const LAST = [1, 5, 10, 15, 30, 60, 180, 720, 1440, 10_080].map(m => m * MINUTE)
 const EVERY = [10_000, 30_000, MINUTE, 5 * MINUTE, 15 * MINUTE, 60 * MINUTE, 1440 * MINUTE]
 /** How many pieces of time the form shows, to choose a limit by. */
 const PIECES = 48
+/** So many values of a field are listed. */
+const SHOWN = 100
 const length = (ms: number) => { const name = stepName(ms); return /^\d/.test(name) ? name : `1 ${name}` }
 const on = (n: number) => moment(n, 1000)
 /** What is written between two looks, and before the time of the second one, is seen by neither. */
@@ -73,7 +75,7 @@ function One({ alert: a, status: s, changeable, onEdit, onTurn, onRemove, onOpen
       <p class="soft">{a.above ? 'More' : 'Less'} than <b>{short(a.limit)}</b> {measured(a)} in the last {stepName(a.last_ms)}{a.by && <>, for any <b>{a.by}</b></>}, {a.index} in {a.db}{a.query && <>, <code>{a.query}</code></>}{a.filters.map(f => `, ${words(f)[0]}${f.field}${words(f)[1]}`)}. Checked every {stepName(a.every_ms)}{a.send.length > 0 && `, tells ${a.send.join(', ')}`}.</p>
       {a.on && s.warning && <p class="warn-text">It cannot ring: {s.warning}.</p>}
       {a.on && gap(a) && <p class="warn-text">{gap(a)}</p>}
-      {a.on && !s.error && s.groups.length > 0 && <ul class="groups small">{s.groups.map(g => <li key={g.name}><button class="link" title="Show its documents" onClick={() => onOpen(g.name)}>{g.name || '(empty)'}</button> <b>{short(g.value)}</b> <span class="soft">since {on(g.since)}</span></li>)}</ul>}
+      {a.on && !s.error && s.groups.length > 0 && <ul class="groups small">{s.groups.slice(0, SHOWN).map(g => <li key={g.name}><button class="link" title="Show its documents" onClick={() => onOpen(g.name)}>{g.name || '(empty)'}</button> <b>{short(g.value)}</b> <span class="soft">since {on(g.since)}</span></li>)}{s.groups.length > SHOWN && <li class="soft">and {s.groups.length - SHOWN} more</li>}</ul>}
       {a.on && (s.error ? <p class="error">{s.error}</p> : s.checked > 0 && <p><b>{s.value === null ? 'Nothing to measure' : a.by ? `${a.above ? 'At most' : 'At least'} ${short(s.value)}` : short(s.value)}</b> <span class="soft">at {on(s.checked)}, {name.toLowerCase()} since {on(s.since)}</span></p>)}
       <p class="row small">{s.log.length > 0 && <button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>What happened</button>}<span class="space" />{open && changeable && <Sure label="Remove this alert" ask={`Nobody is told of "${a.name}" any longer.`} yes="Remove it" onYes={onRemove} />}</p>
       {open && <ul class="log small">{s.log.map((l, i) => <li key={i}><span class="soft">{on(l.at)}</span> {l.text}</li>)}</ul>}

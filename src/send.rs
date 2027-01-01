@@ -3,6 +3,7 @@ use std::{sync::LazyLock, time::Duration};
 
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    address::Envelope,
     message::{Mailbox, header::ContentType},
     transport::smtp::authentication::Credentials,
 };
@@ -113,6 +114,15 @@ impl Target {
             ) if server == s && user == u => take(password, p),
             (Way::Web { url }, Way::Web { url: u }) => take(url, u),
             _ => {}
+        }
+    }
+
+    /// Each mailbox gets a letter of its own: one that is gone keeps none from the others. Elsewhere there is one place, without
+    /// a name.
+    pub fn boxes(&self) -> Vec<String> {
+        match &self.way {
+            Way::Mail { to, .. } => to.split(',').map(|to| to.trim().to_string()).collect(),
+            _ => vec![String::new()],
         }
     }
 
@@ -241,8 +251,8 @@ fn web(n: &Notice, link: &str) -> Value {
     })
 }
 
-/// Errors never have a token or an address with one in them.
-pub async fn send(target: &Target, n: &Notice) -> Result<(), String> {
+/// `to`: one of its boxes. Errors never have a token or an address with one in them.
+pub async fn send(target: &Target, to: &str, n: &Notice) -> Result<(), String> {
     let link = n.link.as_ref().map(|l| format!("\n{l}")).unwrap_or_default();
     match &target.way {
         Way::Telegram { token, chat, server } => {
@@ -260,11 +270,14 @@ pub async fn send(target: &Target, n: &Notice) -> Result<(), String> {
             user,
             password,
             from,
-            to,
+            to: all,
         } => {
+            let (from, to) = (mailbox(from)?, mailbox(to)?);
+            let way = Envelope::new(Some(from.email.clone()), vec![to.email]).map_err(|e| e.to_string())?;
             let mail = Message::builder().header(ContentType::TEXT_PLAIN).message_id(None);
-            let mut mail = mail.from(mailbox(from)?).subject(&n.title);
-            for to in mailboxes(to)? {
+            let mut mail = mail.from(from).subject(&n.title).envelope(way);
+            // (everyone sees who else was told)
+            for to in mailboxes(all)? {
                 mail = mail.to(to);
             }
             let mail = mail.body(format!("{}{link}\n", n.text)).map_err(|e| e.to_string())?;

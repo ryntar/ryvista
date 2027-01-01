@@ -14,9 +14,9 @@ function here(): Saved[] {
 }
 
 /** `kept`: what is in the file of the program. Nothing: it never kept any, and takes those from before there was one. */
-export function useFile(kept: Saved[] | null) {
+export async function useFile(kept: Saved[] | null) {
   own = kept ?? here()
-  if (!kept && own.length) void api.putSaved(own).catch(() => {})
+  if (!kept && own.length) await api.putSaved(own)
 }
 
 export const saved = (): Saved[] => own ?? here()

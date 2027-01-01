@@ -25,6 +25,27 @@ struct Kept {
     databases: Vec<Database>,
 }
 
+/// The address of a view that leads to the database `old`, leading to `new`. None: it does not. Nothing else in it changes.
+pub fn led_to(view: &str, old: &str, new: &str) -> Option<String> {
+    let of = |part: &str| {
+        let u = reqwest::Url::parse(&format!("http://x/?{part}")).ok()?;
+        let (name, value) = u.query_pairs().next()?;
+        (name == "db" && value == old).then_some(())
+    };
+    let mut to = reqwest::Url::parse("http://x/").expect("an address");
+    to.query_pairs_mut().append_pair("db", new);
+    let mut any = false;
+    let parts = view.strip_prefix('#')?.split('&').map(|part| match of(part) {
+        Some(()) => {
+            any = true;
+            to.query().unwrap_or_default()
+        }
+        None => part,
+    });
+    let text = parts.collect::<Vec<_>>().join("&");
+    any.then(|| format!("#{text}"))
+}
+
 pub struct Own {
     path: PathBuf,
     /// Where the files people save go.
@@ -77,6 +98,18 @@ impl Own {
         keep::write(&self.path.with_file_name(VIEWS), &all)?;
         *views = Some(all);
         Ok(())
+    }
+
+    /// A database has another name, and what was saved leads to it all the same.
+    pub fn rename_in_views(&self, old: &str, new: &str) -> Result<(), String> {
+        let Some(mut all) = self.views() else { return Ok(()) };
+        let mut any = false;
+        for v in &mut all {
+            if let Some(view) = led_to(&v.view, old, new) {
+                (v.view, any) = (view, true);
+            }
+        }
+        if any { self.put_views(all) } else { Ok(()) }
     }
 
     pub fn databases(&self) -> Vec<Database> {

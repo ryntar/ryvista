@@ -43,6 +43,7 @@ pub struct Db {
     /// The user of the config file: everyone reads as this one.
     pub fixed: Option<HeaderValue>,
     turns: Arc<Turns>,
+    pub door: Arc<Door>,
     /// Asked by this program itself, and not by people.
     working: bool,
     /// Things in it may be changed, and not only read.
@@ -62,6 +63,7 @@ struct Client {
     url: String,
 }
 
+#[derive(Clone)]
 struct Settings {
     url: reqwest::Url,
     certs: Option<Vec<reqwest::Certificate>>,
@@ -211,6 +213,17 @@ fn secret(text: String) -> Result<HeaderValue, String> {
     Ok(v)
 }
 
+pub fn parsed(answer: &[u8]) -> Result<Value, Error> {
+    serde_json::from_slice(answer)
+        .map_err(|_| Error::new(StatusCode::BAD_GATEWAY, "The answer of the database is no JSON"))
+}
+
+/// So many passwords are checked at the same time in one database, and so many of people who were signed in before.
+pub struct Door {
+    pub any: Semaphore,
+    pub known: Semaphore,
+}
+
 impl Db {
     pub fn new(d: &Database) -> Result<Self, String> {
         Self::open(d).map_err(|e| format!("{}: {e}", d.name))
@@ -249,6 +262,11 @@ impl Db {
             way: way.into(),
             fixed,
             turns: Turns::new().into(),
+            door: Door {
+                any: Semaphore::new(4),
+                known: Semaphore::new(4),
+            }
+            .into(),
             working: false,
             manage: d.manage,
             within: None,
@@ -278,7 +296,8 @@ impl Db {
             Way::Through(t) => {
                 let (settings, way) = &**t;
                 let failed = |e| Error::new(StatusCode::BAD_GATEWAY, format!("{} cannot be reached: {e}", self.name));
-                way.open(|at| settings.client(Some(at))).await.map_err(failed)
+                let settings = settings.clone();
+                way.open(move |at| settings.client(Some(at))).await.map_err(failed)
             }
         }
     }
@@ -373,9 +392,19 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, Error> {
+        parsed(&self.long(auth, method, path, body).await?)
+    }
+
+    /// The same, before it is taken apart.
+    pub async fn long(
+        &self,
+        auth: Option<&HeaderValue>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Vec<u8>, Error> {
         let (answer, _turn) = self.send(auth, method, path, body.map(text)).await?;
-        serde_json::from_slice(&upto(answer, 16 * SMALL).await?)
-            .map_err(|_| Error::new(StatusCode::BAD_GATEWAY, "The answer of the database is no JSON"))
+        upto(answer, 16 * SMALL).await
     }
 
     /// Sends many documents at once.

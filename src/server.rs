@@ -1,6 +1,7 @@
 //! The page and the short API behind it.
 use std::{
     collections::HashMap,
+    hash::{BuildHasher, RandomState},
     io::Write,
     sync::{Arc, Mutex, OnceLock, RwLock},
     task::Poll,
@@ -13,7 +14,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts},
     middleware::{self, Next},
-    response::{IntoResponse, Redirect, Response},
+    response::{AppendHeaders, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use futures_util::{StreamExt, stream};
@@ -47,6 +48,11 @@ const PLACES: usize = 20;
 const REQUEST: usize = 512 << 10;
 /// The longest one of someone who has not signed in.
 const LOGIN: usize = 16 << 10;
+/// All that was saved in the window: it is sent as a whole.
+const VIEWS: usize = 16 << 20;
+/// So many names a browser was signed in with are known again, and for so long (30 days).
+const KNOWN: usize = 8;
+const KNOWN_FOR: u32 = 30 * 86_400;
 /// Objects and lists in one request. In memory each takes up to a hundred times the room it has in the text.
 const PARTS: usize = 20_000;
 
@@ -166,11 +172,14 @@ impl Sessions {
 /// A database and a name in it.
 type Who = (String, String);
 
-/// Passwords that were wrong. Who guesses waits longer and longer, and nobody is locked out.
+/// Passwords that were wrong. Who guesses waits longer and longer, and nobody is locked out: a browser that was signed in with
+/// this name before does not wait together with everyone who knows the name.
+#[derive(Default)]
 pub struct Guesses {
-    all: Mutex<HashMap<Who, Guess>>,
-    /// So many passwords are checked at the same time, of all people.
-    checks: Semaphore,
+    /// By a number for the name: anyone may send names, and as long ones as they like.
+    all: Mutex<HashMap<u64, Guess>>,
+    /// What these numbers and the marks are made with. Nobody else knows it, and it is another one after a restart.
+    keys: [RandomState; 2],
 }
 
 #[derive(Clone)]
@@ -181,16 +190,22 @@ struct Guess {
     waiting: Arc<Semaphore>,
 }
 
-impl Default for Guesses {
-    fn default() -> Self {
-        Self {
-            all: Default::default(),
-            checks: Semaphore::new(4),
-        }
-    }
-}
-
 impl Guesses {
+    fn number(&self, who: &Who, known: bool) -> u64 {
+        self.keys[0].hash_one((who, known))
+    }
+
+    /// What a browser gets that was signed in with this name.
+    fn mark(&self, who: &Who) -> String {
+        let half = |k: &RandomState| k.hash_one((who, "mark"));
+        format!("{:016x}{:016x}", half(&self.keys[0]), half(&self.keys[1]))
+    }
+
+    /// Forgets names nobody has tried for a while.
+    pub fn clean(&self) {
+        self.all.lock().unwrap().retain(|_, g| g.last.elapsed() < FORGOTTEN);
+    }
+
     /// So long after the last wrong password the next one is looked at.
     fn pause(wrong: u32) -> Duration {
         match wrong {
@@ -200,8 +215,8 @@ impl Guesses {
     }
 
     /// Waits as long as this name has to. The permit is one of the places for it.
-    async fn turn(&self, who: &Who) -> Result<Option<OwnedSemaphorePermit>, Error> {
-        let Some(g) = self.all.lock().unwrap().get(who).cloned() else {
+    async fn turn(&self, who: u64) -> Result<Option<OwnedSemaphorePermit>, Error> {
+        let Some(g) = self.all.lock().unwrap().get(&who).cloned() else {
             return Ok(None);
         };
         let Ok(place) = g.waiting.try_acquire_owned() else {
@@ -212,21 +227,22 @@ impl Guesses {
         Ok(Some(place))
     }
 
-    fn right(&self, who: &Who) {
-        self.all.lock().unwrap().remove(who);
+    fn right(&self, who: u64) {
+        self.all.lock().unwrap().remove(&who);
     }
 
-    fn wrong(&self, who: &Who) {
+    fn wrong(&self, who: &Who, known: bool) {
+        let number = self.number(who, known);
         let mut all = self.all.lock().unwrap();
-        if !all.contains_key(who) && all.len() >= NAMES {
+        if !all.contains_key(&number) && all.len() >= NAMES {
             all.retain(|_, g| g.last.elapsed() < FORGOTTEN);
             if all.len() >= NAMES
-                && let Some(oldest) = all.iter().min_by_key(|(_, g)| g.last).map(|(w, _)| w.clone())
+                && let Some(oldest) = all.iter().min_by_key(|(_, g)| g.last).map(|(w, _)| *w)
             {
                 all.remove(&oldest);
             }
         }
-        let g = all.entry(who.clone()).or_insert_with(|| Guess {
+        let g = all.entry(number).or_insert_with(|| Guess {
             wrong: 0,
             last: Instant::now(),
             waiting: Arc::new(Semaphore::new(PLACES)),
@@ -259,7 +275,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/targets/remove", post(alerts::remove_target))
         .route("/targets/try", post(alerts::try_target))
         .route("/file/{name}", post(save_file).layer(DefaultBodyLimit::disable()))
-        .route("/saved", post(put_views))
+        .route("/saved", post(put_views).layer(DefaultBodyLimit::max(VIEWS)))
         .route_layer(middleware::from_fn_with_state(app.clone(), window));
     let door = Router::new()
         .route("/login", post(login))
@@ -523,7 +539,11 @@ async fn bytes(request: Request, app: &Arc<App>) -> Result<Bytes, Error> {
         return Err(Error::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, text));
     }
     let bytes = Bytes::from_request(request, app).await;
-    bytes.map_err(|e| Error::new(e.status(), e.body_text()))
+    bytes.map_err(|e| match e.status() {
+        // (the words of the library say nothing to people)
+        StatusCode::PAYLOAD_TOO_LARGE => Error::new(e.status(), "This is more than Ryvista takes at once"),
+        status => Error::new(status, e.body_text()),
+    })
 }
 
 fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
@@ -575,6 +595,17 @@ impl App {
 
     fn login(&self, name: &str, headers: &HeaderMap) -> Option<HeaderValue> {
         self.session(headers).and_then(|id| self.sessions.get(id, name))
+    }
+
+    /// The cookie with the marks of names this browser was signed in with.
+    fn known_as(&self) -> String {
+        format!("{}-known", self.cookie.get().map_or("ryvista", String::as_str))
+    }
+
+    fn marks<'a>(&self, headers: &'a HeaderMap) -> impl Iterator<Item = &'a str> + use<'a> {
+        let all = cookie(headers, &self.known_as()).unwrap_or_default().split('.');
+        all.filter(|m| m.len() == 32 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+            .take(KNOWN)
     }
 
     fn session<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
@@ -637,9 +668,13 @@ impl App {
 
     /// (It ends with the browser, and the session after twelve hours without a request: no one who works is signed out)
     fn cookie_of(&self, id: &str) -> HeaderValue {
-        let secure = if self.secure { "; Secure" } else { "" };
         let name = self.cookie.get().map_or("ryvista", String::as_str);
-        let text = format!("{name}={id}; Path=/; HttpOnly; SameSite=Strict{secure}");
+        self.for_this_page(&format!("{name}={id}"))
+    }
+
+    fn for_this_page(&self, cookie: &str) -> HeaderValue {
+        let secure = if self.secure { "; Secure" } else { "" };
+        let text = format!("{cookie}; Path=/; HttpOnly; SameSite=Strict{secure}");
         HeaderValue::from_str(&text).expect("plain text")
     }
 }
@@ -721,19 +756,23 @@ async fn login(State(app): Shared, headers: HeaderMap, Body(l): Body<Login>) -> 
     };
     // (a key is too long to be guessed)
     let who = l.api_key.trim().is_empty().then(|| (l.db.clone(), l.user.clone()));
+    let mark = who.as_ref().map(|who| app.guesses.mark(who));
+    let known = mark.as_ref().is_some_and(|m| app.marks(&headers).any(|x| x == m));
     let _try = match &who {
-        Some(who) => Some(app.guesses.turn(who).await?),
+        Some(who) => Some(app.guesses.turn(app.guesses.number(who, known)).await?),
         None => None,
     };
-    let turn = app.guesses.checks.acquire().await.expect("it is never closed");
+    let places = if known { &db.door.known } else { &db.door.any };
+    let turn = places.acquire().await.expect("it is never closed");
     let said = db
+        .brief()
         .read(Some(&auth), Method::GET, "/_security/_authenticate", None)
         .await;
     drop(turn);
     match said {
-        Ok(_) => who.iter().for_each(|who| app.guesses.right(who)),
+        Ok(_) => (who.iter()).for_each(|who| app.guesses.right(app.guesses.number(who, known))),
         Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-            who.iter().for_each(|who| app.guesses.wrong(who));
+            who.iter().for_each(|who| app.guesses.wrong(who, known));
             // (slow enough to make guessing hopeless, on top of what the database does)
             tokio::time::sleep(Duration::from_millis(500)).await;
             return Err(Error::new(StatusCode::FORBIDDEN, "The database does not accept this"));
@@ -753,7 +792,14 @@ async fn login(State(app): Shared, headers: HeaderMap, Body(l): Body<Login>) -> 
     let id = app.sessions.add(app.session(&headers), &l.db, auth);
     app.alerts.signed_in(&l.db);
     app.follows.signed_in(&l.db);
-    Ok(([(header::SET_COOKIE, app.cookie_of(&id))], Json(json!({}))).into_response())
+    let mut cookies = vec![(header::SET_COOKIE, app.cookie_of(&id))];
+    if let Some(mark) = mark {
+        let others = app.marks(&headers).filter(|m| *m != mark);
+        let all: Vec<&str> = [mark.as_str()].into_iter().chain(others).take(KNOWN).collect();
+        let text = format!("{}={}; Max-Age={KNOWN_FOR}", app.known_as(), all.join("."));
+        cookies.push((header::SET_COOKIE, app.for_this_page(&text)));
+    }
+    Ok((AppendHeaders(cookies), Json(json!({}))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -810,8 +856,9 @@ async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Val
     if let Some(was) = was.filter(|x| x.name != name) {
         // what looks into it or writes into it knows it by its name
         let rename = |old: &str, new: &str| {
-            let alerts = app.alerts.rename_database(old, new);
-            alerts.and_then(|()| app.follows.rename_database(old, new))
+            own.rename_in_views(old, new)?;
+            app.alerts.rename_database(old, new)?;
+            app.follows.rename_database(old, new)
         };
         if let Err(e) = rename(&was.name, &name) {
             let _ = rename(&name, &was.name);
@@ -982,9 +1029,11 @@ async fn places(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<P
     match r.last()? {
         None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
         Some(last) => {
-            // (such an answer is taken apart here, and takes many times its length)
+            let answer = db.long(auth.as_ref(), Method::POST, &path, body).await?;
+            // (such an answer is taken apart here, and takes many times its length. A slow database has no place for this)
             let _turn = app.formulas.acquire().await.expect("it is never closed");
-            let v = db.read_long(auth.as_ref(), Method::POST, &path, body).await?;
+            let v = db::parsed(&answer)?;
+            drop(answer);
             Ok(Json(last(v)).into_response())
         }
     }
@@ -996,9 +1045,11 @@ async fn chart(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<Ch
     match r.last()? {
         None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
         Some(last) => {
-            // (such an answer is taken apart here, and takes many times its length)
+            let answer = db.long(auth.as_ref(), Method::POST, &path, body).await?;
+            // (such an answer is taken apart here, and takes many times its length. A slow database has no place for this)
             let _turn = app.formulas.acquire().await.expect("it is never closed");
-            let v = db.read_long(auth.as_ref(), Method::POST, &path, body).await?;
+            let v = db::parsed(&answer)?;
+            drop(answer);
             Ok(Json(last(v)).into_response())
         }
     }

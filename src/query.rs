@@ -959,6 +959,13 @@ pub fn groups(scope: &Scope, metric: &Metric, by: &str, above: bool) -> Result<V
     }))
 }
 
+/// The same question about these values only.
+pub fn these_groups(mut body: Value, names: &[String]) -> Value {
+    let terms = &mut body["aggs"]["split"]["terms"];
+    (terms["include"], terms["size"]) = (json!(names), json!(names.len()));
+    body
+}
+
 /// What came out of `groups`: the values and their numbers.
 pub fn grouped(metric: &Metric, v: &Value) -> Result<Vec<(String, Option<f64>)>, String> {
     let mut out = Vec::new();
