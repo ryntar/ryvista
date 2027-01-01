@@ -150,7 +150,7 @@ export const isPlace = (f: Field) => f.type === 'geo_point'
 export function suggest(fields: Field[], time: boolean): Panel[] {
   const find = (...names: RegExp[]) => names.map(n => fields.find(f => f.exact && n.test(f.name))?.exact).find(Boolean) ?? ''
   const level = find(/^(log\.)?(level|severity|loglevel)$/i, /(^|\.)(status|response|status_code)$/i)
-  const source = find(/^service(\.name)?$/i, /^(host|agent|app|application)(\.name)?$/i, /^kubernetes\..*name$/i) || find(/.*/)
+  const source = find(/^service(\.name)?$/i, /^(host|agent|app|application)(\.name)?$/i, /^kubernetes\..*name$/i) || (fields.find(f => f.exact && !isNumber(f) && !/^date/.test(f.type))?.exact ?? '')
   const ms = fields.find(f => isNumber(f) && /(took|duration|latency|elapsed|time|_ms$|bytes|size)/i.test(f.name))?.name ?? ''
   const p = (x: Partial<Panel>): Panel => ({ ...EMPTY, ...x })
   const out = [p({})]
