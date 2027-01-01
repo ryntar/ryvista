@@ -3,6 +3,9 @@
 Written 2027-01-01, before anything was built. Steps 1 to 5 are done. Of step 6 only the release
 is open: the measurements, also those of Kibana, are in the README, and the checks on GitHub pass on the three systems.
 
+Added the same day, before the release: saved searches and dashboards, CSV and JSON files, the documents before and after one,
+dashboards, suggestions in the query, a console that only reads, and the overview of the database.
+
 **Promise.** See the logs in your Elasticsearch in a minute: one file, 64 MB of memory, nothing you can break.
 
 **For whom.** Developers and administrators who have Elasticsearch 7, 8 or 9, or Ryntar, and want to look at documents
@@ -29,8 +32,7 @@ Next, right after the first release: **a desktop window** with Tauri for macOS, 
 and uses the same server code, and adds an icon, a list of saved databases and installers. The version for the browser
 stays: a team serves it from one place, and links to what was found work there.
 
-Later, if people use the first version, in this order: simple dashboards (line, bar, number, table), a query console,
-questions in plain words with the user's own AI key, Redis keys of Ryntar.
+Later, if people use the first version: questions in plain words with the user's own AI key, Redis keys of Ryntar.
 
 ## Screens
 
@@ -38,7 +40,10 @@ questions in plain words with the user's own AI key, Redis keys of Ryntar.
 |---|---|
 | Sign-in | Name and password or API key of the database. Skipped when the database has no users |
 | Search | Left: fields, with their most frequent values. Top: query, filters, time, live switch. Middle: chart. Below: table |
-| Document | All fields as a table or JSON, with buttons "only this value" and "without this value" |
+| Document | All fields as a table or JSON, with buttons "only this value" and "without this value", and its neighbours in time |
+| Dashboard | The same index, query, filters and time at the top; below, up to 24 panels |
+| Console | Requests on the left, the answer on the right |
+| Overview | Health, nodes, and the indices with their size |
 
 ## How it is built
 

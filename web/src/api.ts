@@ -1,10 +1,12 @@
 import { bounds } from './time.ts'
 import type { Field } from './fields.ts'
+import { parse, write } from './json.ts'
 import type { Hit, Name } from './live.ts'
+import type { Saved } from './saved.ts'
 import type { View } from './view.ts'
 
 export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; product?: string; version?: string }
-export type Setup = { version: string; databases: string[]; rows: number; ids: number }
+export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[] }
 export type Indices = {
   indices?: { name: string; data_stream?: string }[]
   aliases?: { name: string }[]
@@ -15,6 +17,18 @@ export type Found = { pit_id?: string; timed_out?: boolean; _shards?: Shards; hi
 export type Counts<A> = { timed_out?: boolean; _shards?: Shards; hits?: { total?: { value: number } }; aggregations?: A }
 export type Bars = Counts<{ time: { buckets?: { key: number; doc_count: number }[] } }>
 export type Top = Counts<{ values: { buckets?: { key: string | number; key_as_string?: string; doc_count: number }[] }; with: { doc_count: number } }>
+
+type Value = { value?: number | null; values?: { value: number | null }[] }
+export type Point = { key: number; doc_count: number; m?: Value }
+export type Part = { key: string | number; key_as_string?: string; doc_count: number; m?: Value; time?: { buckets?: Point[] } }
+export type Charted = Counts<{ m?: Value; time?: { buckets?: Point[] }; split?: { buckets?: Part[]; sum_other_doc_count?: number } }>
+/** The number of a panel: null when there was nothing to measure. */
+export const numberOf = (b: { doc_count: number; m?: Value }, count: boolean): number | null =>
+  count ? b.doc_count : b.m?.values ? (b.m.values[0]?.value ?? null) : (b.m?.value ?? null)
+
+export type IndexRow = { index: string; health?: string; status?: string; pri?: string; rep?: string; 'docs.count'?: string | null; 'store.size'?: string | null }
+export type Health = { cluster_name: string; status: string; number_of_nodes: number; active_shards: number; unassigned_shards: number }
+export type Node = { name: string; version?: string; 'heap.percent'?: string; 'disk.used_percent'?: string; cpu?: string; uptime?: string }
 
 export class Refused extends Error {
   readonly status: number
@@ -44,7 +58,7 @@ async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepa
   })
   let v: unknown
   try {
-    v = JSON.parse(text)
+    v = parse(text)
   } catch {
     throw new Refused(r.status, `An answer that is no JSON (${r.status})`)
   }
@@ -52,6 +66,7 @@ async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepa
   return v as T
 }
 
+export const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const at = (db: string, what: string) => `db/${encodeURIComponent(db)}/${what}`
 
 export function scope(v: View, time: Field | null, now: number, from?: number, to?: number) {
@@ -73,8 +88,19 @@ export const api = {
   search: (db: string, body: { scope: Scope; size?: number; oldest_first?: boolean; cursor?: { pit: string; after: unknown[] } }, s?: AbortSignal) =>
     call<Found>(at(db, 'search'), body, s),
   histogram: (db: string, scope: Scope, interval_ms: number, s?: AbortSignal) =>
-    call<Bars>(at(db, 'histogram'), { scope, interval_ms, time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' }, s),
+    call<Bars>(at(db, 'histogram'), { scope, interval_ms, time_zone: ZONE }, s),
   values: (db: string, scope: Scope, field: string, s?: AbortSignal) => call<Top>(at(db, 'values'), { scope, field }, s),
+  chart: (db: string, body: { scope: Scope; metric: unknown; over?: { interval_ms: number; time_zone: string }; split?: { field: string; size: number } }, s?: AbortSignal) =>
+    call<Charted>(at(db, 'chart'), body, s),
+  overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
+  async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {
+    const r = await fetch(`/api/${at(db, 'console')}`, {
+      method: 'POST', headers: { 'x-ryvista': '1', 'content-type': 'application/json' }, body: write({ method, path, body }), signal,
+    })
+    const text = await r.text()
+    if (!r.ok) throw new Refused(r.status, (JSON.parse(text) as { error: string }).error)
+    return { status: Number(r.headers.get('x-status')), text }
+  },
   ids: (db: string, scope: Scope, s?: AbortSignal) => call<Found>(at(db, 'ids'), scope, s),
   docs: (db: string, index: string, docs: Name[], s?: AbortSignal) => call<Found>(at(db, 'docs'), { index, docs }, s),
   /** Also while the page is closing. Nobody waits for it. */

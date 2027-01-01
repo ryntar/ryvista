@@ -1,3 +1,5 @@
+import { write } from './json.ts'
+
 export type Field = {
   name: string
   type: string
@@ -74,5 +76,5 @@ export function flatten(source: unknown, prefix = '', out = new Map<string, unkn
 }
 
 export function show(v: unknown): string {
-  return typeof v === 'string' ? v : JSON.stringify(v)
+  return typeof v === 'string' ? v : write(v)
 }

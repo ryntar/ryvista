@@ -1,24 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, Refused, scope, warning, type Info, type Setup } from './api.ts'
 import { Chart } from './chart.tsx'
-import { readFields, show, timeField, usualColumns, type Field } from './fields.ts'
+import { AskBar, type Change, type Patch } from './ask.tsx'
+import { Console } from './console.tsx'
+import { Dashboard } from './dashboard.tsx'
+import { Export } from './export.tsx'
+import { Overview } from './overview.tsx'
+import { List, SavedMenu } from './savedmenu.tsx'
+import { readFields, timeField, usualColumns, type Field } from './fields.ts'
 import { EVERY, Follower, merge, nameOf, timeOf, type Hit } from './live.ts'
-import { IndexList, Popover, SignIn, TimePicker } from './pickers.tsx'
+import { IndexList, SignIn } from './pickers.tsx'
 import { Sidebar } from './sidebar.tsx'
 import { Table } from './table.tsx'
 import { bounds, fill, step } from './time.ts'
-import { decodeView, encodeView, START, withFilter, type Filter, type View } from './view.ts'
+import { decodeView, encodeView, START, withFilter, type Filter, type Page, type View } from './view.ts'
 
 const PAGE = 100
 /** How many rows the live view keeps. */
 const KEEP = 1000
+/** The documents shown before and after one. */
+const AROUND = 11
 const number = new Intl.NumberFormat('en')
 
 type Bars = { bars: { at: number; n: number }[]; step: number; from: number; to: number }
-type Patch = Partial<View> | ((v: View) => Partial<View>)
 
 /** The view, kept in the address. */
-function useView(): [View, (p: Patch, replace?: boolean) => void] {
+function useView(): [View, Change] {
   const [view, setView] = useState(() => decodeView(location.hash))
   const now = useRef(view)
   useEffect(() => {
@@ -56,7 +63,9 @@ export function App() {
     api.info(db).then(i => gone || setInfo(i), e => gone || setError(e.message))
     return () => { gone = true }
   }, [db, visit])
-  useEffect(() => { document.title = view.index ? `${view.index} · Ryvista` : 'Ryvista' }, [view.index])
+  const { page } = view
+  const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
+  useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
   const again = useCallback(() => setVisit(n => n + 1), [])
 
   const product = info?.product === 'Ryntar' ? 'Ryntar' : info?.product && `${info.product} ${info.version}`
@@ -68,22 +77,49 @@ export function App() {
           ? <select aria-label="Database" value={db} onChange={e => change({ ...START, db: e.currentTarget.value })}>{setup.databases.map(d => <option key={d}>{d}</option>)}</select>
           : <span class="soft name">{db}</span>}
         {product && <span class="soft product">{product}</span>}
+        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => p !== 'console' || setup?.console).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}</button>)}</nav>}
         <span class="space" />
+        {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
         <Theme />
       </header>
       {error ? <main class="center"><div class="card message" role="alert"><h1>{db ? `No connection to ${db}` : 'Something is wrong'}</h1><p>{error}</p><button class="primary" onClick={() => (setup ? again() : location.reload())}>Try again</button></div></main>
         : !setup || !info ? <main class="center"><p class="soft">Connecting…</p></main>
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
-        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} /></div></main>
-        : <Explore key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} />}
+        : page === 'overview' ? <Overview key={`${db}/${visit}`} db={db} onIndex={index => change({ ...START, db, index })} onSignIn={again} />
+        : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
+        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} /><List links={setup.links} /></div></main>
+        : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} />}
     </>
   )
 }
 
-function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; change: (p: Patch, replace?: boolean) => void; onSignIn: () => void }) {
-  const { db, index } = view
+const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['console', 'Console'], ['overview', 'Overview']]
+
+/** The fields of the index, which the search and the dashboard both need. */
+function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => void }) {
+  const { db, index, timeField: wanted } = p.view
   const [fields, setFields] = useState<{ index: string; list: Field[] } | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    const stop = new AbortController()
+    setFields(null)
+    setError('')
+    api.fields(db, index, stop.signal).then(c => setFields({ index, list: readFields(c) }), e => {
+      if (stop.signal.aborted) return
+      if (e instanceof Refused && e.status === 401) p.onSignIn()
+      else setError((e as Error).message)
+    })
+    return () => stop.abort()
+  }, [db, index])
+  const list = fields?.index === index ? fields.list : null
+  const time = useMemo(() => (list ? timeField(list, wanted) : null), [list, wanted])
+  if (error) return <main class="explore"><AskBar {...p} fields={null} time={null} busy={false} onAgain={p.onSignIn} /><p class="banner error" role="alert">{error}</p></main>
+  return p.view.page === 'dashboard' ? <Dashboard {...p} fields={list} time={time} /> : <Explore {...p} list={list} time={time} />
+}
+
+function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; view: View; change: Change; onSignIn: () => void; list: Field[] | null; time: Field | null }) {
+  const { db, index } = view
   const [hits, setHits] = useState<Hit[] | null>(null)
   const [cursor, setCursor] = useState<{ pit: string; after: unknown[] } | null>(null)
   const [chart, setChart] = useState<Bars | null>(null)
@@ -95,7 +131,6 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
   const [newest, setNewest] = useState<number | null>(null)
   const [turn, setTurn] = useState(0)
   const [live, setLive] = useState<{ count: number; behind: boolean } | null>(null)
-  const [text, setText] = useState(view.query)
   const [side, setSide] = useState(false)
   const pit = useRef('')
   const running = useRef<AbortController | null>(null)
@@ -107,16 +142,8 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
   }, [onSignIn])
   const leave = useCallback(() => { if (pit.current) { api.close(db, pit.current); pit.current = '' } }, [db])
 
-  useEffect(() => setText(view.query), [view.query])
-  useEffect(() => {
-    const stop = new AbortController()
-    setFields(null); setHits(null); setChart(null); setTotal(null); setError('')
-    api.fields(db, index, stop.signal).then(c => setFields({ index, list: readFields(c) }), failed)
-    return () => stop.abort()
-  }, [db, index])
+  useEffect(() => { setHits(null); setChart(null); setTotal(null); setError('') }, [db, index])
 
-  const list = fields?.index === index ? fields.list : null
-  const time = useMemo(() => (list ? timeField(list, view.timeField) : null), [list, view.timeField])
   const columns = useMemo(() => (view.columns.length ? view.columns : list ? usualColumns(list) : []), [list, view.columns.join('\n')])
 
   const draw = useCallback(async (signal: AbortSignal) => {
@@ -132,7 +159,7 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
     if (w) setNote(w)
   }, [db, time, view])
 
-  const wanted = encodeView({ ...view, columns: [], live: false })
+  const wanted = encodeView({ ...view, columns: [], live: false, panels: [] })
   useEffect(() => {
     if (!list) return
     running.current?.abort()
@@ -232,29 +259,26 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
   const usual = useRef(columns)
   usual.current = columns
   const onColumn = useCallback((name: string) => change(() => ({ columns: usual.current.includes(name) ? usual.current.filter(c => c !== name) : [...usual.current, name] })), [change])
-  const search = (e: Event) => {
-    e.preventDefault()
-    if (text.trim() === view.query) setTurn(t => t + 1)
-    else change({ query: text.trim() })
+  const near = useRef<(hit: Hit, signal: AbortSignal) => Promise<Hit[]>>(null!)
+  near.current = async (hit, signal) => {
+    const at = timeOf(hit)
+    const plain = { ...view, query: '', filters: [] }
+    const ask = async (from: number, to: number | undefined, oldest_first: boolean) => {
+      const { to: _, ...rest } = { ...scope(plain, time, at, from, to).time! }
+      const r = await api.search(db, { scope: { ...scope(plain, null, at), time: to === undefined ? rest : { ...rest, to } }, size: AROUND, oldest_first }, signal)
+      if (r.pit_id) api.close(db, r.pit_id)
+      return r.hits?.hits ?? []
+    }
+    const [before, after] = await Promise.all([ask(0, at + 1, false), ask(at, undefined, true)])
+    return merge(merge([hit], before, 2 * AROUND), after, 3 * AROUND)
   }
+  const onAround = useCallback((hit: Hit, signal: AbortSignal) => near.current(hit, signal), [])
+  const toggleLive = () => change(v => (following ? { live: false } : { live: true, oldestFirst: false, range: 'last' in v.range ? v.range : { last: 15 * 60_000 } }))
 
   return (
     <main class="explore">
-      <form class="ask" onSubmit={search}>
-        <Popover title="Index" label={<span class="name">{index}</span>}>
-          {close => <IndexList db={db} index={index} onIndex={i => { change({ index: i, filters: [], columns: [], timeField: '' }); close() }} />}
-        </Popover>
-        <input type="search" class="query" spellcheck={false} autocomplete="off" aria-label="Search" placeholder="Search: timeout, level:error, status:>=500, &quot;card expired&quot;" value={text} onInput={e => setText(e.currentTarget.value)} />
-        {list && <TimePicker range={view.range} fields={list} field={time} onRange={range => change({ range })} onField={f => change({ timeField: f })} />}
-        <button class="primary">{busy ? 'Searching…' : 'Search'}</button>
-        {time && <button type="button" class={`live-button ${following ? 'on' : ''}`} aria-pressed={following} title="Show new documents as they come" onClick={() => change(v => (following ? { live: false } : { live: true, oldestFirst: false, range: 'last' in v.range ? v.range : { last: 15 * 60_000 } }))}><span class="dot" />Live</button>}
-      </form>
-      {view.filters.length > 0 && <ul class="chips">{view.filters.map((f, i) => (
-        <li key={JSON.stringify(f)} class={f.op === 'is_not' || f.op === 'missing' ? 'not' : ''}>
-          <span>{f.op === 'is_not' ? 'not ' : f.op === 'missing' ? 'without ' : f.op === 'exists' ? 'with ' : ''}<b>{f.field}</b>{'value' in f && `: ${show(f.value)}`}</span>
-          <button class="quiet" aria-label="Remove this filter" onClick={() => change(v => ({ filters: v.filters.filter((_, j) => j !== i) }))}>×</button>
-        </li>))}
-        <li class="plain"><button class="link" onClick={() => change({ filters: [] })}>Remove all</button></li></ul>}
+      <AskBar view={view} change={change} fields={list} time={time} busy={busy} onAgain={() => setTurn(t => t + 1)}
+        live={time ? { on: following, title: 'Show new documents as they come', toggle: toggleLive } : undefined} />
       {error && <p class="banner error" role="alert">{error}</p>}
       {note && <p class="banner" role="status">{note}</p>}
       {live?.behind && <p class="banner" role="status">More is written than can be followed. Add a filter to see everything.</p>}
@@ -265,6 +289,8 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
             <button class="quiet only-small" aria-expanded={side} onClick={() => setSide(!side)}>Fields</button>
             {total !== null && time ? <span><b>{number.format(total)}</b> {total === 1 ? 'document' : 'documents'}</span> : !time && hits && <span class="soft">Without a time, in the order of the index</span>}
             {live && <span class="soft">{live.count ? `${number.format(live.count)} new` : 'Waiting for new documents'}</span>}
+            <span class="space" />
+            {list && hits && hits.length > 0 && <Export db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} oldestFirst={view.oldestFirst} />}
           </div>
           {time && chart && <Chart {...chart} loading={busy} onRange={(from, to) => change({ range: { from, to }, live: false })} />}
           {hits === null ? !error && <p class="soft empty">Loading…</p> : hits.length === 0 ? !busy && !error && (
@@ -272,7 +298,7 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
               {newest !== null ? <><p class="soft">Nothing in this time, but there are documents of other times.</p><button class="primary" onClick={() => change({ range: around(newest), live: false })}>Go to the newest of them</button></>
                 : <p class="soft">{view.query || view.filters.length ? 'No document fits this search.' : 'There are no documents.'}</p>}
             </div>
-          ) : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} oldestFirst={view.oldestFirst} more={!!cursor && !following} loading={moreBusy} onMore={more} onOrder={() => change(v => ({ oldestFirst: !v.oldestFirst, live: false }))} onFilter={onFilter} onColumn={onColumn} /></div>}
+          ) : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} oldestFirst={view.oldestFirst} more={!!cursor && !following} loading={moreBusy} onMore={more} onOrder={() => change(v => ({ oldestFirst: !v.oldestFirst, live: false }))} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
         </section>
       </div>
     </main>

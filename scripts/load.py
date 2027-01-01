@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""People at work: load.py URL DATABASE [PEOPLE] [SECONDS]. Each searches, opens a field, reads on, and looks for new documents."""
+"""People at work: load.py URL DATABASE [PEOPLE] [SECONDS]. Each searches, opens a field, reads on, looks for new documents and opens a dashboard."""
 import http.client, json, random, sys, threading, time, urllib.parse
 
 url, db = urllib.parse.urlsplit(sys.argv[1]), sys.argv[2]
@@ -39,6 +39,11 @@ def person(n):
             ask("close", {"pit": page["pit_id"]})
         for _ in range(3):
             ask("ids", {**scope, "time": {**scope["time"], "from": now - 3_600_000}})
+        over = {"interval_ms": 1_800_000, "time_zone": "Asia/Bishkek"}
+        ms = {"op": "percentile", "field": "took_ms", "percent": 95}
+        for panel in ({"metric": {"op": "count"}}, {"metric": ms}, {"metric": {"op": "count"}, "over": over, "split": {"field": "level", "size": 5}},
+                      {"metric": ms, "over": over, "split": {"field": "service", "size": 5}}, {"metric": {"op": "count"}, "split": {"field": "host.name", "size": 10}}):
+            ask("chart", {"scope": scope, **panel})
 
 
 threads = [threading.Thread(target=person, args=(n,)) for n in range(people)]

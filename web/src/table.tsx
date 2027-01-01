@@ -1,11 +1,16 @@
 import { memo } from 'preact/compat'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { flatten, show, valuesOf, type Field } from './fields.ts'
-import { timeOf, type Hit } from './live.ts'
+import { write } from './json.ts'
+import { nameOf, timeOf, type Hit } from './live.ts'
 import { moment } from './time.ts'
 import type { Filter } from './view.ts'
 
-type Actions = { onFilter: (f: Filter) => void; onColumn: (name: string) => void }
+type Actions = {
+  onFilter: (f: Filter) => void; onColumn: (name: string) => void
+  /** The documents right before and after one, whatever was searched for. */
+  onAround: (hit: Hit, signal: AbortSignal) => Promise<Hit[]>
+}
 type Props = Actions & {
   hits: Hit[]
   fields: Field[]
@@ -41,7 +46,7 @@ export function Table(p: Props) {
           </tr>
         </thead>
         <tbody>
-          {p.hits.map(h => <Row key={`${h._index}/${h._id}`} hit={h} columns={p.columns} time={p.time} span={span} fields={p.fields} onFilter={p.onFilter} onColumn={p.onColumn} />)}
+          {p.hits.map(h => <Row key={`${h._index}/${h._id}`} hit={h} columns={p.columns} time={p.time} span={span} fields={p.fields} onFilter={p.onFilter} onColumn={p.onColumn} onAround={p.onAround} />)}
         </tbody>
       </table>
       <div ref={end} class="end">{p.more && p.loading ? 'Loading more…' : !p.more && p.hits.length > 20 ? 'That is all' : ''}</div>
@@ -82,22 +87,23 @@ function Summary({ hit }: { hit: Hit }) {
   return <span class="clamp">{parts.map(([k, v]) => <span key={k}><i>{k}</i> {v.map(show).join(', ').slice(0, 300)} </span>)}</span>
 }
 
-function Whole({ hit, fields, onFilter, onColumn, columns }: RowProps) {
-  const [json, setJson] = useState(false)
+function Whole({ hit, fields, onFilter, onColumn, columns, time, onAround }: RowProps) {
+  const [tab, setTab] = useState<'fields' | 'json' | 'around'>('fields')
   const [copied, setCopied] = useState(false)
-  const text = JSON.stringify(hit._source, null, 2)
+  const text = write(hit._source, 2)
   const copy = () => navigator.clipboard?.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500) }, () => {})
   return (
     <div class="document">
       <div class="row">
         <div class="switch">
-          <button aria-pressed={!json} onClick={() => setJson(false)}>Fields</button>
-          <button aria-pressed={json} onClick={() => setJson(true)}>JSON</button>
+          <button aria-pressed={tab === 'fields'} onClick={() => setTab('fields')}>Fields</button>
+          <button aria-pressed={tab === 'json'} onClick={() => setTab('json')}>JSON</button>
+          {time && <button aria-pressed={tab === 'around'} onClick={() => setTab('around')}>Before and after</button>}
         </div>
         <button class="quiet" onClick={copy}>{copied ? 'Copied' : 'Copy JSON'}</button>
         <span class="soft name">{hit._index} / {hit._id}</span>
       </div>
-      {json ? <pre>{text}</pre> : (
+      {tab === 'json' ? <pre>{text}</pre> : tab === 'around' ? <Around hit={hit} columns={columns} onAround={onAround} /> : (
         <table class="fields"><tbody>
           {[...flatten(hit._source)].map(([name, values]) => {
             const field = fields.find(f => f.name === name)
@@ -121,9 +127,31 @@ function Whole({ hit, fields, onFilter, onColumn, columns }: RowProps) {
   )
 }
 
+function Around({ hit, columns, onAround }: { hit: Hit; columns: string[]; onAround: Actions['onAround'] }) {
+  const [hits, setHits] = useState<Hit[] | string | null>(null)
+  useEffect(() => {
+    const stop = new AbortController()
+    onAround(hit, stop.signal).then(setHits, e => stop.signal.aborted || setHits((e as Error).message))
+    return () => stop.abort()
+  }, [hit])
+  if (hits === null) return <p class="soft">Loading…</p>
+  if (typeof hits === 'string') return <p class="error">{hits}</p>
+  return (
+    <div class="around">
+      <p class="soft small">The same indices at that moment, without the search and the filters, newest first</p>
+      <table><tbody>{hits.map(h => (
+        <tr key={nameOf(h)} class={nameOf(h) === nameOf(hit) ? 'this' : ''}>
+          <td class="when">{moment(timeOf(h))}</td>
+          {columns.map(c => <td key={c}><Cell name={c} values={valuesOf(h._source, c)} /></td>)}
+          {!columns.length && <td><Summary hit={h} /></td>}
+        </tr>))}</tbody></table>
+    </div>
+  )
+}
+
 /** A filter for a value out of a document. */
 function only(op: 'is' | 'is_not', field: Field, v: unknown): Filter {
-  const value = typeof v === 'object' ? JSON.stringify(v) : (v as string | number | boolean)
+  const value = typeof v === 'object' || typeof v === 'bigint' ? show(v) : (v as string | number | boolean)
   // (the keyword beside a text holds the value as a whole, but only up to 256 characters by default)
   const name = field.exact && String(value).length <= 256 ? field.exact : field.name
   return { op, field: name, value }

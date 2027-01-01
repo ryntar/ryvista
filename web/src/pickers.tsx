@@ -5,7 +5,7 @@ import type { Field } from './fields.ts'
 import { bounds, PRESETS, rangeName, toInput, type Range } from './time.ts'
 
 /** A button with a panel under it, which closes by itself. */
-export function Popover(p: { label: ComponentChildren; title: string; children: (close: () => void) => ComponentChildren }) {
+export function Popover(p: { label: ComponentChildren; title: string; plain?: boolean; children: (close: () => void) => ComponentChildren }) {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -19,7 +19,7 @@ export function Popover(p: { label: ComponentChildren; title: string; children: 
   }, [open])
   return (
     <div class="popover" ref={box}>
-      <button class="field-button" aria-expanded={open} title={p.title} onClick={() => setOpen(!open)}>{p.label}<span class="soft" aria-hidden="true">▾</span></button>
+      <button type="button" class={p.plain ? 'quiet' : 'field-button'} aria-expanded={open} title={p.title} onClick={() => setOpen(!open)}>{p.label}<span class="soft" aria-hidden="true">{p.plain ? ' ' : ''}▾</span></button>
       {open && <div class="panel">{p.children(() => setOpen(false))}</div>}
     </div>
   )

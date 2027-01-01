@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { flatten, readFields, timeField, usualColumns, valuesOf } from './fields.ts'
+import { cell } from './csv.ts'
+import { flatten, readFields, timeField, usualColumns, show, valuesOf, type Field } from './fields.ts'
+import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
+import { colours, decodePanel, missing, short, ticks, tidy, type Panel } from './panels.ts'
+import { requestAt, type Request } from './requests.ts'
+import { fieldsLike, quoted, wantedAt } from './suggest.ts'
 import { bounds, decodeRange, encodeRange, fill, step, stepName } from './time.ts'
 import { decodeView, encodeView, START, withFilter, type View } from './view.ts'
 
 test('a link gives the same view', () => {
   const v: View = {
-    db: 'my db/1', index: 'logs-*,a:b', query: 'level:error AND "a&b#c" +1', timeField: 'when', columns: ['host.name', 'a b'],
+    ...START, db: 'my db/1', index: 'logs-*,a:b', query: 'level:error AND "a&b#c" +1', timeField: 'when', columns: ['host.name', 'a b'],
     filters: [{ op: 'is', field: 'n', value: 3 }, { op: 'is_not', field: 's', value: 'a"]&' }, { op: 'is', field: 'b', value: false }, { op: 'missing', field: 'x' }],
     range: { from: 1, to: 2000 }, oldestFirst: true, live: true,
   }
@@ -116,4 +121,77 @@ test('new rows find their place, to the nanosecond', () => {
   const rows = [at('c', '2027-01-01T00:00:00.250123Z'), at('a', '2027-01-01T00:00:00.100Z')]
   const out = merge(rows, [at('b', '2027-01-01T00:00:00.250Z'), at('a', '2027-01-01T00:00:00.100Z'), at('d', '2027-01-01T00:00:01Z')], 3)
   assert.deepEqual(out.map(h => h._id), ['d', 'c', 'b'])
+})
+
+test('panels stand in the address, and broken ones are left out', () => {
+  const panels: Panel[] = [
+    { kind: 'bars', title: 'Ошибки & "more"', op: 'count', field: '', by: 'level', query: 'a:"b c" -x* *-s', width: 4 },
+    { kind: 'number', title: '', op: 'p95', field: 'took_ms', by: '', query: '', width: 1 },
+  ]
+  const v: View = { ...START, db: 'x', page: 'dashboard', panels }
+  assert.deepEqual(decodeView(encodeView(v)), v)
+  for (const bad of ['', '*', 'pie*count***1', 'line*count***3', 'line*count', 'line*median***1']) assert.equal(decodePanel(bad), null)
+  assert.equal(tidy({ ...panels[0]!, op: 'avg', field: 'ms' }).by, '')
+  assert.equal(missing({ ...panels[0]!, kind: 'top', by: '' }), 'Choose the field whose values are shown')
+})
+
+test('steps of an axis', () => {
+  assert.deepEqual(ticks(0, 2183), [0, 1000, 2000, 3000])
+  assert.deepEqual(ticks(0, 0.3), [0, 0.1, 0.2, 0.3])
+  assert.deepEqual(ticks(0, 0), [0, 0.5, 1])
+  assert.ok(ticks(-5, 7)[0]! <= -5)
+  assert.equal(short(1234.5), '1,235')
+  assert.equal(short(12_345_678), '12.3M')
+})
+
+test('long whole numbers keep their digits', () => {
+  const text = '{"id":1234567890123456789,"n":5,"x":1.5,"s":"1234567890123456789"}'
+  const v = parse(text) as Record<string, unknown>
+  assert.equal(v.id, 1234567890123456789n)
+  assert.equal(write(v), text)
+  assert.equal(show(v.id), '1234567890123456789')
+})
+
+test('cells of a table file', () => {
+  assert.equal(cell(['a,b "c"']), '"a,b ""c"""')
+  assert.equal(cell(['=1+1']), "'=1+1")
+  assert.equal(cell(['@SUM(1)']), "'@SUM(1)")
+  assert.equal(cell(['@timestamp']), '@timestamp')
+  assert.equal(cell([-5]), '-5')
+  assert.equal(cell(['x', 2]), '"x, 2"')
+  assert.equal(cell([]), '')
+})
+
+test('the request the cursor is in', () => {
+  const text = '# first\nGET a/_count\n\npost b/_search\n{\n  // a remark\n  "size": 1\n}\n'
+  const at = (line: number) => requestAt(text, line) as Request
+  assert.deepEqual([at(0).path, at(1).path, at(2).path, at(3).path, at(6).path], ['a/_count', 'a/_count', 'a/_count', 'b/_search', 'b/_search'])
+  assert.deepEqual([at(5).method, at(5).body, at(5).first, at(5).last], ['POST', { size: 1 }, 3, 7])
+  assert.equal(typeof requestAt('GET a\n{', 0), 'string')
+  assert.equal(typeof requestAt('', 0), 'string')
+})
+
+test('what can be completed', () => {
+  const f = (name: string, type = 'keyword', exact: string | null = name): Field => ({ name, type, exact, nanos: false })
+  const fields = [f('level'), f('host.name'), f('message', 'text', null), f('@timestamp', 'date')]
+  const at = (text: string) => { const w = wantedAt(text, text.length, fields); return w && [w.kind, w.text, w.from] }
+  assert.deepEqual(at('lev'), ['field', 'lev', 0])
+  assert.deepEqual(at('a AND (ho'), ['field', 'ho', 7])
+  assert.deepEqual(at('level:'), ['value', '', 6])
+  assert.deepEqual(at('a level:"er'), ['value', 'er', 8])
+  for (const t of ['', 'a ', 'message:x', '@timestamp:2', '"some wor', 'unknown:x', 'level:>5']) assert.equal(at(t), null, t)
+  assert.equal(quoted('error'), 'error')
+  assert.equal(quoted('a b"c'), '"a b\\"c"')
+  assert.equal(quoted('AND'), '"AND"')
+  assert.equal(quoted('node-1'), '"node-1"')
+  assert.deepEqual(fieldsLike(fields, 'na').map(x => x.name), ['host.name'])
+})
+
+test('a value keeps its colour', () => {
+  const kept = new Map<string, number>()
+  const of = (...names: string[]) => { const c = colours(kept, names); return names.map(n => c.get(n)) }
+  assert.deepEqual(of('info', 'warn', 'error'), [0, 1, 2])
+  assert.deepEqual(of('error', 'info'), [2, 0])
+  assert.deepEqual(of('warn', 'a', 'b'), [1, 3, 4])
+  assert.deepEqual(of('c', 'warn'), [0, 1])
 })

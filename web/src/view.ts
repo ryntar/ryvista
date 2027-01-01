@@ -1,11 +1,16 @@
+import { decodePanel, encodePanel, PANELS, type Panel } from './panels.ts'
 import { decodeRange, encodeRange, type Range } from './time.ts'
 
 export type Filter =
   | { op: 'is' | 'is_not'; field: string; value: string | number | boolean }
   | { op: 'exists' | 'missing'; field: string }
 
+export type Page = 'search' | 'dashboard' | 'console' | 'overview'
+const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview']
+
 /** All that is being looked at. It is kept in the address, so that a link shows the same to someone else. */
 export type View = {
+  page: Page
   db: string
   index: string
   query: string
@@ -17,16 +22,19 @@ export type View = {
   columns: string[]
   oldestFirst: boolean
   live: boolean
+  /** Of the dashboard. */
+  panels: Panel[]
 }
 
 export const START: View = {
-  db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], oldestFirst: false, live: false,
+  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], oldestFirst: false, live: false, panels: [],
 }
 
 /** It stands behind a #, and so never reaches a server or its log. */
 export function encodeView(v: View): string {
   const p = new URLSearchParams()
   const set = (k: string, text: string) => text && p.set(k, text)
+  set('page', v.page === 'search' ? '' : v.page)
   set('db', v.db)
   set('index', v.index)
   set('q', v.query)
@@ -36,12 +44,14 @@ export function encodeView(v: View): string {
   for (const c of v.columns) p.append('c', c)
   set('order', v.oldestFirst ? 'oldest' : '')
   set('live', v.live ? '1' : '')
+  for (const x of v.panels) p.append('p', encodePanel(x))
   return `#${p}`
 }
 
 export function decodeView(hash: string): View {
   const p = new URLSearchParams(hash.replace(/^#/, ''))
   return {
+    page: PAGES.find(x => x === p.get('page')) ?? 'search',
     db: p.get('db') ?? '',
     index: p.get('index') ?? '',
     query: p.get('q') ?? '',
@@ -51,6 +61,7 @@ export function decodeView(hash: string): View {
     columns: p.getAll('c').filter(Boolean),
     oldestFirst: p.get('order') === 'oldest',
     live: p.get('live') === '1',
+    panels: p.getAll('p').map(decodePanel).filter(x => x !== null).slice(0, PANELS),
   }
 }
 
