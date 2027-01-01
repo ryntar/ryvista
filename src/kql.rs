@@ -27,19 +27,52 @@ use Token::{Begin, Close, Colon, End, Open, Than, Word};
 
 const DEEP: usize = 40;
 
+/// What has to be known to read a question: the computed fields, and where someone wrote its times. Empty: in UTC.
+#[derive(Clone, Copy, Default)]
+pub struct Around<'a> {
+    pub made: &'a [Computed],
+    pub zone: &'a str,
+}
+
+impl Around<'_> {
+    pub fn computed(&self, field: &str) -> bool {
+        self.made.iter().any(|c| c.name == field)
+    }
+
+    /// A question in the language of the database.
+    pub fn text(&self, mut how: Value) -> Value {
+        if !self.zone.is_empty() {
+            how["time_zone"] = self.zone.into();
+        }
+        json!({"query_string": how})
+    }
+
+    /// A range of a field. With a zone where its ends may be times: a text that is no number, and no computed field, as there
+    /// are none with times.
+    pub fn range(&self, field: &str, mut ends: Map<String, Value>) -> Value {
+        let time = |v: &Value| v.as_str().is_some_and(|t| t.parse::<f64>().is_err());
+        if !self.zone.is_empty() && !self.computed(field) && ends.values().any(time) {
+            ends.insert("time_zone".into(), self.zone.into());
+        }
+        json!({"range": about(field, Value::Object(ends))})
+    }
+}
+
 /// The text without stars that say nothing new, and how many are left: `a**` is `a*`, and each star is work for the database.
-/// What is in quotes stays as it is, where quotes have a meaning.
+/// What is in quotes stays as it is, where quotes have a meaning. Its stars count all the same: whether a quote is one depends
+/// on the language, and in `/"/` it is none.
 pub fn starred(text: &str, quotes: bool) -> (String, usize) {
     let (mut out, mut stars) = (String::with_capacity(text.len()), 0);
     let (mut escaped, mut quoted, mut star) = (false, false, false);
     for c in text.chars() {
+        let literal = escaped;
         let now = c == '*' && !escaped && !quoted;
         quoted ^= quotes && c == '"' && !escaped;
         escaped = c == '\\' && !escaped;
         if now && star {
             continue;
         }
-        stars += usize::from(now);
+        stars += usize::from(c == '*' && !literal);
         star = now;
         out.push(c);
     }
@@ -125,7 +158,7 @@ fn asks(t: &[Token], at: usize) -> bool {
 
 /// What a text in this language asks for, or nothing when it is none. A condition about a computed field (`made`) is always read
 /// here: not every database finds these with its own language.
-pub fn read(text: &str, made: &[Computed]) -> Option<Value> {
+pub fn read(text: &str, of: Around) -> Option<Value> {
     let t = tokens(text)?;
     let small = |at: usize, word: &str| matches!(&t[at], Word { text, bare: true, .. } if text == word);
     let ours = (0..t.len()).any(|at| {
@@ -134,9 +167,7 @@ pub fn read(text: &str, made: &[Computed]) -> Option<Value> {
             || (small(at, "not") && at + 1 < t.len() && (asks(&t, at + 1) || t[at + 1] == Open) && begins(&t, at))
             || (matches!(t[at], Than(_)) && at > 0 && asks(&t, at - 1))
             || (t[at] == Begin && at > 0 && t[at - 1] == Colon)
-            || (t[at] == Colon
-                && at > 0
-                && matches!(&t[at - 1], Word { text, .. } if made.iter().any(|c| c.name == *text)))
+            || (t[at] == Colon && at > 0 && matches!(&t[at - 1], Word { text, .. } if of.computed(text)))
     });
     // (a range as the database writes it)
     let theirs = t
@@ -147,7 +178,7 @@ pub fn read(text: &str, made: &[Computed]) -> Option<Value> {
     }
     let mut r = Reader {
         t: &t,
-        made,
+        of,
         at: 0,
         path: String::new(),
         deep: 0,
@@ -166,7 +197,7 @@ fn begins(t: &[Token], at: usize) -> bool {
 
 struct Reader<'a> {
     t: &'a [Token],
-    made: &'a [Computed],
+    of: Around<'a>,
     at: usize,
     /// The nested documents this is about, with a point at the end.
     path: String,
@@ -302,9 +333,9 @@ impl<'a> Reader<'a> {
         }
         if !matches!(self.t.get(self.at + 1), Some(Colon | Than(_))) {
             let words = self.words()?;
-            return Some(json!({"query_string": {
+            return Some(self.of.text(json!({
                 "query": plain(&words), "default_operator": "AND", "lenient": true, "analyze_wildcard": true
-            }}));
+            })));
         }
         let Some(Word { text, stars, .. }) = self.t.get(self.at) else {
             return None;
@@ -324,7 +355,7 @@ impl<'a> Reader<'a> {
                     return None;
                 }
                 self.at += 1;
-                Some(json!({"range": about(&field, about(how, json!(text)))}))
+                Some(self.of.range(&field, Map::from_iter([(how.to_string(), json!(text))])))
             }
             Begin if colon && !many => {
                 self.at += 1;
@@ -399,16 +430,16 @@ impl<'a> Reader<'a> {
         {
             return Some(json!({"exists": {"field": field}}));
         }
-        if !many && self.made.iter().any(|c| c.name == field) {
+        if !many && self.of.computed(field) {
             return Some(exactly(field, &words));
         }
         let stars = words
             .iter()
             .any(|w| matches!(w, Word { stars, .. } if !stars.is_empty()));
         if many || stars {
-            return Some(json!({"query_string": {
+            return Some(self.of.text(json!({
                 "fields": [field], "query": plain(&words), "default_operator": "OR", "lenient": true, "analyze_wildcard": true
-            }}));
+            })));
         }
         // (words beside each other: any of them, and what is in quotes as it is)
         let (mut any, mut loose) = (vec![], vec![]);
@@ -436,12 +467,34 @@ mod tests {
         for (text, out, stars) in [
             ("a** b* ***", "a* b* *", 3),
             (r"a\** \\**", r"a\** \\*", 2),
-            (r#""a**" "\"**" **"#, r#""a**" "\"**" *"#, 1),
+            (r#""a**" "\"**" **"#, r#""a**" "\"**" *"#, 5),
             ("* *", "* *", 2),
         ] {
             assert_eq!(starred(text, true), (out.to_string(), stars), "{text}");
         }
         assert_eq!(starred("\"**", false).0, "\"*");
+    }
+
+    /// The zone goes where the question is built, and not where a field has the name of a question.
+    #[test]
+    fn zones_of_times() {
+        let made: Vec<Computed> =
+            serde_json::from_value(json!([{"name": "kind", "formula": "upper(m)", "from": []}])).unwrap();
+        let q = |text: &str| {
+            read(
+                text,
+                Around {
+                    made: &made,
+                    zone: "Asia/Tokyo",
+                },
+            )
+            .unwrap()
+            .to_string()
+        };
+        assert!(!q("query_string: id and n: 5").contains("time_zone"));
+        assert!(!q("kind > \"a\" and range: x").contains("time_zone"));
+        assert!(!q("n > 5 and n > \"6.5\"").contains("time_zone"));
+        assert_eq!(q("t > now-1d and m: a* and b").matches("time_zone").count(), 3);
     }
 
     #[test]
@@ -471,13 +524,16 @@ mod tests {
             "a and \\",
             "level: and",
         ] {
-            assert_eq!(read(text, &[]), None, "{text}");
+            assert_eq!(read(text, Around::default()), None, "{text}");
         }
         assert_eq!(
-            read(&format!("{}a and b{}", "(".repeat(5000), ")".repeat(5000)), &[]),
+            read(
+                &format!("{}a and b{}", "(".repeat(5000), ")".repeat(5000)),
+                Around::default()
+            ),
             None
         );
-        assert_eq!(read(&format!("{}a: b", "not ".repeat(5000)), &[]), None);
+        assert_eq!(read(&format!("{}a: b", "not ".repeat(5000)), Around::default()), None);
     }
 
     fn words(text: &str) -> Value {
@@ -489,7 +545,7 @@ mod tests {
 
     #[test]
     fn conditions() {
-        let q = |text: &str| read(text, &[]).unwrap_or_else(|| panic!("{text}"));
+        let q = |text: &str| read(text, Around::default()).unwrap_or_else(|| panic!("{text}"));
         let (error, high) = (is_("level", "error"), json!({"range": {"status": {"gte": "500"}}}));
         for text in [
             "status >= 500 and level: error",
@@ -551,7 +607,7 @@ mod tests {
     fn computed_fields_are_compared_as_a_whole() {
         let made = json!([{"name": "speed", "formula": "a", "from": []}]);
         let made: Vec<Computed> = serde_json::from_value(made).unwrap();
-        let q = |text: &str| read(text, &made);
+        let q = |text: &str| read(text, Around { made: &made, zone: "" });
         assert_eq!(q("speed:slow"), Some(json!({"term": {"speed": "slow"}})));
         assert_eq!(q("speed: \"very slow\""), Some(json!({"term": {"speed": "very slow"}})));
         assert_eq!(

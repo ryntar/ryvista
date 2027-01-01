@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Own } from './api.ts'
 import { write } from './json.ts'
 import { isKibana } from './kibana.ts'
-import { ENCODINGS, encodingOf, ready, records, shapeOf, textOf, TYPES, typesOf, UNREAD, type Doc, type Shape, type Type } from './load.ts'
-import { readFields, timeField, type Field } from './fields.ts'
+import { ENCODINGS, encodingOf, kept, planned, ready, records, shapeOf, textOf, TYPES, typesOf, UNREAD, type Doc, type Shape, type Type } from './load.ts'
+import { timeField, type Field } from './fields.ts'
 import { bytes } from './overview.tsx'
 import type { Range } from './time.ts'
 
@@ -72,7 +72,6 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
 
   const run = async () => {
     const { shape } = sample!
-    let types = sample!.types
     const name = index.trim()
     const stop = (running.current = new AbortController())
     const s: State = { read: 0, written: 0, failed: 0, bad: 0, reasons: [], odd: false, note: '' }
@@ -92,24 +91,33 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
       show()
     }
     try {
+      // (in an index that is there its own types count)
+      const own = there ? kept(await api.fields(db, name), await api.formats(db, name).catch(() => ({}))) : undefined
+      const { types, fields } = planned(sample!.types, sample!.docs, own)
       if (!there) {
-        await api.manage(db, { do: 'create_index', index: name, shards: 1, fields: [...types].filter((t): t is [string, Type] => t[1] !== '' && !t[0].includes('.')) })
+        await api.manage(db, { do: 'create_index', index: name, shards: 1, fields })
         // (when the first documents do not arrive, the next try finds the index there)
         setNames(n => [...n, name])
       }
-      // (in an index that is there its own types count: what it keeps as words stays as it is written)
-      else {
-        const own = new Map(readFields(await api.fields(db, name)).map(f => [f.name, f.type]))
-        types = new Map([...types].filter(([f, t]) => t === '' || own.get(f) === t))
+      else if (fields.length) {
+        await api.manage(db, { do: 'add_fields', index: name, fields }).catch((e: Refused) => {
+          if (e.status !== 403) throw e
+          // (who may only write leaves it to the database: then the first value decides)
+          for (const [f, t] of fields) if (t !== 'long') types.delete(f)
+          s.reasons.push(`New fields get the type of their first value: ${e.message}`)
+        })
       }
-      const time = timeField([...types].filter(([, t]) => t === 'date').map(([name]): Field => ({ name, type: 'date', exact: name, nanos: false })), '')?.name
+      const time = timeField([...sample!.types.keys()].filter(f => types.get(f) === 'date').map((name): Field => ({ name, type: 'date', exact: name, nanos: false })), '')?.name
+      const told = new Set<string>()
       const watched = async function* () {
         for await (const p of textOf(file, file.name, n => { s.read = n }, start!.encoding)) { s.odd ||= p.includes(UNREAD); yield p }
       }
       for await (const r of records(watched(), shape)) {
         if (stop.signal.aborted) break
         if ('bad' in r) { s.bad++; if (s.reasons.length < 5) s.reasons.push(`Not read: ${r.bad}`); continue }
-        const doc = ready(r.doc, types)
+        const made = ready(r.doc, types)
+        if ('bad' in made) { s.bad++; if (s.reasons.length < 5 && !told.has(made.field)) s.reasons.push(made.bad); told.add(made.field); continue }
+        const { doc } = made
         if (time && doc[time]) { const t = typeof doc[time] === 'string' ? Date.parse(doc[time] as string) : NaN; if (t < range.current[0]) range.current[0] = t; if (t > range.current[1]) range.current[1] = t }
         const long = write(doc).length
         if (batch.length >= DOCS || (batch.length && letters + long > LETTERS)) await send(false)
@@ -159,7 +167,7 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
             {[...sample.types.values()].includes('date') && <p class="soft small">Times without a zone are taken as times of this computer.</p>}
           </>}
           <label>Name of the index <input type="text" required spellcheck={false} autocapitalize="off" autocomplete="off" value={index} onInput={e => setIndex(e.currentTarget.value)} /></label>
-          {there ? <p class="warn-text small">There is an index {index.trim()} already. The documents are added to it, and its fields stay as they are.</p> : !good && sample.docs.length > 0 && <p class="soft small">Small letters, digits, - and _ only.</p>}
+          {there ? <p class="warn-text small">There is an index {index.trim()} already. The documents are added to it. Its fields keep their types, and those it does not have are added.</p> : !good && sample.docs.length > 0 && <p class="soft small">Small letters, digits, - and _ only.</p>}
           <div class="row"><button class="primary" disabled={!good}>{there ? 'Add to this index' : 'Load'}</button><button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button></div>
         </>}
         {!sample && !state && error && <div class="row"><button type="button" class="link" onClick={() => dialog.current!.close()}>Close</button></div>}

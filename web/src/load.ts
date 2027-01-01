@@ -1,3 +1,4 @@
+import type { Caps } from './fields.ts'
 import { parse } from './json.ts'
 
 export type Shape = { kind: 'csv'; separator: string; head: boolean } | { kind: 'lines' } | { kind: 'array' } | { kind: 'text' }
@@ -332,19 +333,90 @@ export function typesOf(docs: Doc[]): [string, Type][] {
   return [...all].map(([name, values]) => [name, typeOf(name, values)] as const).filter((x): x is [string, Type] => x[1] !== null)
 }
 
-/** A document as it is sent: times in the form the database reads, and the words of a table as the numbers they are. */
-export function ready(doc: Doc, types: Map<string, Type | ''>): Doc {
-  return Object.fromEntries(Object.entries(doc).filter(([k]) => types.get(k) !== '').map(([k, v]) => {
-    const type = types.get(k)
-    const one = (x: unknown): unknown => {
-      if (typeof x === 'string' && type === 'long') return whole(x) ?? x
-      if (typeof x === 'string' && type === 'double' && isNumber(x)) return Number(x)
-      if (typeof x === 'string' && type === 'boolean' && /^(true|false)$/.test(x)) return x === 'true'
-      if (type === 'date' && (typeof x === 'string' || typeof x === 'number')) return dateOf(String(x)) ?? x
-      return x
-    }
-    return [k, Array.isArray(v) ? v.map(one) : one(v)]
-  }))
+/** How the times of an index are written, where that was said. */
+export type Formats = Record<string, { mappings?: Record<string, { mapping?: Record<string, { format?: string }> }> }>
+
+const WHOLE = new Set(['long', 'integer', 'short', 'byte', 'unsigned_long'])
+const BROKEN = new Set(['double', 'float', 'half_float', 'scaled_float'])
+
+/** What values of the fields of an index have to be. What it keeps as words, or in a way of its own, is sent as it is written: a `keyword` here. */
+export function kept(caps: Caps, formats: Formats = {}): Map<string, Type> {
+  const own = new Set<string>()
+  for (const i of Object.values(formats)) for (const [name, f] of Object.entries(i.mappings ?? {})) {
+    if (Object.values(f.mapping ?? {}).some(m => m.format && !/date_(optional_)?time/.test(m.format))) own.add(name)
+  }
+  const out = new Map<string, Type>()
+  for (const [name, types] of Object.entries(caps.fields ?? {})) {
+    const kinds = Object.values(types).map(t => t.type).filter(t => t !== 'unmapped')
+    if (!kinds.length || kinds.every(t => t === 'object' || t === 'nested')) continue
+    const every = (f: (t: string) => boolean) => kinds.every(f)
+    out.set(name, every(t => WHOLE.has(t)) ? 'long' : every(t => WHOLE.has(t) || BROKEN.has(t)) ? 'double' : every(t => /^date(_nanos)?$/.test(t)) && !own.has(name) ? 'date' : every(t => t === 'boolean') ? 'boolean' : 'keyword')
+  }
+  return out
+}
+
+/** The values inside objects, by their paths. */
+function* within(v: unknown, path: string): Generator<[string, unknown]> {
+  if (Array.isArray(v)) for (const x of v) yield* within(x, path)
+  else if (typeof v === 'object' && v !== null) for (const [k, x] of Object.entries(v)) yield* within(x, `${path}.${k}`)
+  else yield [path, v]
+}
+
+/**
+ * The types documents are made ready for, and the fields that have to be made before the first one comes: the database
+ * would take the type of a field from its first value, and for 10 that is a whole number, whatever comes after it.
+ * `guessed`: of the fields at the top, `''` for those that are left out. `own`: what the index has already.
+ */
+export function planned(guessed: Map<string, Type | ''>, docs: Doc[], own = new Map<string, Type>()): { types: Map<string, Type | ''>; fields: [string, Type][] } {
+  const inside = new Map<string, unknown[]>()
+  for (const d of docs) for (const [k, v] of Object.entries(d)) {
+    if (typeof v !== 'object' || v === null || guessed.has(k)) continue
+    for (const [path, x] of within(v, k)) if (path !== k) { const a = inside.get(path); if (a) a.push(x); else inside.set(path, [x]) }
+  }
+  const types = new Map(guessed)
+  for (const [path, values] of inside) { const t = typeOf(path, values); if (t === 'double' || t === 'date') types.set(path, t) }
+  for (const [name, t] of own) if (types.get(name) !== '') types.set(name, t)
+  const fields: [string, Type][] = []
+  for (const [name, t] of [...types]) {
+    if (t === '' || own.has(name)) continue
+    const parts = name.split('.')
+    if (parts.length === 1) { fields.push([name, t]); continue }
+    // (with a point in its name it is a part of an object, and that cannot be a value as well)
+    if (t !== 'double') continue
+    if (parts.some((_, i) => i && types.has(parts.slice(0, i).join('.')))) types.delete(name)
+    else fields.push([name, t])
+  }
+  return { types, fields }
+}
+
+/** Whether something would be lost of a number that is kept as a whole one. */
+function broken(x: unknown): boolean {
+  const t = String(x).trim()
+  return typeof x !== 'bigint' && isNumber(t) && (/^[+-]?\d*\.?\d*$/.test(t) ? /\.\d*[1-9]/.test(t) : !Number.isInteger(Number(t)))
+}
+
+/**
+ * A document as it is sent: times in the form the database reads, and the words of a table as the numbers they are. Or why
+ * it cannot be sent: the database would take 2.75 for a whole number, and count with 2 without a word.
+ * A number in a field nobody knew makes it known: the database takes its type from the first one too.
+ */
+export function ready(doc: Doc, types: Map<string, Type | ''>): { doc: Doc } | { bad: string; field: string } {
+  let bad: { bad: string; field: string } | undefined
+  const one = (x: unknown, path: string): unknown => {
+    if (Array.isArray(x)) return x.map(v => one(v, path))
+    let type = types.get(path)
+    if (!type && typeof x === 'object' && x !== null) return of(x as Doc, `${path}.`)
+    if (type === undefined && (typeof x === 'number' || typeof x === 'bigint')) types.set(path, type = broken(x) ? 'double' : 'long')
+    if (type === 'long' && (typeof x === 'number' || typeof x === 'string') && broken(x)) bad ??= { bad: `${path}: ${x} is no whole number`, field: path }
+    if (typeof x === 'string' && type === 'long') return whole(x) ?? x
+    if (typeof x === 'string' && type === 'double' && isNumber(x)) return Number(x)
+    if (typeof x === 'string' && type === 'boolean' && /^(true|false)$/.test(x)) return x === 'true'
+    if (type === 'date' && (typeof x === 'string' || typeof x === 'number')) return dateOf(String(x)) ?? x
+    return x
+  }
+  const of = (o: Doc, path: string): Doc => Object.fromEntries(Object.entries(o).filter(([k]) => path || types.get(k) !== '').map(([k, v]) => [k, one(v, path + k)]))
+  const out = of(doc, '')
+  return bad ?? { doc: out }
 }
 
 /** How the letters of a file may be written. */

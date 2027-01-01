@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { cell } from './csv.ts'
 import { flatten, readFields, sortOf, timeField, valueOf, usualColumns, show, valuesOf, type Field, wholeOf } from './fields.ts'
 import { parse, write } from './json.ts'
-import { Follower, merge, type Hit } from './live.ts'
+import { Follower, lastWords, merge, timeOf, type Hit } from './live.ts'
 import { rolls, simple } from './policy.ts'
 import { drawn, indexOf, ordered } from './esql.ts'
 import { fileName } from './files.ts'
@@ -14,7 +14,7 @@ import { decodeComputed, encodeComputed, taken, used, withComputed } from './com
 import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, isMoment, opOf, short, ticks, tidy, WORDS, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
 import { fieldsLike, fits, quoted, wantedAt } from './suggest.ts'
-import { bounds, decodeRange, encodeRange, endOf, fill, nearest, step, stepName, timeTicks } from './time.ts'
+import { bounds, decodeRange, encodeRange, endOf, fill, step, stepName, timeTicks } from './time.ts'
 import { decodeView, encodeView, START, withFilter, words, type View } from './view.ts'
 
 test('a link gives the same view', () => {
@@ -81,7 +81,6 @@ test('bars go on when the clocks are changed', () => {
     const times = bars.map(b => b.at)
     const night = times.indexOf(at('2026-10-24T22:00Z'))
     assert.equal(endOf(times, night, 6 * hour) - times[night]!, 7 * hour)
-    assert.equal(nearest(times, at('2026-10-25T04:30Z'), 6 * hour), night + 1)
     assert.equal(fill(new Map(), at('2026-03-27T23:00Z'), at('2026-03-30T22:00Z'), 24 * hour).length, 3)
     assert.equal(fill(new Map(), at('2026-10-24T22:00Z'), at('2026-10-25T23:00Z'), hour / 2).length, 50)
   })
@@ -142,6 +141,48 @@ test('values of a document', () => {
 
 const hit = (id: number, at: number): Hit => ({ _index: 'i', _id: String(id), sort: [new Date(at).toISOString()] })
 
+/** What a look finds. */
+async function seen(f: Follower, now: number, ask: (from: number, to: number) => Promise<Hit[]>): Promise<Hit[]> {
+  let got: Hit[] = []
+  await f.look(now, ask, async fresh => { got = fresh })
+  return got
+}
+
+test('what failed on its way is found again', async () => {
+  const now = Date.parse('2027-01-01T00:00:00Z')
+  const all = Array.from({ length: 30 }, (_, i) => hit(i, now - i * 100))
+  const ask = async (from: number, to: number) => all.filter(h => timeOf(h) >= from && timeOf(h) < to).slice(0, 20)
+  const f = new Follower(now, 20)
+  let n = 0
+  await assert.rejects(seen(f, now, async (from, to) => { if (n++) throw new Error('away'); return ask(from, to) }))
+  await assert.rejects(f.look(now, ask, async () => { throw new Error('no documents') }))
+  assert.equal(f.count, 0)
+  assert.equal((await seen(f, now + 2000, ask)).length, 30)
+  assert.equal((await seen(f, now + 4000, ask)).length, 0)
+  assert.equal(f.count, 30)
+})
+
+test('a list ends only where nothing comes', () => {
+  const says = (below: boolean, following: boolean, full = false) => lastWords(100, { below, following, full })
+  assert.equal(says(false, true), 'That is all')
+  for (const other of [says(true, true), says(true, false), says(true, false, true)]) assert.doesNotMatch(other, /That is all/)
+})
+
+test('the time before stands on the same bars', () => {
+  const at = (h: number, m: number) => Date.UTC(2027, 0, 1, h, m)
+  const [from, to, ms] = [at(10, 7), at(15, 20), 300_000]
+  const bars = (from: number, to: number, offset: number) => {
+    const out = new Map<number, number>()
+    for (let t = from; t < to; t += 3000) { const key = Math.floor((t - offset) / ms) * ms + offset; out.set(key, (out.get(key) ?? 0) + 1) }
+    return out
+  }
+  const ago = to - from
+  const now = bars(from, to, 0)
+  const then = new Map([...bars(from - ago, to - ago, -ago)].map(([k, n]) => [k + ago, n]))
+  assert.deepEqual(then, now)
+  assert.deepEqual(fill(new Map([...now.keys(), ...then.keys()].map(k => [k, 0])), from, to, ms).map(b => b.at), [...now.keys()])
+})
+
 /** A database that gets `rate` documents a second, each visible up to 8 seconds after its time; a look every 2 seconds. */
 async function follow(rate: number, seconds: number) {
   const start = 1_700_000_000_000
@@ -153,7 +194,7 @@ async function follow(rate: number, seconds: number) {
   const told = new Map<string, number>()
   let behind = false
   for (let now = start; now <= start + seconds * 1000 + 10_000; now += 2000) {
-    const fresh = await f.look(now, async (from, to = Infinity) =>
+    const fresh = await seen(f, now, async (from, to = Infinity) =>
       all.filter(d => d.seen <= now && d.at >= from && d.at < to).sort((a, b) => b.at - a.at).slice(0, 10_000).map(d => hit(d.id, d.at)))
     for (const n of fresh) told.set(n._id, (told.get(n._id) ?? 0) + 1)
     behind ||= f.behind
@@ -176,9 +217,9 @@ test('what was there before the live view is not new', async () => {
   const all = Array.from({ length: 50 }, (_, i) => ({ _index: 'i', _id: `${i}`, sort: [now - i * 100] }))
   const look = async (more: boolean) => {
     const f = new Follower(now, 1000, all.slice(5, 15), more)
-    const first = await f.look(now, async () => all)
+    const first = await seen(f, now, async () => all)
     const late = { _index: 'i', _id: 'late', sort: [now - 20_000] }
-    return [first.length, (await f.look(now + 2000, async () => [...all, late])).length, f.count]
+    return [first.length, (await seen(f, now + 2000, async () => [...all, late])).length, f.count]
   }
   assert.deepEqual(await look(true), [5, 1, 6])
   assert.deepEqual(await look(false), [40, 1, 41])
@@ -217,7 +258,7 @@ test('the live view does not take the future for new', async () => {
   const at = (id: string, t: number) => ({ _index: 'i', _id: id, sort: [t] })
   const all = [at('far', now + 3_600_000), at('here', now + 1000), ...Array.from({ length: 50 }, (_, i) => at(`f${i}`, now + 7_200_000 + i))]
   const f = new Follower(now, 20)
-  const look = async (t: number) => (await f.look(t, async (from, to) => all.filter(h => h.sort[0]! >= from && h.sort[0]! < to).sort((a, b) => b.sort[0]! - a.sort[0]!).slice(0, 20))).map(h => h._id)
+  const look = async (t: number) => (await seen(f, t, async (from, to) => all.filter(h => h.sort[0]! >= from && h.sort[0]! < to).sort((a, b) => b.sort[0]! - a.sort[0]!).slice(0, 20))).map(h => h._id)
   assert.deepEqual(await look(now + 2000), ['here'])
   assert.equal(f.behind, false)
   assert.deepEqual(await look(now + 4000), [])

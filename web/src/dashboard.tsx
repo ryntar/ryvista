@@ -12,7 +12,7 @@ import { SeriesChart, type Series } from './series.tsx'
 import { Heat, Pie, Rows, textOf, timeColumns } from './shapes.tsx'
 import { Text } from './text.tsx'
 import { timeField, valueOf } from './fields.ts'
-import { bounds, endOf, fill, moment, nearest, step } from './time.ts'
+import { bounds, endOf, fill, moment, step } from './time.ts'
 import { encodeView, withFilter, type Filter, type View } from './view.ts'
 
 const EVERY = 10_000
@@ -172,7 +172,7 @@ async function load(view: View & { also: string[] }, panel: Panel, fields: Field
       ask.and = { field, values: columns.map(c => valueOf(kind, c)) }
     } else ask.and = { field, size: WITHIN }
   }
-  const [data, earlier] = await Promise.all([send(ask), ago ? send({ ...ask, scope: scope(view, time, now, from - ago, to - ago) }) : undefined])
+  const [data, earlier] = await Promise.all([send(ask), ago ? send({ ...ask, ...(ask.over && { over: { ...ask.over, offset_ms: -ago } }), scope: scope(view, time, now, from - ago, to - ago) }) : undefined])
   return { data, from, to, step: ms, ago, columns, ...(earlier && { earlier }) }
 }
 
@@ -236,15 +236,16 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
   lines.sort((a, b) => at(a.name) - at(b.name))
   const any = lines.flatMap(l => l.points)
   const old = got.earlier?.aggregations?.time?.buckets ?? []
-  const times = grid(any)
+  // (its bars were asked for where ours begin)
+  const then = old.map(b => ({ ...b, key: b.key + got.ago }))
+  const times = grid([...any, ...then])
   const series: Series[] = lines.map(l => {
     const points = new Map(l.points.map(b => [b.key, numberOf(b, count)]))
     return { name: l.name || '(empty)', colour: at(l.name), values: times.map(t => points.get(t) ?? (stacks(panel) ? 0 : null)) }
   })
   if (got.earlier) {
-    // (its bars may begin at other moments: each goes to the nearest of ours)
-    const points = new Map(old.map(b => [nearest(times, b.key + got.ago, got.step), numberOf(b, count)]))
-    series.push({ name: before[0]!.toUpperCase() + before.slice(1), colour: -1, values: times.map((_, i) => points.get(i) ?? (stacks(panel) ? 0 : null)) })
+    const points = new Map(then.map(b => [b.key, numberOf(b, count)]))
+    series.push({ name: before[0]!.toUpperCase() + before.slice(1), colour: -1, values: times.map(t => points.get(t) ?? (stacks(panel) ? 0 : null)) })
   }
   const rest = split && a?.split?.sum_other_doc_count
   const swatch = (c: number) => `swatch ${c < 0 ? 'past' : `b${c}`}`

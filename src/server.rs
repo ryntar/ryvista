@@ -291,6 +291,7 @@ pub fn router(app: Arc<App>) -> Router {
         // (each of these takes a `Reader` or an `Editor` first, which refuse before the request is read)
         .route("/db/{db}/indices", get(indices))
         .route("/db/{db}/fields", post(fields))
+        .route("/db/{db}/formats", post(formats))
         .route("/db/{db}/search", post(search))
         .route("/db/{db}/histogram", post(histogram))
         .route("/db/{db}/values", post(values))
@@ -938,6 +939,13 @@ struct Index {
 
 async fn fields(Reader { db, auth }: Reader, Body(r): Body<Index>) -> Answer {
     let path = format!("/{}/_field_caps?fields=*", query::index_path(&r.index)?);
+    db.pass(auth.as_ref(), Method::GET, &path, None).await
+}
+
+/// How the times of an index have to be written, where that was said.
+async fn formats(Reader { db, auth }: Reader, Body(r): Body<Index>) -> Answer {
+    let path = query::index_path(&r.index)?;
+    let path = format!("/{path}/_mapping/field/*?filter_path=*.mappings.*.mapping.*.format");
     db.pass(auth.as_ref(), Method::GET, &path, None).await
 }
 

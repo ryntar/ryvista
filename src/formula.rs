@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    computed::Computed,
+    kql::Around,
     query::{Metric, asked},
 };
 
@@ -177,7 +177,7 @@ impl Formula {
     }
 
     /// What the database is asked, each with its name.
-    pub fn aggs(&self, name: &str, made: &[Computed]) -> Result<Vec<(String, Value)>, String> {
+    pub fn aggs(&self, name: &str, of: Around) -> Result<Vec<(String, Value)>, String> {
         let mut out = Vec::new();
         for (i, p) in self.parts.iter().enumerate() {
             let inner = match &p.of {
@@ -187,8 +187,8 @@ impl Formula {
             let agg = match (inner, p.query.is_empty()) {
                 (None, true) => continue,
                 (Some(agg), true) => agg,
-                (None, false) => json!({"filter": asked(&p.query, made)}),
-                (Some(agg), false) => json!({"filter": asked(&p.query, made), "aggs": {"v": agg}}),
+                (None, false) => json!({"filter": asked(&p.query, of)}),
+                (Some(agg), false) => json!({"filter": asked(&p.query, of), "aggs": {"v": agg}}),
             };
             out.push((format!("{name}~{i}"), agg));
         }
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn questions() {
-        let q = |text: &str| Formula::read(text).unwrap().aggs("m1", &[]).unwrap();
+        let q = |text: &str| Formula::read(text).unwrap().aggs("m1", Around::default()).unwrap();
         assert_eq!(q("count() / 60"), vec![]);
         let words = |q: &str| json!({"query_string": {"query": q, "default_operator": "AND", "lenient": true, "analyze_wildcard": true}});
         let text = r#"count(message: "a) b" (c)) / unique(`my-user`, kql='a: "it\'s"') - average(x)"#;

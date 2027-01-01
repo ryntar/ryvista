@@ -92,9 +92,6 @@ export function fill(counts: Map<number, number>, from: number, to: number, ms: 
 /** The end of a bar: where the next one begins, which is not always `ms` later. */
 export const endOf = (times: number[], i: number, ms: number) => times[i + 1] ?? times[i]! + ms
 
-/** The bar a moment of another time belongs to. */
-export const nearest = (times: number[], at: number, ms: number) => times.findLastIndex(t => t <= at + ms / 2)
-
 const two = (n: number) => String(n).padStart(2, '0')
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 

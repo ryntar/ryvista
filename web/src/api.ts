@@ -35,7 +35,7 @@ export type Cell = Numbers & { key?: string | number | bigint; key_as_string?: s
 export type Part = Numbers & { key: string | number | bigint; key_as_string?: string; time?: { buckets?: Point[] }; and?: { buckets?: Cell[] } }
 /** What a panel asks for. */
 export type Ask = {
-  scope: Scope; metric: unknown; more?: unknown[]; over?: { interval_ms: number; time_zone: string }; split?: { field: string; size: number }
+  scope: Scope; metric: unknown; more?: unknown[]; over?: { interval_ms: number; time_zone: string; /** So much later than usual the bars begin. */ offset_ms?: number }; split?: { field: string; size: number }
   and?: { field: string; size: number } | { field: string; values: (string | number | boolean)[] }
 }
 export type Charted = Counts<{ m?: Value; time?: { buckets?: Point[] }; split?: { buckets?: Part[]; sum_other_doc_count?: number } }>
@@ -87,7 +87,7 @@ export type Node = { name: string; version?: string; 'heap.percent'?: string; 'd
 
 /** The changes the program knows. It makes the requests from them itself. */
 export type Action =
-  | { do: 'create_index'; index: string; shards: number; replicas?: number; fields?: [string, string][] } | { do: 'delete_index' | 'close_index' | 'open_index' | 'leave_policy'; index: string }
+  | { do: 'create_index'; index: string; shards: number; replicas?: number; fields?: [string, string][] } | { do: 'add_fields'; index: string; fields: [string, string][] } | { do: 'delete_index' | 'close_index' | 'open_index' | 'leave_policy'; index: string }
   | { do: 'replicas'; index: string; replicas: number } | { do: 'add_alias' | 'remove_alias'; index: string; alias: string } | { do: 'apply_policy'; index: string; policy: string }
   | { do: 'delete_stream'; stream: string } | { do: 'keep_stream'; stream: string; days: number | null }
   | { do: 'put_policy'; policy: string; days: number; rollover_days: number | null; rollover_gb: number | null; replace: boolean } | { do: 'delete_policy'; policy: string }
@@ -216,6 +216,7 @@ export const api = {
     return { ...answer, ...(said && { said }) }
   },
   managed: <T>(db: string, what: string) => call<T>(at(db, `manage/${what}`)),
+  formats: (db: string, index: string) => call<import('./load.ts').Formats>(at(db, 'formats'), { index }),
   manage: (db: string, action: Action) => call(at(db, 'manage'), action),
   load: (db: string, index: string, docs: unknown[], last: boolean, s?: AbortSignal) => call<{ written: number; failed: number; reasons: string[]; note?: string }>(at(db, 'load'), { index, docs, last }, s),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),

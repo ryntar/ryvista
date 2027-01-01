@@ -20,7 +20,7 @@ import { Manage } from './manage.tsx'
 import { Overview } from './overview.tsx'
 import { List, SavedMenu } from './savedmenu.tsx'
 import { readFields, sortOf, timeField, usualColumns, type Field } from './fields.ts'
-import { EVERY, Follower, merge, nameOf, timeOf, type Hit } from './live.ts'
+import { EVERY, Follower, lastWords, merge, nameOf, timeOf, type Hit } from './live.ts'
 import { useFile } from './saved.ts'
 import { IndexList, SignIn } from './pickers.tsx'
 import { Sidebar } from './sidebar.tsx'
@@ -198,7 +198,11 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const { db, index } = view
   const [hits, setHits] = useState<Hit[] | null>(null)
   /** `now`: when it was searched. The pages after the first belong to the same time. */
-  const [cursor, setCursor] = useState<{ pit: string; after: unknown[]; now: number } | null>(null)
+  const [cursor, setCursor] = useState<{ pit: string; after: unknown[]; now: number; to?: number } | null>(null)
+  /** There are more documents than those in the list. Without a cursor the list goes on from the time of its last row. */
+  const [below, setBelow] = useState(false)
+  /** What stood in the way of reading on. */
+  const [stuck, setStuck] = useState(false)
   const [chart, setChart] = useState<Bars | null>(null)
   const [undrawn, setUndrawn] = useState('')
   const [total, setTotal] = useState<number | null>(null)
@@ -260,6 +264,8 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
       const found = r.hits?.hits ?? []
       pit.current = r.pit_id ?? ''
       setHits(found)
+      setBelow(found.length === PAGE)
+      setStuck(false)
       setCursor(found.length === PAGE && r.pit_id ? { pit: r.pit_id, after: found.at(-1)!.sort, now } : null)
       const w = warning(r)
       if (w) setNote(w)
@@ -272,7 +278,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
       }
     })
     // (each for itself: documents that were found stay when only the picture of them fails)
-    const listed = table.catch(e => { if (!stop.signal.aborted) { failed(e); setHits([]); setCursor(null) } })
+    const listed = table.catch(e => { if (!stop.signal.aborted) { failed(e); setHits([]); setCursor(null); setBelow(false) } })
     const pictured = draw(stop.signal).catch(e => {
       if (stop.signal.aborted) return
       setChart(null)
@@ -285,12 +291,18 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   }, [wanted, list, time, turn])
   useEffect(() => { addEventListener('pagehide', leave); return () => { removeEventListener('pagehide', leave); leave() } }, [leave])
 
+  // the live view: only newest first, and up to now
+  const following = view.live && !!time && !view.oldestFirst && !view.sort && 'last' in view.range
+  const newestFirst = !!time && !view.sort && !view.oldestFirst
+  const goesOn = below && !stuck && !following && !!hits?.length && hits.length < ROWS && (!!cursor || newestFirst)
   const more = async () => {
-    if (!cursor || moreBusy || busy) return
+    if (!goesOn || moreBusy || busy) return
+    // (after the live view there is none: what it has shown stays, and what is older follows)
+    const on = cursor ?? { now: Date.now(), to: timeOf(hits!.at(-1)!) + 1 }
     const signal = running.current?.signal
     setMoreBusy(true)
     try {
-      const r = await api.search(db, { scope: scope(view, time, cursor.now), size: PAGE, oldest_first: view.oldestFirst, ...(sort && { sort }), cursor: { pit: cursor.pit, after: cursor.after } }, signal)
+      const r = await api.search(db, { scope: on.to === undefined ? scope(view, time, on.now) : scope(view, time, on.now, bounds(view.range, on.now).from, on.to), size: PAGE, oldest_first: view.oldestFirst, ...(sort && { sort }), ...(cursor && { cursor: { pit: cursor.pit, after: cursor.after } }) }, signal)
       if (!signal?.aborted) {
         const found = r.hits?.hits ?? []
         pit.current = r.pit_id ?? pit.current
@@ -299,24 +311,28 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
           const names = new Set((h ?? []).map(nameOf))
           return [...(h ?? []), ...found.filter(x => !names.has(nameOf(x)))]
         })
-        setCursor(found.length === PAGE ? { pit: r.pit_id ?? cursor.pit, after: found.at(-1)!.sort, now: cursor.now } : null)
+        const open = r.pit_id ?? cursor?.pit
+        setBelow(found.length === PAGE)
+        setStuck(found.length === PAGE && !open)
+        setCursor(found.length === PAGE && open ? { ...on, pit: open, after: found.at(-1)!.sort } : null)
       }
     } catch (e) {
       if (!signal?.aborted) {
         setCursor(null)
-        if (e instanceof Refused && e.status === 404) setNote('This list was left for more than two minutes. Search again to read on.')
+        const old = !!cursor && e instanceof Refused && e.status === 404
+        // (the place where the list ended was kept for two minutes. By its times it goes on without)
+        setStuck(!old || !newestFirst)
+        if (old) { if (!newestFirst) setNote('This list was left for more than two minutes. Search again to read on.') }
         else failed(e)
       }
     }
     setMoreBusy(false)
   }
 
-  // the live view: only newest first, and up to now
-  const following = view.live && !!time && !view.oldestFirst && !view.sort && 'last' in view.range
   const rows = useRef<Hit[]>([])
   rows.current = hits ?? []
   const older = useRef(false)
-  older.current = !!cursor
+  older.current = below
   const ready = !busy && hits !== null && !error
   useEffect(() => {
     if (!following || !ready) return
@@ -330,24 +346,26 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
       if (document.visibilityState === 'visible') {
         try {
           const now = Date.now()
-          const fresh = await follower.look(now, async (from, to) => (await api.ids(db, scope(view, time, now, from, to), stop.signal)).hits?.hits ?? [])
-          const wanted = fresh.slice(0, KEEP)
-          const sorts = new Map(wanted.map(h => [nameOf(h), h.sort]))
-          const got: Hit[] = []
-          for (let i = 0; i < wanted.length; i += setup.rows) {
-            const names = wanted.slice(i, i + setup.rows).map(h => ({ index: h._index, id: h._id }))
-            for (const h of (await api.docs(db, index, names, view.computed, stop.signal)).hits?.hits ?? []) got.push({ ...h, sort: sorts.get(nameOf(h)) ?? [] })
-          }
-          if (stop.signal.aborted) return
-          if (got.length) {
+          const ask = async (from: number, to: number) => (await api.ids(db, scope(view, time, now, from, to), stop.signal)).hits?.hits ?? []
+          await follower.look(now, ask, async fresh => {
+            const wanted = fresh.slice(0, KEEP)
+            const sorts = new Map(wanted.map(h => [nameOf(h), h.sort]))
+            const got: Hit[] = []
+            for (let i = 0; i < wanted.length; i += setup.rows) {
+              const names = wanted.slice(i, i + setup.rows).map(h => ({ index: h._index, id: h._id }))
+              for (const h of (await api.docs(db, index, names, view.computed, stop.signal)).hits?.hits ?? []) got.push({ ...h, sort: sorts.get(nameOf(h)) ?? [] })
+            }
+            if (!got.length || stop.signal.aborted) return
+            if (rows.current.length + got.length > KEEP) setBelow(true)
             setHits(h => merge(h ?? [], got, KEEP))
             setCursor(null)
-          }
+          })
+          if (stop.signal.aborted) return
           setLive({ count: follower.count, behind: follower.behind })
           // the chart is dearer than a look: every 6 seconds when something came, else every 30
           if (looks % 3 === 0 && (drawn !== follower.count || looks % 15 === 0)) {
-            drawn = follower.count
             await draw(stop.signal)
+            drawn = follower.count
           }
           looks++
           wait = EVERY
@@ -431,7 +449,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
                 : <p class="soft">{view.query || view.filters.length ? 'No document fits this search.' : 'There are no documents.'}</p>}
             </div>
           ) : view.group && list ? <Similar view={view} stamp={`${wanted} ${turn}`} fields={list} time={time} onError={failed} onField={group => change({ group })} onFilter={(f, show) => change(v => ({ filters: withFilter(v.filters, f), ...(show && { group: '' }) }))} />
-            : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={!!cursor && !following && hits.length < ROWS} end={cursor && hits.length >= ROWS ? `These are the first ${number.format(ROWS)}. Narrow the search to see others, or save all of them into a file.` : 'That is all'} locked={locked} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
+            : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={goesOn} end={lastWords(hits.length, { below, following, full: hits.length >= ROWS })} locked={locked} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
         </section>
       </div>
       {alerting && <AlertForm alert={alerting} targets={targets} onClose={() => setAlerting(null)} onDone={() => { setAlerting(null); change({ page: 'alerts' }) }} />}

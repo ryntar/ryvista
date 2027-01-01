@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     computed::{Computed, runtime},
     formula::{Formula, measured},
-    kql,
+    kql::{self, Around},
 };
 
 /// The most rows of one answer.
@@ -25,6 +25,10 @@ pub const KEEP: &str = "2m";
 /// The longest text someone writes to ask for documents, and the most stars in it.
 const TEXT: usize = 10_000;
 const STARS: usize = 100;
+/// The most stars in all that is asked at once: also in formulas, and in kinds of messages.
+const ALL_STARS: usize = 1_000;
+/// The longest expression for a kind of message. (`index.max_regex_length` is 1000)
+const REGEXP: usize = 900;
 /// Conditions beside it, and values in them.
 const FILTERS: usize = 1_000;
 /// The longest value of one: no index keeps a longer one.
@@ -351,6 +355,13 @@ impl Scope {
         Ok(self)
     }
 
+    fn around(&self) -> Around<'_> {
+        Around {
+            made: &self.computed,
+            zone: &self.zone,
+        }
+    }
+
     fn query(&self) -> Value {
         let (mut must, mut not) = (Vec::new(), Vec::new());
         if let Some(t) = &self.time {
@@ -358,13 +369,13 @@ impl Scope {
         }
         for text in [&self.query].into_iter().chain(&self.also).map(|q| q.trim()) {
             if !text.is_empty() && text != "*" {
-                must.push(asked(text, &self.computed));
+                must.push(asked(text, self.around()));
             }
         }
         // (a match_phrase suits every type: a keyword or a number is compared as a whole. Of a computed field not every
         // database can be asked that, and there is nothing but the whole)
         let whole = |field: &str, v: &Value| {
-            let how = if self.computed.iter().any(|c| c.name == field) {
+            let how = if self.around().computed(field) {
                 "term"
             } else {
                 "match_phrase"
@@ -384,7 +395,7 @@ impl Scope {
                     let ends = ends
                         .iter()
                         .filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.clone())));
-                    must.push(json!({"range": one(field, Value::Object(ends.collect()))}));
+                    must.push(self.around().range(field, ends.collect()));
                 }
                 Filter::Within {
                     field,
@@ -404,22 +415,49 @@ impl Scope {
 }
 
 /// What someone has written, in either of the two languages.
-pub fn asked(text: &str, made: &[Computed]) -> Value {
+pub fn asked(text: &str, of: Around) -> Value {
     let text = kql::starred(text, true).0;
     let text = text.as_str();
-    kql::read(text, made).unwrap_or_else(|| {
-        json!({"query_string": {
+    kql::read(text, of).unwrap_or_else(|| {
+        of.text(json!({
             "query": text, "default_operator": "AND", "lenient": true, "analyze_wildcard": true
-        }})
+        }))
     })
 }
 
 /// Adds the computed fields to a request. They are worked out only where the request uses them.
 fn dressed(computed: &[Computed], mut body: Value) -> Result<Value, String> {
+    if stars(&body) > ALL_STARS {
+        return Err(format!(
+            "This asks for too much at once: all of it can have {ALL_STARS} stars"
+        ));
+    }
     if !computed.is_empty() {
         body["runtime_mappings"] = runtime(computed)?;
     }
     Ok(body)
+}
+
+/// The stars in all that is asked, wherever they come from: each is work for the database.
+fn stars(body: &Value) -> usize {
+    let of = |key: &String, v: &Value| match key.as_str() {
+        "query_string" => v["query"].as_str().map_or(0, |t| kql::starred(t, true).1),
+        "wildcard" | "regexp" => {
+            let texts = v.as_object().into_iter().flat_map(Map::values);
+            let texts = texts.filter_map(|v| v["value"].as_str());
+            let of = |t: &str| match key.as_str() {
+                "regexp" => t.matches(".*").count(),
+                _ => kql::starred(t, false).1,
+            };
+            texts.map(of).sum()
+        }
+        _ => 0,
+    };
+    match body {
+        Value::Array(all) => all.iter().map(stars).sum(),
+        Value::Object(all) => all.iter().map(|(key, v)| of(key, v) + stars(v)).sum(),
+        _ => 0,
+    }
 }
 
 fn names(computed: &[Computed]) -> Value {
@@ -427,52 +465,35 @@ fn names(computed: &[Computed]) -> Value {
 }
 
 impl Scope {
-    /// The request as it is sent: with the computed fields, and with the zone of the times someone wrote.
-    pub fn dressed(&self, mut body: Value) -> Result<Value, String> {
-        if !self.zone.is_empty() {
-            zoned(&mut body, &self.zone);
-        }
+    /// The request as it is sent: with the computed fields.
+    pub fn dressed(&self, body: Value) -> Result<Value, String> {
         dressed(&self.computed, body)
-    }
-}
-
-/// Says in which zone the times of a query are, wherever there may be one: in a query of the database itself, and in a range
-/// with a text that is no number.
-fn zoned(v: &mut Value, zone: &str) {
-    match v {
-        Value::Array(all) => all.iter_mut().for_each(|v| zoned(v, zone)),
-        Value::Object(all) => {
-            for (key, v) in all {
-                let fields = if key == "range" { v.as_object_mut() } else { None };
-                for of in fields.into_iter().flat_map(|f| f.values_mut()) {
-                    let time = |k: &str| of[k].as_str().is_some_and(|t| t.parse::<f64>().is_err());
-                    if of.is_object() && ["gt", "gte", "lt", "lte"].into_iter().any(time) {
-                        of["time_zone"] = zone.into();
-                    }
-                }
-                if key == "query_string" && v["query"].is_string() {
-                    v["time_zone"] = zone.into();
-                }
-                zoned(v, zone);
-            }
-        }
-        _ => {}
     }
 }
 
 fn like(field: &str, pattern: &str, words: bool) -> Value {
     if !words {
-        // (only the first line is in the pattern, without the spaces around it, and its words with one space between them.
-        // So it is the whole value, or what stands before the end of the line. Between two words there may be several spaces or
-        // a tab: something in any case)
-        const APART: &str = "\u{e000}";
-        let text = pattern.replace('\\', "\\\\").replace('?', "\\?").replace(' ', APART);
-        let all = ["{}", "{} ", "{}\t", "{}\n*", "{}\r\n*", " *{}", "\t*{}"].map(|form| {
-            let text = form.replace("{}", &text).replace(&format!("{APART}*"), "?*");
-            let text = kql::starred(&text.replace(APART, "?*"), false).0;
-            json!({"wildcard": one(field, json!({"value": text}))})
-        });
-        return json!({"bool": {"should": all, "minimum_should_match": 1}});
+        // (only the first line is in the pattern, without the spaces around it, and its words with one space between them: there
+        // may be several, or a tab, but no other word)
+        let (mut text, mut long, mut cut) = (String::new(), 0, false);
+        for c in pattern.chars() {
+            let next = match c {
+                ' ' => "[ \t]+".into(),
+                '*' => ".*".into(),
+                c if c.is_ascii_punctuation() => format!("\\{c}"),
+                c => c.to_string(),
+            };
+            // (a database takes no longer one. What comes then may be anything)
+            long += next.chars().count();
+            if long > REGEXP {
+                cut = true;
+                break;
+            }
+            text.push_str(&next);
+        }
+        let end = if cut { ".*" } else { "[ \t]*(\r?\n.*)?" };
+        let text = kql::starred(&format!("[ \t]*{text}{end}"), false).0;
+        return json!({"regexp": one(field, json!({"value": text}))});
     }
     // what stays the same: the words beside each other. One that changes in a part is left out
     let all: Vec<&str> = pattern.split(' ').collect();
@@ -599,12 +620,14 @@ impl Spread {
         if !(by > 0.0 && to >= from && (to - from) / by <= 100.0) {
             return Err("This range has too many bars".into());
         }
+        // (the database compares where a bar begins)
+        let first = (from / by).floor() * by;
         Ok(json!({
             "size": 0,
             "query": {"bool": {"filter": [self.scope.query(), {"range": one(&self.field, json!({"gte": from, "lte": to}))}]}},
             "timeout": TIMEOUT,
             // (a document with several values may have others outside)
-            "aggs": {"spread": {"histogram": {"field": self.field, "interval": by, "min_doc_count": 1, "hard_bounds": {"min": from, "max": to}}}},
+            "aggs": {"spread": {"histogram": {"field": self.field, "interval": by, "min_doc_count": 1, "hard_bounds": {"min": first, "max": to}}}},
         }))
     }
 }
@@ -728,7 +751,7 @@ impl Places {
             must.push(inside(&self.field, [p.top, p.left, p.bottom, p.right]));
         }
         let mut aggs = json!({"at": {"geo_centroid": {"field": self.field}}});
-        for (name, m) in self.metric.aggs("m", &self.scope.computed)? {
+        for (name, m) in self.metric.aggs("m", self.scope.around())? {
             aggs[name] = m;
         }
         let grid = json!({"field": self.field, "precision": p.zoom, "size": SPOTS});
@@ -786,6 +809,9 @@ pub enum Metric {
 struct Over {
     interval_ms: i64,
     time_zone: String,
+    /// So much later than usual the bars begin: those of another time are to match those of this one.
+    #[serde(default)]
+    offset_ms: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -860,9 +886,9 @@ impl Metric {
 
 impl Metric {
     /// All that the database is asked for it.
-    fn aggs(&self, name: &str, made: &[Computed]) -> Result<Vec<(String, Value)>, String> {
+    fn aggs(&self, name: &str, of: Around) -> Result<Vec<(String, Value)>, String> {
         if let Metric::Formula { field } = self {
-            return Formula::read(field)?.aggs(name, made);
+            return Formula::read(field)?.aggs(name, of);
         }
         Ok(self
             .agg(name)?
@@ -942,7 +968,7 @@ const MISSED: i64 = 86_400_000;
 /// One number for each value of a field, for an alert. Those above a limit are the largest. For those below it, a value of the
 /// last day that has no documents now counts too: it is often the one that matters, a service that has gone silent.
 pub fn groups(scope: &Scope, metric: &Metric, by: &str, above: bool) -> Result<Value, String> {
-    let numbers = Map::from_iter(metric.aggs("m", &scope.computed)?);
+    let numbers = Map::from_iter(metric.aggs("m", scope.around())?);
     let (mut scope, mut aggs, mut order) = (scope.clone(), Value::Object(numbers), "_count".to_string());
     if above {
         order = metric.agg("m")?.map_or(order, |(_, by)| by);
@@ -1003,7 +1029,7 @@ impl Chart {
         if self.more.len() >= MEASURES {
             return Err(format!("A panel shows at most {MEASURES} numbers"));
         }
-        let first = self.metric.aggs("m", &self.scope.computed)?;
+        let first = self.metric.aggs("m", self.scope.around())?;
         // (the values of a formula are not known there: the most frequent come first)
         let order = self.metric.agg("m")?.map_or("_count".into(), |(_, by)| by);
         let order = order.as_str();
@@ -1013,7 +1039,7 @@ impl Chart {
         numbers.extend(first.iter().cloned());
         for (i, m) in self.more.iter().enumerate() {
             let name = format!("m{}", i + 1);
-            numbers.extend(m.aggs(&name, &self.scope.computed)?);
+            numbers.extend(m.aggs(&name, self.scope.around())?);
         }
         let mut all = numbers.len().max(1);
         all *= self.split.as_ref().map_or(1, |s| s.size.clamp(1, 50));
@@ -1033,7 +1059,10 @@ impl Chart {
         }
         let mut aggs = numbers.clone();
         if let Some(over) = &self.over {
-            let bars = self.scope.bars(over.interval_ms, &over.time_zone)?;
+            let mut bars = self.scope.bars(over.interval_ms, &over.time_zone)?;
+            if over.offset_ms != 0 {
+                bars["offset"] = format!("{}ms", over.offset_ms % over.interval_ms).into();
+            }
             aggs = Map::from_iter([("time".into(), json!({"date_histogram": bars, "aggs": aggs}))]);
             // (the values are put in order by the number of the whole time)
             if self.split.is_some() {
@@ -1103,7 +1132,6 @@ pub fn trying(scope: &Scope, new: &Computed) -> Result<Value, String> {
     if let Some(t) = &scope.time {
         body["sort"] = t.sort("desc");
     }
-    zoned(&mut body, if scope.zone.is_empty() { "UTC" } else { &scope.zone });
     dressed(&all, body)
 }
 
@@ -1298,6 +1326,15 @@ mod tests {
             let v = json!({"scope": {"index": "a"}, "field": "ms", "from": 0, "to": to, "interval": interval});
             serde_json::from_value::<Spread>(v).unwrap().body()
         };
+        // (values from 5 on, in bars of 10: the first one begins at 0)
+        let first = |from: f64| {
+            let v = json!({"scope": {"index": "a"}, "field": "n", "from": from, "to": 95.0, "interval": 10.0});
+            let body = serde_json::from_value::<Spread>(v).unwrap().body().unwrap();
+            body["aggs"]["spread"]["histogram"]["hard_bounds"]["min"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!([first(5.0), first(10.0), first(-5.0)], [0.0, 10.0, -10.0]);
         assert!(spread(10.0, 0.5).is_ok() && spread(0.0, 1.0).is_ok());
         assert!(spread(10.0, 0.0).is_err() && spread(10.0, -1.0).is_err() && spread(10.0, 0.01).is_err());
         let h = |ms: i64| {
@@ -1320,27 +1357,47 @@ mod tests {
             q["bool"]["filter"][1],
             json!({"bool": {"filter": [phrase("GET"), phrase("took"), phrase("ms -")]}})
         );
-        let q = s(json!({"op": "unlike", "field": "m", "pattern": "a? b\\* c", "words": false})).query();
+        let of = |pattern: &str| {
+            let q = s(json!({"op": "unlike", "field": "m", "pattern": pattern, "words": false})).query();
+            let text = &q["bool"]["must_not"][0]["regexp"]["m"]["value"];
+            text.as_str().unwrap().to_string()
+        };
         assert_eq!(
-            q["bool"]["must_not"][0]["bool"]["should"][0],
-            json!({"wildcard": {"m": {"value": "a\\??*b\\\\*?*c"}}})
+            of("a? b\\* c"),
+            "[ \t]*a\\?[ \t]+b\\\\.*[ \t]+c[ \t]*(\\r?\\n.*)?"
+                .replace("\\r", "\r")
+                .replace("\\n", "\n")
         );
-        // (beside the words there may be spaces and tabs, and a star takes those around it with it)
-        let q = s(json!({"op": "like", "field": "m", "pattern": "a * b *", "words": false})).query();
-        let forms = &q["bool"]["filter"][1]["bool"]["should"];
-        let forms: Vec<_> = forms
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| &f["wildcard"]["m"]["value"])
-            .collect();
-        assert_eq!(forms[0], "a?*?*b?*");
-        assert_eq!(forms[6], "\t*a?*?*b?*");
+        let long = of(&"word-* ".repeat(500));
+        assert!(
+            long.ends_with(".*") && (800..REGEXP + 20).contains(&long.len()),
+            "{long}"
+        );
         let q = s(json!({"op": "like", "field": "m", "pattern": "* - *", "words": true})).query();
         assert_eq!(
             q["bool"]["filter"][1]["bool"]["filter"],
             json!([{"exists": {"field": "m"}}])
         );
+    }
+
+    /// However they come into a request.
+    #[test]
+    fn there_is_one_limit_for_all_stars() {
+        let many = "a*".repeat(99);
+        let formula = format!("count(kql='{many}')");
+        let chart = |more: usize, filters: usize| {
+            let like = json!({"op": "like", "field": "m", "pattern": many, "words": false});
+            let v = json!({"scope": {"index": "a", "query": many, "filters": vec![like; filters]},
+                "metric": {"op": "formula", "field": formula}, "more": vec![json!({"op": "formula", "field": formula}); more]});
+            let c = serde_json::from_value::<Chart>(v).map_err(|e| e.to_string())?;
+            c.scope.dressed(c.body()?)
+        };
+        assert!(chart(4, 2).is_ok());
+        assert!(chart(4, 20).unwrap_err().contains("1000 stars"));
+        let hidden = "a*".repeat(200);
+        for query in [format!("/\"/ {hidden}"), hidden.clone()] {
+            assert!(serde_json::from_value::<Scope>(json!({"index": "a", "query": query})).is_err());
+        }
     }
 
     #[test]

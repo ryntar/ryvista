@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
-import { dateOf, encodingOf, namesOf, ready, records, shapeOf, textOf, typeOf, typesOf, type Doc, type Shape } from './load.ts'
+import { dateOf, encodingOf, kept, namesOf, planned, ready as made, records, shapeOf, textOf, typeOf, typesOf, type Doc, type Shape, type Type } from './load.ts'
 
 async function* cut(text: string, size: number) { for (let i = 0; i < text.length; i += size) yield text.slice(i, i + size) }
+const ready = (doc: Doc, types: Map<string, Type | ''>) => { const r = made(doc, types); return 'doc' in r ? r.doc : r.bad }
 /** The same whatever the pieces are the file comes in. */
 async function read(text: string, shape: Shape = shapeOf(text)) {
   let all: unknown[] | undefined
@@ -82,6 +83,37 @@ test('types', () => {
   assert.deepEqual(typesOf([{ a: '1' }, { a: 'x', b: '2027-01-01' }]), [['a', 'keyword'], ['b', 'date']])
   assert.deepEqual(ready({ n: ' +5', d: '2027-01-01', left: 1, k: 'x' }, new Map([['n', 'long'], ['d', 'date'], ['left', '']])), { n: 5, d: '2027-01-01T00:00:00.000Z', k: 'x' })
   assert.deepEqual(ready({ n: '9007199254740993', m: 'none', f: '1.50', b: 'true', v: '1.50' }, new Map([['n', 'long'], ['m', 'long'], ['f', 'double'], ['b', 'boolean'], ['v', 'keyword']])), { n: 9007199254740993n, m: 'none', f: 1.5, b: true, v: '1.50' })
+})
+
+test('a fraction is never made whole', () => {
+  const types = new Map<string, Type | ''>([['price', 'long']])
+  assert.equal(ready({ price: '2.75' }, types), 'price: 2.75 is no whole number')
+  assert.equal(ready({ price: [1, 2.5] }, types), 'price: 2.5 is no whole number')
+  for (const good of ['3.0', '1e3', 'n/a', 5, 18446744073709551615n]) assert.equal(typeof ready({ price: good }, types), 'object', String(good))
+  // (a field that nobody knew gets its type from its first value, here as in the database)
+  assert.deepEqual(ready({ o: { n: 10, x: [0.5] } }, types), { o: { n: 10, x: [0.5] } })
+  assert.equal(ready({ o: [{ n: 2.75, x: 1 }] }, types), 'o.n: 2.75 is no whole number')
+  assert.deepEqual(ready({ o: { x: 7 } }, types), { o: { x: 7 } })
+})
+
+test('a file for an index that is there', () => {
+  const field = (type: string) => ({ [type]: { type, aggregatable: true } })
+  const own = kept({ fields: { started: field('date'), begin: field('date_nanos'), sec: field('date'), price: field('integer'), part: field('half_float'), code: field('keyword'), v: field('dense_vector'), o: field('object'), 'o.at': field('date') } },
+    { i: { mappings: { sec: { mapping: { sec: { format: 'epoch_second' } } }, started: { mapping: { started: { format: 'strict_date_optional_time||epoch_millis' } } } } } })
+  const docs = [{ started: 'n/a', begin: '1767225600', sec: '1767225600', price: '2', code: '7', amount: '12', rate: '10', gone: '1', v: [1, 0.5] }, { started: '2026-12-31T10:00:00', rate: '2.5' }]
+  const { types, fields } = planned(new Map<string, Type | ''>([...typesOf(docs), ['gone', '']]), docs, own)
+  assert.deepEqual(fields, [['amount', 'long'], ['rate', 'double']])
+  assert.deepEqual(ready(docs[0]!, types), { started: 'n/a', begin: '2026-01-01T00:00:00.000Z', sec: '1767225600', price: 2, code: '7', amount: 12, rate: 10, v: [1, 0.5] })
+  const at = new Date(2026, 11, 31, 10).toISOString()
+  assert.deepEqual(ready({ started: '2026-12-31T10:00:00', o: { at: '2026-12-31T10:00:00' } }, types), { started: at, o: { at } })
+  assert.equal(ready({ price: '2.75' }, types), 'price: 2.75 is no whole number')
+})
+
+test('numbers inside objects', () => {
+  const docs = [{ o: { n: 10, w: 1 }, 'a.b': 1, x: 5, 'x.y': 1 }, { o: { n: 2.5, w: 2 }, 'a.b': 0.5, 'x.y': 0.5 }]
+  const { types, fields } = planned(new Map(typesOf(docs)), docs)
+  assert.deepEqual(fields, [['a.b', 'double'], ['x', 'long'], ['o.n', 'double']])
+  assert.deepEqual([types.get('o.n'), types.get('x.y')], ['double', undefined])
 })
 
 test('long numbers stay whole', () => {

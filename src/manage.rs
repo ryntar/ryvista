@@ -23,6 +23,11 @@ pub enum Action {
         #[serde(default)]
         fields: Vec<(String, Kind)>,
     },
+    /// Fields an index does not have yet. Those it has keep their types: the database refuses others.
+    AddFields {
+        index: String,
+        fields: Vec<(String, Kind)>,
+    },
     DeleteIndex {
         index: String,
     },
@@ -191,11 +196,15 @@ impl Action {
                     body["settings"]["number_of_replicas"] = up_to(n, 20, "Replicas")?.into();
                 }
                 if !fields.is_empty() {
-                    let known = fields.iter().map(|(name, kind)| (name.clone(), kind.mapping()));
-                    body["mappings"] = json!({"properties": Value::Object(known.collect())});
+                    body["mappings"] = properties(fields);
                 }
                 (Method::PUT, format!("/{}", own_index(index)?), Some(body))
             }
+            AddFields { index, fields } => (
+                Method::PUT,
+                format!("/{}/_mapping", own_index(index)?),
+                Some(properties(fields)),
+            ),
             DeleteIndex { index } => (Method::DELETE, format!("/{}", own_index(index)?), None),
             CloseIndex { index } => (Method::POST, format!("/{}/_close", own_index(index)?), None),
             OpenIndex { index } => (Method::POST, format!("/{}/_open", own_index(index)?), None),
@@ -405,6 +414,11 @@ impl Action {
         println!("{}: {who}: {method} {to}", db.name);
         db.read(auth, method, &path, body).await
     }
+}
+
+fn properties(fields: &[(String, Kind)]) -> Value {
+    let known = fields.iter().map(|(name, kind)| (name.clone(), kind.mapping()));
+    json!({"properties": Value::Object(known.collect())})
 }
 
 /// Whether a list as `logs-*,-logs-old` has this name in it. The last part that fits decides.

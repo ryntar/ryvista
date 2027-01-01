@@ -13,7 +13,7 @@ export type Field = {
   made?: true
 }
 
-type Caps = { fields?: Record<string, Record<string, { type: string; aggregatable: boolean; metadata_field?: boolean }>> }
+export type Caps = { fields?: Record<string, Record<string, { type: string; aggregatable: boolean; metadata_field?: boolean }>> }
 
 /** Types that are asked, measured and put in order alike, by the name of the one that stands for all. */
 const FAMILIES: [string, Set<string>][] = [
