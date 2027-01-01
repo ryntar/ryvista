@@ -109,6 +109,7 @@ async fn only_reading_requests_reach_the_database() {
     for (path, body) in [
         ("fields", json!({"index": "logs-*"})),
         ("search", json!({"scope": scope})),
+        ("drawn", json!({"scope": scope, "field": "message"})),
         ("search", json!({"scope": scope, "cursor": {"pit": "x", "after": [1]}})),
         (
             "histogram",

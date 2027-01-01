@@ -10,6 +10,7 @@ import { Dashboard } from './dashboard.tsx'
 import { Esql } from './esql.tsx'
 import { Export } from './export.tsx'
 import { LoadButton, type Loaded } from './loader.tsx'
+import { Similar } from './similar.tsx'
 import { Manage } from './manage.tsx'
 import { Overview } from './overview.tsx'
 import { List, SavedMenu } from './savedmenu.tsx'
@@ -199,7 +200,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     if (w) setNote(w)
   }, [db, time, view])
 
-  const wanted = encodeView({ ...view, columns: [], live: false, panels: [] })
+  const wanted = encodeView({ ...view, columns: [], live: false, group: '', panels: [] })
   useEffect(() => {
     if (!list) return
     running.current?.abort()
@@ -322,7 +323,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     void api.alerts().then(l => setTargets(l.targets), () => {})
     setAlerting({
       name: '', on: true, db, index, query: view.query, filters: view.filters, time_field: time.name, nanos: time.nanos, metric: { op: 'count' }, above: true, limit: NaN,
-      last_ms: 5 * 60_000, every_ms: 60_000, send: [], view: encodeView({ ...view, live: false, panels: [], controls: [], esql: '' }),
+      last_ms: 5 * 60_000, every_ms: 60_000, send: [], view: encodeView({ ...view, live: false, group: '', panels: [], controls: [], esql: '' }),
     })
   }
   const toggleLive = () => change(v => (following ? { live: false } : { live: true, sort: '', oldestFirst: false, range: 'last' in v.range ? v.range : { last: 15 * 60_000 } }))
@@ -343,6 +344,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
             {live && <span class="soft">{live.count ? `${number.format(live.count)} new` : 'Waiting for new documents'}</span>}
             {picked.length > 0 && <span class="picked"><button class="second" disabled={picked.length < 2} onClick={() => setComparing(true)}>{picked.length < 2 ? 'Mark another one to compare' : `Compare ${picked.length} documents`}</button><button class="link" onClick={() => setPicked([])}>Unmark</button></span>}
             <span class="space" />
+            <span class="two-ways" role="group" aria-label="What is shown"><button aria-pressed={!view.group} onClick={() => change({ group: '' })}>Documents</button><button aria-pressed={!!view.group} title="Messages that say the same, each kind once" onClick={() => change({ group: '-', live: false })}>Similar together</button></span>
             {setup.own && time && <button class="quiet" onClick={alert}>Alert</button>}
             {list && hits && hits.length > 0 && <Export desktop={!!setup.own} db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} sort={sort} oldestFirst={view.oldestFirst} />}
           </div>
@@ -352,7 +354,8 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
               {newest !== null ? <><p class="soft">Nothing in this time, but there are documents of other times.</p><button class="primary" onClick={() => change({ range: around(newest), live: false })}>Go to the newest of them</button></>
                 : <p class="soft">{view.query || view.filters.length ? 'No document fits this search.' : 'There are no documents.'}</p>}
             </div>
-          ) : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={!!cursor && !following} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
+          ) : view.group && list ? <Similar view={view} stamp={`${wanted} ${turn}`} fields={list} time={time} onError={failed} onField={group => change({ group })} onFilter={(f, show) => change(v => ({ filters: withFilter(v.filters, f), ...(show && { group: '' }) }))} />
+            : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={!!cursor && !following} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
         </section>
       </div>
       {alerting && <AlertForm alert={alerting} targets={targets} onClose={() => setAlerting(null)} onDone={() => { setAlerting(null); change({ page: 'alerts' }) }} />}

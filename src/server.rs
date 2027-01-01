@@ -27,7 +27,7 @@ use crate::{
     load::{self, Piece},
     manage::{self, Action},
     own::Own,
-    query::{self, Chart, Docs, Esql, Histogram, Places, Scope, Search, Spread, Values},
+    query::{self, Chart, Docs, Drawn, Esql, Histogram, Places, Scope, Search, Spread, Values},
 };
 
 const COOKIE: &str = "ryvista";
@@ -164,6 +164,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/places", post(places))
         .route("/db/{db}/ids", post(ids))
         .route("/db/{db}/docs", post(docs))
+        .route("/db/{db}/drawn", post(drawn))
         .route("/db/{db}/close", post(close))
         .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "There is nothing here") });
     Router::new()
@@ -676,6 +677,13 @@ async fn ids(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, B
     let (db, auth) = app.with(&name, &headers)?;
     let path = format!("/{}/_search?filter_path={HITS}", query::index_path(&r.index)?);
     db.pass(auth.as_ref(), Method::POST, &path, Some(query::ids(&r)?)).await
+}
+
+async fn drawn(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Drawn>) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    let index = query::index_path(&r.scope.index)?;
+    let path = format!("/{index}/_search?filter_path=timed_out,_shards.failed,hits.total,hits.hits.fields");
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body())).await
 }
 
 async fn docs(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Docs>) -> Answer {

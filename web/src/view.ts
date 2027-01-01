@@ -8,6 +8,8 @@ export type Filter =
   /** A part of a map. */
   | { op: 'within'; field: string; top: number; left: number; bottom: number; right: number }
   | { op: 'exists' | 'missing'; field: string }
+  /** Messages of a kind, with * for what changes. `words`: the database keeps the words of the field, and not the whole. */
+  | { op: 'like' | 'unlike'; field: string; pattern: string; words: boolean }
 
 export type Page = 'search' | 'dashboard' | 'console' | 'overview' | 'esql' | 'alerts' | 'manage'
 const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview', 'esql', 'alerts', 'manage']
@@ -29,6 +31,8 @@ export type View = {
   /** Or the smallest, when it is sorted by a field. */
   oldestFirst: boolean
   live: boolean
+  /** Similar messages of this field together, instead of the documents. "-": the one Ryvista finds. */
+  group: string
   /** The question of the page for ES|QL. */
   esql: string
   /** Of the dashboard. */
@@ -38,7 +42,7 @@ export type View = {
 }
 
 export const START: View = {
-  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], sort: '', oldestFirst: false, live: false, esql: '', panels: [], controls: [],
+  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], sort: '', oldestFirst: false, live: false, group: '', esql: '', panels: [], controls: [],
 }
 
 /** It stands behind a #, and so never reaches a server or its log. */
@@ -56,6 +60,7 @@ export function encodeView(v: View): string {
   set('sort', v.sort)
   set('order', v.oldestFirst ? 'oldest' : '')
   set('live', v.live ? '1' : '')
+  set('group', v.group)
   set('ask', v.esql)
   for (const x of v.panels) p.append('p', encodePanel(x))
   for (const c of v.controls) p.append('o', c)
@@ -76,6 +81,7 @@ export function decodeView(hash: string): View {
     sort: p.get('sort') ?? '',
     oldestFirst: p.get('order') === 'oldest',
     live: p.get('live') === '1',
+    group: p.get('group') ?? '',
     esql: p.get('ask') ?? '',
     panels: p.getAll('p').map(decodePanel).filter(x => x !== null).slice(0, PANELS),
     controls: [...new Set(p.getAll('o').filter(Boolean))].slice(0, CONTROLS),
@@ -94,6 +100,7 @@ function filter(text: string): Filter | null {
     if (op === 'exists' || op === 'missing') return { op, field }
     if ((op === 'is' || op === 'is_not') && plain(value)) return { op, field, value }
     if (op === 'one_of' && Array.isArray(value) && value.length && value.every(plain)) return { op, field, values: value }
+    if ((op === 'like' || op === 'unlike') && typeof value === 'string' && typeof to === 'boolean') return { op, field, pattern: value, words: to }
     const edges = [value, to, ...rest]
     if (op === 'within' && edges.length === 4 && edges.every(x => typeof x === 'number')) return { op, field, top: edges[0]!, left: edges[1]!, bottom: edges[2]!, right: edges[3]! }
     const end = (x: unknown) => x === null || typeof x === 'number'
@@ -103,7 +110,7 @@ function filter(text: string): Filter | null {
 }
 
 function parts(f: Filter): unknown[] {
-  const rest = 'value' in f ? [f.value] : 'values' in f ? [f.values] : 'from' in f ? [f.from, f.to] : 'top' in f ? [f.top, f.left, f.bottom, f.right] : []
+  const rest = 'pattern' in f ? [f.pattern, f.words] : 'value' in f ? [f.value] : 'values' in f ? [f.values] : 'from' in f ? [f.from, f.to] : 'top' in f ? [f.top, f.left, f.bottom, f.right] : []
   return [f.op, f.field, ...rest]
 }
 
@@ -111,7 +118,7 @@ const key = (f: Filter) => JSON.stringify(f)
 
 /** Adds a filter; its opposite goes, and the same one is not added twice. */
 export function withFilter(filters: Filter[], f: Filter): Filter[] {
-  const opposite = { is: 'is_not', is_not: 'is', exists: 'missing', missing: 'exists', one_of: '', between: '', within: '' }[f.op]
+  const opposite = { is: 'is_not', is_not: 'is', exists: 'missing', missing: 'exists', one_of: '', between: '', within: '', like: 'unlike', unlike: 'like' }[f.op]
   return [...filters.filter(x => key(x) !== key(f) && key(x) !== key({ ...f, op: opposite } as Filter)), f]
 }
 
@@ -123,6 +130,8 @@ export function words(f: Filter): [string, string] {
     case 'one_of': return ['', `: ${f.values.join(' or ')}`]
     case 'between': return ['', f.from === null ? ` up to ${f.to}` : f.to === null ? ` from ${f.from}` : `: ${f.from} to ${f.to}`]
     case 'within': return ['', ': a part of the map']
+    case 'like': return ['', ` like: ${f.pattern}`]
+    case 'unlike': return ['not ', ` like: ${f.pattern}`]
     case 'exists': return ['with ', '']
     case 'missing': return ['without ', '']
   }

@@ -16,8 +16,8 @@ import { decodeView, encodeView, START, withFilter, type View } from './view.ts'
 test('a link gives the same view', () => {
   const v: View = {
     ...START, db: 'my db/1', index: 'logs-*,a:b', query: 'level:error AND "a&b#c" +1', timeField: 'when', columns: ['host.name', 'a b'],
-    filters: [{ op: 'is', field: 'n', value: 3 }, { op: 'is_not', field: 's', value: 'a"]&' }, { op: 'is', field: 'b', value: false }, { op: 'missing', field: 'x' }],
-    range: { from: 1, to: 2000 }, oldestFirst: true, live: true,
+    filters: [{ op: 'is', field: 'n', value: 3 }, { op: 'is_not', field: 's', value: 'a"]&' }, { op: 'is', field: 'b', value: false }, { op: 'missing', field: 'x' }, { op: 'like', field: 'm', pattern: 'a * b', words: true }],
+    group: '-', range: { from: 1, to: 2000 }, oldestFirst: true, live: true,
   }
   assert.deepEqual(decodeView(encodeView(v)), v)
   assert.deepEqual(decodeView(encodeView(START)), START)

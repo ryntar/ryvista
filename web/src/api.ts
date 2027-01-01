@@ -19,6 +19,8 @@ export type Indices = {
 export type Sort = { field: string; type: string; nanos?: boolean }
 type Shards = { failed?: number; failures?: { reason?: { reason?: string } }[] }
 export type Found = { pit_id?: string; timed_out?: boolean; _shards?: Shards; hits?: { hits?: Hit[] } }
+/** Some documents drawn at random, with one field of each and its time. */
+export type Some = { timed_out?: boolean; _shards?: Shards; hits?: { total?: { value: number }; hits?: { fields?: Record<string, unknown[]> }[] } }
 export type Counts<A> = { timed_out?: boolean; _shards?: Shards; hits?: { total?: { value: number } }; aggregations?: A }
 export type Bars = Counts<{ time: { buckets?: { key: number; doc_count: number }[] } }>
 export type Top = Counts<{
@@ -194,6 +196,7 @@ export const api = {
     return { status: Number(r.headers.get('x-status')), text }
   },
   ids: (db: string, scope: Scope, s?: AbortSignal) => call<Found>(at(db, 'ids'), scope, s),
+  drawn: (db: string, scope: Scope, field: string, s?: AbortSignal) => call<Some>(at(db, 'drawn'), { scope, field }, s),
   docs: (db: string, index: string, docs: Name[], s?: AbortSignal) => call<Found>(at(db, 'docs'), { index, docs }, s),
   /** Also while the page is closing. Nobody waits for it. */
   close: (db: string, pit: string) => void call(at(db, 'close'), { pit }, undefined, true).catch(() => {}),

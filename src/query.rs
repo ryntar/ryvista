@@ -95,6 +95,26 @@ pub enum Filter {
     Missing {
         field: String,
     },
+    /// Messages of a kind, with `*` for what changes in them.
+    Like {
+        field: String,
+        pattern: String,
+        /// The database keeps the words of this field, and not its text as a whole.
+        words: bool,
+    },
+    Unlike {
+        field: String,
+        pattern: String,
+        words: bool,
+    },
+}
+
+/// Some documents of very many, drawn at random: what their messages are like.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Drawn {
+    pub scope: Scope,
+    field: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,9 +304,47 @@ impl Scope {
                 } => must.push(inside(field, [*top, *left, *bottom, *right])),
                 Filter::Exists { field } => must.push(json!({"exists": {"field": field}})),
                 Filter::Missing { field } => not.push(json!({"exists": {"field": field}})),
+                Filter::Like { field, pattern, words } => must.push(like(field, pattern, *words)),
+                Filter::Unlike { field, pattern, words } => not.push(like(field, pattern, *words)),
             }
         }
         json!({"bool": {"filter": must, "must_not": not}})
+    }
+}
+
+fn like(field: &str, pattern: &str, words: bool) -> Value {
+    if !words {
+        // (only the first line is in the pattern, and its words with one space between them)
+        let text = pattern.replace('\\', "\\\\").replace('?', "\\?").replace(' ', " *");
+        return json!({"wildcard": one(field, json!({"value": format!("*{text}*")}))});
+    }
+    // what stays the same: the words beside each other. One that changes in a part is left out
+    let all: Vec<&str> = pattern.split(' ').collect();
+    let runs = all.split(|w| w.contains('*')).map(|run| run.join(" "));
+    let runs = runs.filter(|run| run.contains(char::is_alphanumeric));
+    let mut all: Vec<Value> = runs
+        .map(|run| json!({"match_phrase": one(field, json!(run))}))
+        .collect();
+    if all.is_empty() {
+        all.push(json!({"exists": {"field": field}}));
+    }
+    json!({"bool": {"filter": all}})
+}
+
+impl Drawn {
+    pub fn body(&self) -> Value {
+        let mut fields = vec![json!(self.field)];
+        if let Some(t) = &self.scope.time {
+            fields.push(json!({"field": t.field, "format": "epoch_millis"}));
+        }
+        json!({
+            "size": IDS,
+            "_source": false,
+            "fields": fields,
+            "query": {"function_score": {"query": self.scope.query(), "random_score": {}, "boost_mode": "replace"}},
+            "track_total_hits": true,
+            "timeout": TIMEOUT,
+        })
     }
 }
 
@@ -864,5 +922,30 @@ mod tests {
             serde_json::from_value::<Histogram>(v).unwrap().body()
         };
         assert!(h(0).is_err() && h(-5).is_err() && h(1).is_err() && h(10).is_ok());
+    }
+
+    #[test]
+    fn messages_of_a_kind() {
+        let s = |f: Value| {
+            let scope = json!({"index": "a", "filters": [f], "time": {"field": "t", "from": 1, "to": 2}});
+            serde_json::from_value::<Scope>(scope).unwrap()
+        };
+        let q =
+            s(json!({"op": "like", "field": "m", "pattern": "* GET /cart?id=* took * ms - *", "words": true})).query();
+        let phrase = |p: &str| json!({"match_phrase": {"m": p}});
+        assert_eq!(
+            q["bool"]["filter"][1],
+            json!({"bool": {"filter": [phrase("GET"), phrase("took"), phrase("ms -")]}})
+        );
+        let q = s(json!({"op": "unlike", "field": "m", "pattern": "a? b\\* c", "words": false})).query();
+        assert_eq!(
+            q["bool"]["must_not"][0],
+            json!({"wildcard": {"m": {"value": "*a\\? *b\\\\* *c*"}}})
+        );
+        let q = s(json!({"op": "like", "field": "m", "pattern": "* - *", "words": true})).query();
+        assert_eq!(
+            q["bool"]["filter"][1]["bool"]["filter"],
+            json!([{"exists": {"field": "m"}}])
+        );
     }
 }

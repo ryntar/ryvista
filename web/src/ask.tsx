@@ -39,7 +39,7 @@ export function AskBar(p: Props) {
         {p.live && <button type="button" class={`live-button ${p.live.on ? 'on' : ''}`} aria-pressed={p.live.on} title={p.live.title} onClick={p.live.toggle}><span class="dot" />Live</button>}
       </form>
       {shown.length > 0 && <ul class="chips">{shown.map(f => (
-        <li key={JSON.stringify(f)} class={f.op === 'is_not' || f.op === 'missing' ? 'not' : ''}>
+        <li key={JSON.stringify(f)} class={f.op === 'is_not' || f.op === 'missing' || f.op === 'unlike' ? 'not' : ''}>
           <span>{words(f)[0]}<b>{f.field}</b>{words(f)[1]}</span>
           <button class="quiet" aria-label="Remove this filter" onClick={() => change(v => ({ filters: v.filters.filter(x => x !== f) }))}>×</button>
         </li>))}
