@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Field } from './fields.ts'
-import { bring, formula, isKibana, rangeOf, readExport, settle } from './kibana.ts'
+import { bring, formula, freeName, isKibana, rangeOf, readExport, settle, USUAL } from './kibana.ts'
 import { EMPTY, missing, PANELS, type Panel } from './panels.ts'
 import { decodeView, encodeView } from './view.ts'
 
@@ -122,7 +122,8 @@ test('filters, controls and the time', () => {
   ])
   assert.equal(d.view.query, '(level: error) and ((n >= 1 and n < 9)) and (((g: "x") or (not h: *)))')
   assert.deepEqual([d.view.controls, d.view.range], [['host', 'bytes'], { last: 7 * 86_400_000 }])
-  assert.deepEqual(said, ['A filter "Mine" written as JSON is left out'])
+  assert.deepEqual([said.length, said[0]], [2, 'A filter "Mine" written as JSON is left out'])
+  assert.match(said[1]!, /began with a whole day/)
   assert.deepEqual(panels.map(p => p.query), ['(k: 1) and (not q: "z") and ((ms >= 1 and ms < 5))', '(status:[500 TO 599]) AND (NOT q: "z") AND (ms:[1 TO 5})'])
   assert.deepEqual(rangeOf('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'), { from: 1767225600000, to: 1767312000000 })
   assert.deepEqual([rangeOf('now/w', 'now/w'), rangeOf('now-1y/y', 'now-1y/y'), rangeOf(undefined, undefined)], [{ last: 7 * 86_400_000 }, null, null])
@@ -130,6 +131,8 @@ test('filters, controls and the time', () => {
 
 test('formulas', () => {
   assert.equal(formula("average('http bytes') / max(ms, kql='a: \"shift=\"')"), "average(`http bytes`) / max(ms, kql='a: \"shift=\"')")
+  // (in Kibana this counts the documents that have the field)
+  assert.deepEqual(["count('service')", 'count(http.status) / count()', "count(service, kql='a: 1')", "count(Records, kql='a: 1')"].map(formula), ['count(service: *)', 'count(http.status: *) / count()', 'count((service: *) and (a: 1))', 'count(a: 1)'])
   assert.equal(formula('percentile(ms, percentile=99)'), 'percentile(ms, percentile=99)')
   for (const bad of ["count(shift='1w')", 'moving_average(count(), window=5)', 'round(count() / 2)']) assert.throws(() => formula(bad), /which Ryvista does not have/)
 })
@@ -162,4 +165,87 @@ test('names of fields as the database has them', () => {
   const set = settle(d, () => fields)
   assert.deepEqual([set.view.panels[0]!.by, set.notes.map(n => n.text)], ['host', ['There is no field gone in logs-*']])
   assert.deepEqual(settle(d, () => null).notes.map(n => n.text), ['This database has no index logs-*'])
+})
+
+test('nothing is lost without a word', () => {
+  const xy = { layers: [{ layerId: 'L', xAccessor: 'a', splitAccessor: 'b', accessors: ['c'], seriesType: 'line' }] }
+  const one = (b: J = {}, config: J = {}, layer: J = {}) => {
+    const p = lens('p', 'lnsXY', { a: date, b: { ...terms('host'), params: { size: 5, orderDirection: 'desc', orderBy: { type: 'column' }, ...b } }, c: count }, xy)
+    Object.assign(p.embeddableConfig, config)
+    Object.assign(p.embeddableConfig.attributes.state.datasourceStates.formBased.layers.L, layer)
+    return read(view, board([p])).said
+  }
+  assert.deepEqual(one(), [])
+  const series = { split_mode: 'terms', terms_field: 'host', metrics: [{ type: 'count' }] }
+  const tsvb = (params: J, more: J = {}) => read(view, old('v', { type: 'metrics', params: { index_pattern: 'm-*', series: [{ ...series, ...more }], ...params } }), board([{ panelRefName: 'panel_0', panelIndex: '0', gridData: grid(12, 0) }], {}, [{ name: 'panel_0', type: 'visualization', id: 'v' }])).said
+  assert.deepEqual(tsvb({}).filter(t => !/^It showed 10 values/.test(t)), [])
+  const map = (layer: J, source: J) => read(view, board([{ type: 'map', panelIndex: 'm', gridData: grid(24, 0), embeddableConfig: { attributes: { title: 'm', layerListJSON: s([{ ...layer, sourceDescriptor: { geoField: 'spot', indexPatternId: 'dv', ...source } }]) } } }]))
+  for (const [said, wanted] of [
+    [one({}, { timeRange: { from: 'now-1h', to: 'now' } }), /time of its own/], [one({ include: ['a'] }), /only some of the values/], [one({ exclude: ['a'] }), /only some of the values/],
+    [one({ size: 20 }), /20 values of host.*the 5 largest/], [one({ orderBy: { type: 'alphabetical' } }), /order of the names/], [one({ orderDirection: 'asc' }), /smallest first/], [one({}, {}, { ignoreGlobalFilters: true }), /did not listen/],
+    [tsvb({}, { terms_include: 'a.*' }), /only some of the values/], [tsvb({}, { terms_field: ['host', 'level'] }), /by 2 fields.*by host/], [tsvb({ ignore_global_filter: 1 }), /did not listen/],
+    [map({}, { applyGlobalQuery: false }).said, /did not listen/], [map({}, { metrics: [{ type: 'avg', field: 'x' }] }).said, /documents are counted/],
+  ] as [string[], RegExp][]) assert.match(said.join('\n'), wanted)
+  assert.equal(map({ query: { query: 'a: 1', language: 'kuery' } }, {}).panels[0]!.query, 'a: 1')
+  const early = { ...series, offset_time: '1w' }
+  const moved = (...all: J[]) => read(view, old('v', { type: 'metrics', params: { index_pattern: 'm-*', series: all } }), board([{ panelRefName: 'panel_0', panelIndex: '0', gridData: grid(12, 0) }], {}, [{ name: 'panel_0', type: 'visualization', id: 'v' }]))
+  assert.match(moved(early).lost[0]!, /only an earlier time/)
+  assert.ok(moved(early, series).said.some(t => /earlier time stood alone/.test(t)))
+  // (two words beside each other: one of them is enough in Lucene as Kibana has it)
+  const words = (query: string, language = 'lucene') => read(view, board([], { kibanaSavedObjectMeta: { searchSourceJSON: s({ query: { query, language } }) } })).said.length
+  assert.deepEqual(['a b', 'x:1 y:2', '(a b)', '"a b"', 'a AND b', 'NOT a', 'x: 1', 'x:[1 TO 5]', '+a +b', 'a OR (b AND NOT c)'].map(q => words(q)), [1, 1, 1, 0, 0, 0, 0, 0, 0, 0])
+  assert.equal(words('a b', 'kuery'), 0)
+})
+
+test('what is chosen holds, also in fields that do not fit', () => {
+  const control = (i: number, more: J) => ({ order: i, type: 'optionsListControl', explicitInput: { fieldName: `f${i}`, ...more } })
+  const all = Array.from({ length: 10 }, (_, i) => control(i, i === 9 ? { selectedOptions: ['x'] } : i === 1 ? { existsSelected: true } : i === 2 ? { existsSelected: true, exclude: true } : {}))
+  const { d, said } = read(board([], { controlGroupInput: { panelsJSON: s(Object.fromEntries(all.map((c, i) => [`c${i}`, c]))) } }))
+  assert.equal(d.view.controls.length, 8)
+  assert.deepEqual(d.view.filters, [{ op: 'exists', field: 'f1' }, { op: 'missing', field: 'f2' }, { op: 'is', field: 'f9', value: 'x' }])
+  assert.equal(said.filter(t => /not among them/.test(t)).length, 2)
+})
+
+test('two of the same name are two', () => {
+  const quiet = { type: 'lens', gridData: grid(24, 0), embeddableConfig: { attributes: { visualizationType: 'lnsXY', state: { query: { esql: 'FROM a' } } } } }
+  const other = structuredClone(quiet)
+  other.embeddableConfig.attributes.state.query.esql = 'FROM b'
+  const search = { id: 's', type: 'search', attributes: { title: 'Board', columns: [], sort: ['ms', 'asc'], kibanaSavedObjectMeta: { searchSourceJSON: s({ index: 'dv' }) } }, references: [] }
+  const got = bring(readExport([view, board([quiet]), { ...board([other, quiet]), id: 'd2' }, search].map(t => s(t)).join('\n')))
+  assert.deepEqual([...got.dashboards, ...got.searches].map(b => b.name), ['Board', 'Board (2)', 'ES|QL', 'ES|QL (2)', 'Board (3)'])
+  // (a single pair, as the older ones have it)
+  assert.deepEqual([got.searches[2]!.view.sort, got.searches[2]!.view.oldestFirst], ['ms', true])
+  assert.equal(freeName('a', new Set(['a', 'a (2)'])), 'a (3)')
+})
+
+test('each says which indices it needs', () => {
+  const tsvb = old('v', { type: 'metrics', params: { index_pattern: '', series: [{ metrics: [{ type: 'count' }] }] } })
+  const first = board([{ panelRefName: 'panel_0', panelIndex: '0', gridData: grid(12, 0) }], {}, [{ name: 'panel_0', type: 'visualization', id: 'v' }])
+  const search = (id: string, index: string) => ({ id, type: 'search', attributes: { title: id, columns: [], sort: [], kibanaSavedObjectMeta: { searchSourceJSON: s({ index }) } }, references: [] })
+  const file = (...more: unknown[]) => readExport([view, tsvb, first, search('good', 'dv'), search('odd', 'constructor'), ...more].map(t => s(t)).join('\n'))
+  const got = bring(file())
+  assert.deepEqual([got.unknown, got.dashboards[0]!.needs, got.searches.map(b => b.needs)], [[USUAL, 'constructor'], [USUAL], [[], ['constructor']]])
+  const named = bring(file(), { [USUAL]: 'logs-app' })
+  assert.deepEqual([named.dashboards[0]!.view.index, named.dashboards[0]!.needs], ['logs-app', []])
+  assert.equal(bring(file({ id: '9', type: 'config', attributes: { defaultIndex: 'dv' }, references: [] })).dashboards[0]!.view.index, 'logs-*')
+})
+
+test('one broken thing takes nothing else with it, and no name takes for ever', () => {
+  const quiet = console.warn
+  console.warn = () => {}
+  try {
+    const search = (id: string, more: J) => ({ id, type: 'search', attributes: { title: id, kibanaSavedObjectMeta: { searchSourceJSON: s({ index: 'dv' }) }, ...more }, references: [] })
+    const broken = { ...board([], { sections: [{ gridData: { i: 'x' } }], controlGroupInput: { panelsJSON: s({ a: { explicitInput: { fieldName: 'f', selectedOptions: 5 }, order: 1 } }) } }), id: 'b' }
+    const got = bring(readExport([view, search('tabs', { tabs: [null] }), search('query', { kibanaSavedObjectMeta: { searchSourceJSON: s({ index: 'dv', filter: [{ query: { range: { a: null } } }, null, 7] }) } }), search('good', {}), broken].map(t => s(t)).join('\n')))
+    assert.deepEqual(got.searches.map(b => [b.name, b.kept]), [['tabs', 1], ['query', 1], ['good', 1]])
+    const evil = lens('e', 'lnsMetric', { c: count }, { metricAccessor: 'c', layerId: '(a+)+' })
+    evil.embeddableConfig.attributes.state.datasourceStates.formBased.layers = { '(a+)+': { columns: { c: count } } } as never
+    evil.embeddableConfig.attributes.references = [{ type: 'index-pattern', id: 'dv', name: `layer-${'a'.repeat(40)}!` }]
+    const sets = { operationType: 'filters', isBucketed: true, params: { filters: Array.from({ length: 8 }, (_, i) => ({ input: { query: `a: ${i}`, language: 'kuery' }, label: '' })) } }
+    const many = lens('m', 'lnsDatatable', { a: sets, b: sets, c: sets, d: sets, e: sets, n: count }, { columns: ['a', 'b', 'c', 'd', 'e', 'n'].map(columnId => ({ columnId })) })
+    const before = performance.now()
+    const { d } = { d: bring(readExport([view, board([evil, many])].map(t => s(t)).join('\n'))).dashboards[0]! }
+    assert.ok(performance.now() - before < 100)
+    assert.match(d.notes.find(n => n.panel === 'm')!.text, /too many filters/)
+  } finally { console.warn = quiet }
 })

@@ -1,5 +1,5 @@
 import type { Field } from './fields.ts'
-import { EMPTY, measureName, MORE, PANELS, ROWS, stacks, tidy, type Before, type Kind, type Measure, type Panel } from './panels.ts'
+import { EMPTY, HEAT, measureName, MORE, PANELS, ROWS, SERIES, stacks, tidy, type Before, type Kind, type Measure, type Panel } from './panels.ts'
 import type { Range } from './time.ts'
 import { CONTROLS, START, type Filter, type View } from './view.ts'
 
@@ -10,7 +10,8 @@ type Ref = { name: string; type: string; id: string }
 export type Thing = { id: string; type: string; attributes: Json; references: Ref[] }
 /** What did not come over as it was. `lost`: the panel is not there at all. */
 export type Note = { panel: string; text: string; lost: boolean }
-export type Brought = { name: string; view: View; of: number; kept: number; notes: Note[] }
+/** `needs`: the data views it looks at whose indices nobody knows. */
+export type Brought = { name: string; view: View; of: number; kept: number; notes: Note[]; needs: string[] }
 export type Bringing = {
   dashboards: Brought[]
   /** Saved searches and questions in ES|QL. */
@@ -18,6 +19,9 @@ export type Bringing = {
   /** The ids of data views that are not in the file: nobody knows their indices. */
   unknown: string[]
 }
+
+/** In the place of an id: what Kibana takes when a chart names no data view. It is a setting of Kibana, and not always in the file. */
+export const USUAL = 'the data view that Kibana takes by default'
 
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
 /** A part that is JSON as text in one version and the thing itself in another. */
@@ -55,6 +59,30 @@ export function readExport(file: string): Thing[] {
 /** Why a panel cannot come over. */
 class Lost extends Error {}
 
+type Warn = (text: string) => void
+
+// What Kibana has and Ryvista does not, place by place. Nothing of it may go without a word: the numbers would be others, and nobody would know why.
+type Differs = [there: (o: Json) => unknown, text: string][]
+const some = (v: unknown) => (typeof v === 'string' ? v.trim() !== '' : Array.isArray(v) ? v.length > 0 : isObject(v) ? Object.keys(v).length > 0 : !!v)
+const ONLY = 'It showed only some of the values. Here all of them are counted'
+const DEAF = 'It did not listen to the filters of the dashboard. Here it does'
+const FRAME: Differs = [
+  [o => some(o.timeRange) || some(o.time_range), 'It had a time of its own. Here it shows the time of the dashboard'],
+  [o => some(o.enhancements?.dynamicActions?.events), 'Where a click on it leads is left out'],
+]
+const LAYER: Differs = [[o => o.ignoreGlobalFilters === true || o.ignore_global_filters === true, DEAF]]
+const VALUES: Differs = [
+  [o => some(o.include) || some(o.exclude), ONLY],
+  [o => o.orderBy?.type === 'alphabetical' || o.orderBy === '_key' || o.orderBy === '_term', 'It was in the order of the names. Here the largest come first'],
+  [o => o.orderDirection === 'asc' && o.orderBy?.type !== 'alphabetical' || o.orderBy?.type === 'rare' || o.order === 'asc' && !/^_(key|term)$/.test(text(o.orderBy)), 'It had the smallest first. Here the largest come first'],
+]
+const TSVB: Differs = [
+  [o => some(o.terms_include) || some(o.terms_exclude), ONLY], [o => on1(o.ignore_global_filter), DEAF], [o => o.terms_direction === 'asc', 'It had the smallest first. Here the largest come first'],
+  [o => o.stacked === 'percent', 'It showed shares of 100%. Here the numbers themselves are shown'], [o => on1(o.override_index_pattern), 'A part of it looks at other indices. Here all of it looks at the same'],
+]
+const on1 = (v: unknown) => v === true || v === 1 || v === '1'
+const differs = (o: unknown, all: Differs, warn: Warn) => { if (isObject(o)) for (const [there, text] of all) if (there(o)) warn(text) }
+
 // ---- queries
 
 /** What only the language of the database has. */
@@ -76,10 +104,20 @@ function together(queries: string[]): string {
   return all.map(q => `(${q})`).join(lucene ? ' AND ' : ' and ')
 }
 
+/** Whether two conditions stand beside each other with nothing between them. */
+function beside(q: string): boolean {
+  const words = unquoted(q).replace(/[[{][^\]}]*[\]}]/g, 'x').replace(/:\s+/g, ':').split(/\s+|(?<=\()|(?=\))/).filter(w => w && !/^[()]+$/.test(w))
+  const joins = (w: string | undefined) => w === undefined || /^(AND|OR|NOT|&&|\|\||!)$/.test(w)
+  return words.some((w, i) => i > 0 && !joins(w) && !joins(words[i - 1]) && !/^[+!-]/.test(w))
+}
+
 /** A query box, as { query, language }. */
-function queryOf(q: unknown, warn: (text: string) => void): string {
+function queryOf(q: unknown, warn: Warn): string {
   const v = isObject(q) ? q.query : q
-  if (typeof v === 'string') return v.trim() === '*' ? '' : v.trim()
+  if (typeof v === 'string') {
+    if (isObject(q) && q.language === 'lucene' && beside(v)) warn('In Kibana one of the words of its query was enough. Here all of them are meant: write OR between them')
+    return v.trim() === '*' ? '' : v.trim()
+  }
   if (isObject(v) && isObject(v.query_string)) return text(v.query_string.query).trim().replace(/^\*$/, '')
   if (isObject(v) && !v.match_all && Object.keys(v).length) warn('A query written as JSON is left out')
   return ''
@@ -162,7 +200,7 @@ function asFilter(f: Json): Filter[] | null {
 }
 
 /** A query and its filters, in one text. */
-function narrowed(query: unknown, filters: unknown, warn: (text: string) => void, first: string[] = []): string {
+function narrowed(query: unknown, filters: unknown, warn: Warn, first: string[] = []): string {
   const parts = [...first, queryOf(query, warn)]
   const lucene = parts.some(isLucene)
   for (const f of list(filters).filter(on)) {
@@ -199,13 +237,19 @@ const KNOWN = /^(count|avg|average|sum|min|max|unique|unique_count|median|percen
 
 /** A formula of Lens in our words. */
 export function formula(written: string): string {
-  // (Lens lets names of fields stand in quotes)
-  const out = written.trim().replace(/\b([a-z_]+\(\s*)(?:'([^'\\]+)'|"([^"\\]+)")(?=\s*[,)])/g, (_, before: string, a?: string, b?: string) => `${before}${quoted((a ?? b)!)}`)
-  const bare = out.replace(/'(\\.|[^'\\])*'|"(\\.|[^"\\])*"|`[^`]*`/g, '""')
+  const bare = written.replace(/'(\\.|[^'\\])*'|"(\\.|[^"\\])*"|`[^`]*`/g, '""')
   const strange = [...bare.matchAll(/([a-zA-Z_]+)\s*\(/g)].map(m => m[1]!).find(f => !KNOWN.test(f))
   if (strange) throw new Lost(`Its formula uses ${strange}(), which Ryvista does not have`)
   const option = /\b(shift|reducedTimeRange)\s*=/.exec(bare)
   if (option) throw new Lost(`Its formula uses ${option[1]}=, which Ryvista does not have`)
+  // (`count(field)` of Lens counts the documents that have the field. Here a word in `count()` is one that is looked for)
+  const counted = written.trim().replace(/\bcount\(\s*(?:'([^'\\]+)'|"([^"\\]+)"|([\p{L}_@][\p{L}\p{N}_.@-]*))\s*(?:,\s*kql\s*=\s*'((?:\\.|[^'\\])*)'\s*)?\)/gu, (_, a?: string, b?: string, c?: string, only?: string) => {
+    const field = (a ?? b ?? c)!
+    return `count(${together([/^(___records___|Records)$/.test(field) ? '' : `${nameIn(field)}: *`, (only ?? '').replace(/\\'/g, "'")])})`
+  })
+  if (/\bcount\(\s*(?!(kql|lucene)\s*=)['"\p{L}_@][^:()]*,/u.test(counted)) throw new Lost('Its formula counts a field in a way Ryvista does not know')
+  // (Lens lets names of fields stand in quotes)
+  const out = counted.replace(/\b([a-z_]+\(\s*)(?:'([^'\\]+)'|"([^"\\]+)")(?=\s*[,)])/g, (_, before: string, a?: string, b?: string) => `${before}${quoted((a ?? b)!)}`)
   return out
 }
 
@@ -225,7 +269,7 @@ const CALLED: Record<string, string> = {
   counter_rate: 'the rate of a counter', standard_deviation: 'a standard deviation', percentile_rank: 'a percentile rank', static_value: 'a fixed number',
 }
 
-function lensMeasure(c: Json, warn: (text: string) => void): Measured {
+function lensMeasure(c: Json, warn: Warn): Measured {
   const op = text(c.operationType)
   if (op !== 'formula' && !LENS[op]) throw new Lost(`It shows ${CALLED[op] ?? `"${op}"`}, which Ryvista does not have`)
   if (c.timeScale) warn(`The number stands for each bar, not per ${({ s: 'second', m: 'minute', h: 'hour', d: 'day' } as Json)[c.timeScale] ?? c.timeScale}`)
@@ -238,30 +282,28 @@ function lensMeasure(c: Json, warn: (text: string) => void): Measured {
   return { ...m, label: c.customLabel || op === 'formula' ? text(c.label) : '', shift: shifted(c.timeShift), query: '' }
 }
 
-function lensBucket(c: Json, warn: (text: string) => void): Bucket {
+function lensBucket(c: Json, warn: Warn): Bucket {
   const p = isObject(c.params) ? c.params : {}
   if (c.operationType === 'date_histogram') return { kind: 'time' }
   if (c.operationType === 'terms') {
     if (list(p.secondaryFields).length) throw new Lost('It counts by several fields put together. Make a computed field of them first')
-    ordered(p.orderBy?.type === 'rare' ? 'rare' : p.orderBy?.type === 'alphabetical' ? 'name' : text(p.orderDirection), warn)
+    differs(p, VALUES, warn)
     return { kind: 'terms', field: text(c.sourceField), size: Number(p.size) || 5 }
   }
   if (c.operationType === 'filters') return { kind: 'filters', all: list(p.filters).filter(isObject).map(f => { const query = queryOf(f.input, warn); return { name: text(f.label) || query || 'All', query } }) }
   throw new Lost(c.operationType === 'range' ? 'It counts by ranges of a number, which Ryvista does not' : `It counts by "${c.operationType}", which Ryvista does not`)
 }
 
-const ordered = (how: string, warn: (text: string) => void) => {
-  if (how === 'asc' || how === 'rare') warn('It had the smallest first. Here the largest come first')
-}
-
 /** What goes into a panel besides the chart itself. */
 type Frame = { title: string; query: string; width: Panel['width']; index: string }
 
 /** One chart of Kibana as the panels that show the same. */
-function panelsOf(c: Chart, f: Frame, warn: (text: string) => void): Panel[] {
+function panelsOf(c: Chart, f: Frame, warn: Warn): Panel[] {
   const sets = c.buckets.find(b => b.kind === 'filters')
   if (sets?.kind === 'filters') {
-    if (!sets.all.length || sets.all.length > 8) throw new Lost('It is split by too many filters')
+    // (several of them multiply)
+    const all = c.buckets.reduce((n, b) => n * (b.kind === 'filters' ? b.all.length : 1), 1)
+    if (!all || all > PANELS || sets.all.length > 8) throw new Lost('It is split by too many filters')
     warn(`It was split by ${sets.all.length} filters: each has a panel of its own`)
     const rest = { ...c, buckets: c.buckets.filter(b => b !== sets) }
     return sets.all.flatMap(s => panelsOf(rest, { ...f, title: [f.title, s.name].filter(Boolean).join(': '), query: together([f.query, s.query]), width: rest.buckets.length ? f.width : 1 }, warn))
@@ -276,7 +318,6 @@ function panelsOf(c: Chart, f: Frame, warn: (text: string) => void): Panel[] {
   const terms = c.buckets.filter(b => b.kind === 'terms')
   const [one, two] = terms
   const rows = ROWS.find(r => r >= (one?.size ?? 10)) ?? 50
-  if (one && one.size > 50) warn('It shows the first 50 values')
   const make = (kind: Kind, m: Measured, more: Partial<Panel>): Panel => {
     const title = now.length > 1 && !more.more?.length ? [f.title, m.label || measureName(m)].filter(Boolean).join(': ') : f.title || (kind === 'number' ? m.label : '')
     const p = { ...EMPTY, kind, op: m.op, field: m.field, title, query: together([f.query, m.query]), index: f.index, width: f.width, rows, before: before(m), ...more }
@@ -288,23 +329,28 @@ function panelsOf(c: Chart, f: Frame, warn: (text: string) => void): Panel[] {
     if (now.length > 1) warn(`It had ${now.length} numbers in one chart: each has a panel of its own`)
     return now.map(m => make(kind, m, more))
   }
+  /** So many of its values are drawn at once. */
+  const drawn = (most: number) => { if (one && one.size > most) warn(`It showed ${one.size} values of ${one.field}. Here it shows the ${most} largest`) }
   const tooMany = (most: number) => { if (terms.length > most) warn(`It was split by ${terms.length} fields. Here it is by ${terms.slice(0, most).map(t => t.field).join(' and ')}`) }
 
   if (c.kind === 'heat') {
-    if (time && one) { tooMany(1); return each('heat', { by: one.field }) }
+    if (time && one) { tooMany(1); drawn(HEAT); return each('heat', { by: one.field }) }
+    if (one && two) { if (two.size > HEAT) warn(`It showed ${two.size} values of ${two.field}. Here it shows the ${HEAT} largest`); drawn(HEAT) }
     if (one && two) return each('heat', { by: two.field, and: one.field })
   }
   if (time) {
     if (c.kind === 'table' || c.kind === 'heat') warn('It was a table of times. Here it is a chart, which has a button to see it as a table')
     tooMany(1)
+    drawn(SERIES)
     const by = one?.field ?? ''
     // (averages are not put on each other)
     return each(c.kind === 'line' || (by && !now.every(stacks)) ? 'line' : 'bars', { by })
   }
   if (!one) return each('number', { width: now.length > 1 ? 1 : f.width === 4 ? 2 : f.width })
-  if (c.kind === 'pie' && now.every(stacks)) { tooMany(1); return each('pie', { by: one.field }) }
-  if (c.kind !== 'table' && !(two && c.kind !== 'pie') && now.length === 1) { tooMany(1); return each('top', { by: one.field }) }
+  if (c.kind === 'pie' && now.every(stacks)) { tooMany(1); drawn(SERIES); return each('pie', { by: one.field }) }
+  if (c.kind !== 'table' && !(two && c.kind !== 'pie') && now.length === 1) { tooMany(1); drawn(50); return each('top', { by: one.field }) }
   tooMany(2)
+  drawn(50)
   if (now.length > MORE + 1) warn(`It shows the first ${MORE + 1} numbers`)
   if (c.kind !== 'table') warn('It was a chart of several values side by side. Here it is a table')
   return [make('table', now[0]!, { by: one.field, and: two?.field ?? '', more: now.slice(1, MORE + 1).map(({ op, field }) => ({ op, field })) })]
@@ -312,9 +358,11 @@ function panelsOf(c: Chart, f: Frame, warn: (text: string) => void): Panel[] {
 
 // ---- the three editors
 
-type Around = Frame & { refs: Ref[]; index: string; indexOf: (id: string) => string; warn: (text: string) => void; ask: (name: string, esql: string) => void }
+type Around = Frame & { refs: Ref[]; index: string; indexOf: (id: string) => string; warn: Warn; ask: (name: string, esql: string) => void }
 
-const of = (refs: Ref[], name: RegExp) => refs.find(r => name.test(r.name) && r.type === 'index-pattern')?.id
+// (names are compared as they are: a file may hold an expression that takes for ever)
+const of = (refs: Ref[], is: (name: string) => boolean) => refs.find(r => is(r.name) && r.type === 'index-pattern')?.id
+const ofSearch = (refs: Ref[]) => of(refs, n => n.endsWith('searchSourceJSON.index'))
 
 function lens(a: Json, x: Around): Panel[] {
   const state = open(a.state)
@@ -336,8 +384,9 @@ function lens(a: Json, x: Around): Panel[] {
     if (!isObject(layer?.columns)) throw new Lost('It has no data')
     const columns: Json = layer.columns
     const there = (ids: unknown[]) => ids.filter((c): c is string => typeof c === 'string' && isObject(columns[c])).map(c => columns[c] as Json)
-    const view = of(refs, new RegExp(`layer-${id}$`)) ?? text(layer.indexPatternId)
-    const index = text(views[view]?.title) || x.indexOf(view)
+    differs(layer, LAYER, x.warn)
+    const view = of(refs, n => n.endsWith(`layer-${id}`)) ?? text(layer.indexPatternId)
+    const index = (Object.hasOwn(views, view) && text(views[view]?.title)) || x.indexOf(view)
     const query = narrowed(state.query, state.filters, x.warn, [x.query])
     return panelsOf({ kind, measures: there(measures).map(c => lensMeasure(c, x.warn)), buckets: there(buckets).map(c => lensBucket(c, x.warn)) }, { ...x, query, index }, x.warn)
   }
@@ -381,7 +430,7 @@ function visualization(state: Json, source: Json, x: Around): Panel[] {
   const params: Json = state.params ?? {}
   if (state.type === 'markdown') return [words(text(params.markdown), x)]
   if (state.type === 'metrics') return tsvb(params, x)
-  const kind = DRAWN[state.type]
+  const kind = Object.hasOwn(DRAWN, state.type) ? DRAWN[state.type] : undefined
   if (!kind) throw new Lost(`It is made with ${OTHER[state.type] ?? `"${state.type}"`}, which Ryvista does not have`)
   const aggs = list(state.aggs).filter(a => isObject(a) && a.enabled !== false)
   const measures = aggs.filter(a => a.schema === 'metric' || a.schema === 'radius').flatMap((a): Measured[] => {
@@ -396,11 +445,11 @@ function visualization(state: Json, source: Json, x: Around): Panel[] {
   const buckets = aggs.filter(a => ['segment', 'group', 'bucket'].includes(a.schema)).sort((a, b) => Number(b.schema === 'segment') - Number(a.schema === 'segment')).map((a): Bucket => {
     const p: Json = a.params ?? {}
     if (a.type === 'date_histogram') return { kind: 'time' }
-    if (a.type === 'terms' || a.type === 'significant_terms') { ordered(text(p.order), x.warn); return { kind: 'terms', field: text(p.field), size: Number(p.size) || 5 } }
+    if (a.type === 'terms' || a.type === 'significant_terms') { differs(p, VALUES, x.warn); return { kind: 'terms', field: text(p.field), size: Number(p.size) || 5 } }
     if (a.type === 'filters') return { kind: 'filters', all: list(p.filters).filter(isObject).map(f => { const query = queryOf(f.input, x.warn); return { name: text(f.label) || query || 'All', query } }) }
     throw new Lost(a.type === 'range' || a.type === 'histogram' ? 'It counts by ranges of a number, which Ryvista does not' : `It counts by "${a.type}", which Ryvista does not`)
   })
-  const view = of(x.refs, /searchSourceJSON\.index$/) ?? text(source.index)
+  const view = ofSearch(x.refs) ?? text(source.index)
   return panelsOf({ kind, measures: measures.length ? measures : [{ op: 'count', field: '', label: '', shift: '', query: '' }], buckets },
     { ...x, query: narrowed(source.query, source.filter, x.warn, [x.query]), index: x.indexOf(view) }, x.warn)
 }
@@ -419,12 +468,17 @@ function tsvb(params: Json, x: Around): Panel[] {
   }
   if (!kind) throw new Lost(`It is a "${params.type}"`)
   const pattern = params.index_pattern
-  const view = of(x.refs, new RegExp(`^${text(params.index_pattern_ref_name) || 'metrics_.*'}$`)) ?? (isObject(pattern) ? text(pattern.id) : '')
-  const index = view || typeof pattern !== 'string' ? x.indexOf(view) : pattern
+  const view = of(x.refs, n => (text(params.index_pattern_ref_name) ? n === params.index_pattern_ref_name : n.startsWith('metrics_'))) ?? (isObject(pattern) ? text(pattern.id) : '')
+  const index = view || typeof pattern !== 'string' ? x.indexOf(view) : pattern.trim() || x.indexOf('')
+  differs(params, TSVB, x.warn)
   const base = narrowed(params.filter, [], x.warn, [x.query])
   if (kind === 'number' && params.time_range_mode !== 'entire_time_range') x.warn('It showed the last moment only. Here it is the whole time')
-  const all = list(params.series).filter(s => isObject(s) && !s.hidden)
+  const shown = list(params.series).filter(s => isObject(s) && !s.hidden)
+  const all = shown.filter(s => !text(s.offset_time).trim())
+  if (!all.length && shown.length) throw new Lost('It shows only an earlier time')
+  if (all.length < shown.length) x.warn('A number of an earlier time stood alone, and is left out')
   const parts = all.map(s => {
+    differs(s, TSVB, x.warn)
     const metrics = list(s.metrics).filter(isObject)
     if (metrics.length !== 1) throw new Lost('It reckons with several numbers one after the other. A formula may do the same')
     const m = metrics[0]!
@@ -439,10 +493,11 @@ function tsvb(params: Json, x: Around): Panel[] {
     else if (AGGS[m.type]) found = [measure(AGGS[m.type]!, m.type === 'count' ? '' : text(m.field), '')]
     else throw new Lost(`It shows "${m.type}", which Ryvista does not have`)
     const buckets: Bucket[] = kind === 'line' ? [{ kind: 'time' }] : []
-    if (kind === 'table') buckets.push({ kind: 'terms', field: text([params.pivot_id].flat()[0]), size: Number(params.pivot_rows) || 10 })
-    else if (s.split_mode === 'terms') { ordered(text(s.terms_direction), x.warn); buckets.push({ kind: 'terms', field: text([s.terms_field].flat()[0]), size: Number(s.terms_size) || 10 }) }
+    const by = [kind === 'table' ? params.pivot_id : s.split_mode === 'terms' ? s.terms_field : []].flat()
+    if (by.length > 1) x.warn(`It was split by ${by.length} fields. Here it is by ${text(by[0])}`)
+    if (kind === 'table') buckets.push({ kind: 'terms', field: text(by[0]), size: Number(params.pivot_rows) || 10 })
+    else if (s.split_mode === 'terms') buckets.push({ kind: 'terms', field: text(by[0]), size: Number(s.terms_size) || 10 })
     else if (s.split_mode === 'filters') buckets.push({ kind: 'filters', all: list(s.split_filters).filter(isObject).map(f => { const query = queryOf(f.filter, x.warn); return { name: text(f.label) || query || 'All', query } }) })
-    if (s.stacked === 'percent') x.warn('It showed shares of 100%. Here the numbers themselves are shown')
     const query = queryOf(s.filter, x.warn)
     return { measures: found.map((y): Measured => ({ ...y, label: text(s.label), shift: '', query })), buckets, kind: kind === 'line' && s.chart_type === 'bar' ? 'bars' as const : kind }
   })
@@ -455,18 +510,27 @@ function tsvb(params: Json, x: Around): Panel[] {
 
 function map(a: Json, x: Around): Panel[] {
   const layers = list(a.layerListJSON).filter(isObject)
-  const found = layers.map(l => l.sourceDescriptor).filter(s => isObject(s) && typeof s.geoField === 'string')
+  const found = layers.filter(l => isObject(l.sourceDescriptor) && typeof l.sourceDescriptor.geoField === 'string')
   if (!found.length) throw new Lost('It is a map without places of documents')
   if (found.length > 1) x.warn('The map had several layers: each has a panel of its own')
-  return found.map(s => {
-    const view = (s.indexPatternRefName && of(x.refs, new RegExp(`^${s.indexPatternRefName}$`))) || text(s.indexPatternId)
-    return tidy({ ...EMPTY, kind: 'map', by: s.geoField, title: x.title, width: x.width, query: narrowed(open(a.mapStateJSON)?.query, open(a.mapStateJSON)?.filters, x.warn, [x.query]), index: x.indexOf(view) })
+  return found.map(l => {
+    const s: Json = l.sourceDescriptor
+    const view = (s.indexPatternRefName && of(x.refs, n => n === s.indexPatternRefName)) || text(s.indexPatternId)
+    if (s.applyGlobalQuery === false) x.warn(DEAF)
+    if (s.applyGlobalTime === false) x.warn('It showed the documents of all times. Here it shows the time of the dashboard')
+    if (list(s.metrics).some(m => m?.type && m.type !== 'count')) x.warn('It measured something at each place. Here the documents are counted')
+    if (list(l.joins).some(j => j?.right)) x.warn('What was joined to the places is left out')
+    return tidy({ ...EMPTY, kind: 'map', by: s.geoField, title: x.title, width: x.width, query: narrowed(open(a.mapStateJSON)?.query, open(a.mapStateJSON)?.filters, x.warn, [x.query, queryOf(l.query, x.warn)]), index: x.indexOf(view) })
   })
 }
 
 // ---- a dashboard
 
 const UNIT: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 7 * 86_400_000, M: 30 * 86_400_000, y: 365 * 86_400_000 }
+
+/** A time of Kibana that begins with a whole day, week or year is not the same as the last so many hours. */
+const rounded = (from: unknown, to: unknown) => /\/[smhdwMy]$/.test(text(from)) && rangeOf(from, to) !== null && /^now/.test(text(from))
+const ROUNDED = 'Its time began with a whole day, week or year, like "today". Here it is the last so many hours or days'
 
 /** "now-7d" to "now", "now/d" or two moments. */
 export function rangeOf(from: unknown, to: unknown): Range | null {
@@ -480,42 +544,69 @@ export function rangeOf(from: unknown, to: unknown): Range | null {
 
 const PARTS: Record<string, string> = { links: 'links to other dashboards', image: 'a picture' }
 
+/** A name nobody has yet: "Logs", or else "Logs (2)". */
+export function freeName(name: string, taken: { has: (name: string) => boolean }): string {
+  for (let i = 1; ; i++) { const next = i === 1 ? name : `${name} (${i})`; if (!taken.has(next)) return next }
+}
+
 /** Everything in a file. `names`: the indices of data views that are not in it, as someone has given them. */
 export function bring(things: Thing[], names: Record<string, string> = {}): Bringing {
   const at = new Map(things.map(t => [`${t.type} ${t.id}`, t]))
-  const unknown = new Set<string>()
   const searches: Brought[] = []
-  const indexOf = (id: string): string => {
-    const found = text(at.get(`index-pattern ${id}`)?.attributes.title) || names[id]?.trim()
+  const usual = text(things.find(t => t.type === 'config' && text(t.attributes.defaultIndex))?.attributes.defaultIndex)
+  let needs = new Set<string>()
+  const indexOf = (given: string): string => {
+    const id = given || usual || USUAL
+    const found = text(at.get(`index-pattern ${id}`)?.attributes.title) || (Object.hasOwn(names, id) ? text(names[id]).trim() : '')
     if (found) return found
     // (the views of Elastic itself are called as their indices)
     if (/[*]/.test(id)) return id
-    unknown.add(id)
+    needs.add(id)
     return ''
   }
-  const searchOf = (name: string, a: Json, refs: Ref[]): Brought => {
+  /** Reads one thing. What is broken in it takes nothing else with it. */
+  const one = (name: string, page: View['page'], read: () => Brought[]): Brought[] => {
+    const outer = needs
+    needs = new Set()
+    try { return read().map(b => ({ ...b, needs: [...needs] })) } catch (e) {
+      console.warn(name, e)
+      return [{ name, of: 1, kept: 0, needs: [], notes: [{ panel: name, text: 'It is written in a way Ryvista does not know', lost: true }], view: { ...START, page } }]
+    } finally { needs = outer }
+  }
+  const searchOf = (name: string, a: Json, refs: Ref[]): Brought => one(name, 'search', () => [readSearch(name, a, refs)])[0]!
+  const readSearch = (name: string, a: Json, refs: Ref[]): Brought => {
     // (newer ones have tabs)
-    const t: Json = list(a.tabs).length ? { ...a, ...list(a.tabs)[0].attributes } : a
+    const tabs = list(a.tabs).filter(t => isObject(t) && isObject(t.attributes))
+    const t: Json = tabs.length ? { ...a, ...tabs[0].attributes } : a
     const source = open(t.kibanaSavedObjectMeta?.searchSourceJSON) ?? {}
     const notes: Note[] = []
     const warn = (text: string) => notes.push({ panel: '', text, lost: false })
+    if (tabs.length > 1) warn(`It has ${tabs.length} tabs. Here is the first one`)
     const range = t.timeRestore ? rangeOf(t.timeRange?.from, t.timeRange?.to) : null
-    if (text(source.query?.esql)) return { name, of: 1, kept: 1, notes, view: { ...START, page: 'esql', esql: source.query.esql, ...(range && { range }) } }
-    const index = indexOf(of(refs, /searchSourceJSON\.index$/) ?? text(source.index))
+    if (t.timeRestore && rounded(t.timeRange?.from, t.timeRange?.to)) warn(ROUNDED)
+    if (text(source.query?.esql)) return { name, of: 1, kept: 1, notes, needs: [], view: { ...START, page: 'esql', esql: source.query.esql, ...(range && { range }) } }
+    const index = indexOf(ofSearch(refs) ?? text(source.index))
     const { filters, query } = narrow(source.query, source.filter, warn)
-    const [field, way] = [list(t.sort)[0]].flat(2) as string[]
-    const time = text(at.get(`index-pattern ${of(refs, /searchSourceJSON\.index$/)}`)?.attributes.timeFieldName)
-    return { name, of: 1, kept: 1, notes, view: { ...START, index, query, filters, columns: list(t.columns).filter(c => typeof c === 'string' && c !== '_source'), sort: field && field !== time && !/timestamp/i.test(field) && field !== '_score' ? field : '', oldestFirst: way === 'asc', ...(range && { range }) } }
+    // (older ones have a single pair, newer ones a list of them)
+    const sort = list(t.sort)
+    const [field, way] = (Array.isArray(sort[0]) ? sort[0] : sort).map(text) as string[]
+    const time = text(at.get(`index-pattern ${ofSearch(refs)}`)?.attributes.timeFieldName)
+    return { name, of: 1, kept: 1, notes, needs: [], view: { ...START, index, query, filters, columns: list(t.columns).filter(c => typeof c === 'string' && c !== '_source'), sort: field && field !== time && !/timestamp/i.test(field) && field !== '_score' ? field : '', oldestFirst: way === 'asc', ...(range && { range }) } }
   }
 
-  const dashboards = things.filter(t => t.type === 'dashboard').flatMap(d => dashboard(d, { at, indexOf, search: s => searches.push(s), searchOf }))
+  const dashboards = things.filter(t => t.type === 'dashboard').flatMap(d => one(text(d.attributes.title).trim() || 'Dashboard', 'dashboard', () => dashboard(d, { at, indexOf, search: s => searches.push(s), searchOf })))
   for (const t of things) if (t.type === 'search') searches.push(searchOf(text(t.attributes.title) || t.id, t.attributes, t.references))
-  // (views of indices that are not known yet are shown with the question for their name)
-  return { dashboards, searches: searches.filter((s, i) => searches.findIndex(x => x.name === s.name) === i), unknown: [...unknown].filter(Boolean) }
+  // (a name is the place where a thing is kept: two with the same one would leave only the last)
+  const taken = new Set<string>()
+  const named = (b: Brought) => { const name = freeName(b.name, taken); taken.add(name); return { ...b, name } }
+  const same = (a: Brought, b: Brought) => a.name === b.name && JSON.stringify(a.view) === JSON.stringify(b.view)
+  const different = searches.filter((s, i) => searches.findIndex(x => same(x, s)) === i)
+  const all = { dashboards: dashboards.map(named), searches: different.map(named) }
+  return { ...all, unknown: [...new Set([...all.dashboards, ...all.searches].flatMap(b => b.needs))] }
 }
 
 /** The filters that can be ours, and the rest as a query. */
-function narrow(q: unknown, all: unknown, warn: (text: string) => void): { filters: Filter[]; query: string } {
+function narrow(q: unknown, all: unknown, warn: Warn): { filters: Filter[]; query: string } {
   const filters: Filter[] = []
   const rest: Json[] = []
   for (const f of list(all).filter(on)) { const ours = asFilter(f); if (ours) filters.push(...ours); else rest.push(f) }
@@ -537,11 +628,14 @@ function dashboard(d: Thing, t: Tools): Brought[] {
   const choose = (c: Json) => {
     const field = text(c.fieldName)
     if (!field) return
-    if (controls.length >= CONTROLS || controls.includes(field)) return
-    controls.push(field)
+    if (controls.includes(field)) return
+    // (what is chosen in it still holds)
+    if (controls.length < CONTROLS) controls.push(field)
+    else notes.push({ panel: '', text: `It has more than ${CONTROLS} fields to choose from: ${field} is not among them`, lost: false })
+    if (c.existsSelected === true) filters.push({ op: c.exclude ? 'missing' : 'exists', field })
     const chosen = list(c.selectedOptions).filter(v => ['string', 'number', 'boolean'].includes(typeof v))
     if (chosen.length) filters.push(...(c.exclude ? chosen.map((value): Filter => ({ op: 'is_not', field, value })) : [chosen.length === 1 ? { op: 'is', field, value: chosen[0] } as Filter : { op: 'one_of', field, values: chosen } as Filter]))
-    const ends = Array.isArray(c.value) ? c.value.map(v => (v === '' || v === null ? null : Number(v))) : []
+    const ends = Array.isArray(c.value) ? c.value.map(v => (v === '' || v === null || Number.isNaN(Number(v)) ? null : Number(v))) : []
     if (ends.length === 2 && ends.some(v => v !== null)) filters.push({ op: 'between', field, from: ends[0]!, to: ends[1]! })
   }
   const group: Json = open(a.controlGroupInput?.panelsJSON) ?? {}
@@ -573,7 +667,7 @@ function dashboard(d: Thing, t: Tools): Brought[] {
       const x: Around = {
         title, width: wide <= 15 ? 1 : wide <= 32 ? 2 : 4, index: '', refs: [...(saved?.references ?? []), ...list(attributes.references), ...around], indexOf: t.indexOf, warn,
         query: narrowed(config.query, config.filters, warn),
-        ask: (name, esql) => t.search({ name, of: 1, kept: 1, notes: [], view: { ...START, page: 'esql', esql } }),
+        ask: (name, esql) => t.search({ name, of: 1, kept: 1, notes: [], needs: [], view: { ...START, page: 'esql', esql } }),
       }
       let made: Panel[]
       if (type === 'lens') made = lens(attributes, x)
@@ -596,7 +690,7 @@ function dashboard(d: Thing, t: Tools): Brought[] {
         throw new Lost('It is a list of documents. It is under "Saved", as a search')
       } else if (typeof config.content === 'string') made = [words(config.content, x)]
       else throw new Lost(`It has ${PARTS[type] ?? `"${type}"`}, which Ryvista does not show in a dashboard`)
-      if (config.enhancements?.dynamicActions?.events?.length) warn('Where a click on it leads is left out')
+      differs(config, FRAME, warn)
       const section = sections.find(s => s.gridData?.i && s.gridData.i === p.gridData?.sectionId)
       if (section && row[0] !== inside) { inside = row[0]!; if (text(section.title)) panels.push({ ...EMPTY, kind: 'text', width: 4, text: `## ${section.title}` }) }
       panels.push(...made)
@@ -612,12 +706,13 @@ function dashboard(d: Thing, t: Tools): Brought[] {
   for (const p of panels) if (p.index) counts.set(p.index, (counts.get(p.index) ?? 0) + 1)
   const index = [...counts].sort((x, y) => y[1] - x[1])[0]?.[0] ?? ''
   const range = a.timeRestore ? rangeOf(a.timeFrom, a.timeTo) : null
+  if (a.timeRestore && rounded(a.timeFrom, a.timeTo)) notes.push({ panel: '', text: ROUNDED, lost: false })
   if (a.timeRestore && !range) notes.push({ panel: '', text: 'Its time is not known to Ryvista. It begins with the last 24 hours', lost: false })
   const view: View = { ...START, page: 'dashboard', index, query, filters, controls, ...(range && { range }), panels: panels.map(p => (p.index === index ? { ...p, index: '' } : p)) }
   const pages = Math.max(1, Math.ceil(panels.length / PANELS))
   if (pages > 1) notes.push({ panel: '', text: `It has ${panels.length} panels. Ryvista shows ${PANELS} at most, so there are ${pages} dashboards`, lost: false })
   return Array.from({ length: pages }, (_, i) => ({
-    name: pages > 1 ? `${name} (${i + 1} of ${pages})` : name, of: all.length, kept, notes: i ? [] : notes, view: { ...view, panels: view.panels.slice(i * PANELS, (i + 1) * PANELS) },
+    name: pages > 1 ? `${name} (${i + 1} of ${pages})` : name, of: all.length, kept, notes: i ? [] : notes, needs: [], view: { ...view, panels: view.panels.slice(i * PANELS, (i + 1) * PANELS) },
   }))
 }
 

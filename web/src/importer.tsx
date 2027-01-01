@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api } from './api.ts'
 import { beside } from './dialog.ts'
 import { readFields, type Field } from './fields.ts'
-import { bring, readExport, settle, type Brought, type Thing } from './kibana.ts'
+import { bring, freeName, readExport, settle, type Brought, type Thing } from './kibana.ts'
 import { save, saved } from './saved.ts'
 import { encodeView } from './view.ts'
 
@@ -16,6 +16,8 @@ export function Importer({ db, file: given, onDone, onClose }: { db: string; fil
   const [known, setKnown] = useState<string[]>([])
   const [fields, setFields] = useState<Map<string, Field[] | null>>(new Map())
   const [off, setOff] = useState<Set<string>>(new Set())
+  /** Those that take the place of something saved under the same name. */
+  const [instead, setInstead] = useState<Set<string>>(new Set())
   const [error, setError] = useState('')
   const dialog = useRef<HTMLDialogElement>(null)
   const input = useRef<HTMLInputElement>(null)
@@ -35,8 +37,8 @@ export function Importer({ db, file: given, onDone, onClose }: { db: string; fil
   useEffect(() => void take(given), [given])
 
   const found = useMemo(() => things && bring(things, names), [things, names])
-  // (the ids that had no index at the beginning: a name that is being typed does not take its own field away)
-  const asked = useMemo(() => (things ? bring(things).unknown : []), [things])
+  // (what had no index at the beginning: a name that is being typed does not take its own field away)
+  const first = useMemo(() => things && bring(things), [things])
   const all = found ? [...found.dashboards, ...found.searches] : []
   const indices = [...new Set(all.flatMap(b => [b.view.index, ...b.view.panels.map(p => p.index)]))].filter(Boolean)
   useEffect(() => {
@@ -51,24 +53,29 @@ export function Importer({ db, file: given, onDone, onClose }: { db: string; fil
   const ready = indices.every(i => fields.has(i))
   const settled = (b: Brought) => (ready ? settle(b, i => fields.get(i) ?? null) : b)
   const there = new Set(saved().map(s => s.name))
-  const key = (b: Brought) => `${b.view.page} ${b.name}`
-  const chosen = all.filter(b => !off.has(key(b)) && b.kept > 0)
+  const flip = (set: typeof setOff, name: string) => set(o => { const n = new Set(o); if (!n.delete(name)) n.add(name); return n })
+  const chosen = all.filter(b => !off.has(b.name) && b.kept > 0)
+  // (asked only for what is chosen)
+  const asked = first ? [...new Set([...first.dashboards, ...first.searches].filter(b => !off.has(b.name) && b.kept > 0).flatMap(b => b.needs))] : []
+  /** The name it is saved under. Nobody loses what has this name already, unless they say so. */
+  const under = (b: Brought) => (instead.has(b.name) ? b.name : freeName(b.name, { has: n => there.has(n) || all.some(x => x !== b && x.name === n) }))
 
   // (without its index a panel would quietly show the documents of another one)
-  const nameless = !!found?.unknown.length
+  const nameless = chosen.some(b => b.needs.length)
 
   const finish = () => {
-    void save(...chosen.map(b => ({ name: b.name, view: encodeView({ ...settled(b).view, db }) })))
+    void save(...chosen.map(b => ({ name: under(b), view: encodeView({ ...settled(b).view, db }) })))
       .then(() => onDone(encodeView({ ...settled(chosen[0]!).view, db })), e => setError((e as Error).message))
   }
   const line = (raw: Brought) => {
+    // (by its own name, which stays: what is settled is another object)
     const b = settled(raw)
     const lost = b.notes.filter(n => n.lost)
     const other = b.notes.filter(n => !n.lost)
     return (
-      <li key={key(b)}>
-        <label class="check"><input type="checkbox" disabled={!b.kept} checked={!off.has(key(b)) && b.kept > 0} onChange={() => setOff(o => { const n = new Set(o); if (!n.delete(key(b))) n.add(key(b)); return n })} /><span><b>{b.name}</b> <span class="soft">{b.view.page === 'dashboard' ? `${b.kept} of ${b.of} ${b.of === 1 ? 'panel' : 'panels'}` : 'a search'}{b.view.index && `, ${b.view.index}`}</span></span></label>
-        {there.has(b.name) && <p class="small warn-text">It takes the place of what you have saved under this name.</p>}
+      <li key={b.name}>
+        <label class="check"><input type="checkbox" disabled={!b.kept} checked={!off.has(b.name) && b.kept > 0} onChange={() => flip(setOff, b.name)} /><span><b>{b.name}</b> <span class="soft">{b.view.page === 'dashboard' ? `${b.kept} of ${b.of} ${b.of === 1 ? 'panel' : 'panels'}` : 'a search'}{b.view.index && `, ${b.view.index}`}</span></span></label>
+        {there.has(b.name) && b.kept > 0 && <label class="check small instead"><input type="checkbox" checked={instead.has(b.name)} onChange={() => flip(setInstead, b.name)} /><span>{instead.has(b.name) ? 'It takes the place of what you have saved under this name' : <>You have one with this name. This one will be <b>{under(raw)}</b>. Tick here to replace yours</>}</span></label>}
         {lost.length > 0 && <details class="small" open={lost.length < 6}><summary>{lost.length} could not come over</summary><ul>{lost.map(n => <li key={n.panel + n.text}><b>{n.panel}</b>: {n.text}</li>)}</ul></details>}
         {other.length > 0 && <details class="small"><summary>{other.length} {other.length === 1 ? 'thing is' : 'things are'} different</summary><ul>{other.map(n => <li key={n.panel + n.text}>{n.panel && <><b>{n.panel}</b>: </>}{n.text}</li>)}</ul></details>}
       </li>
