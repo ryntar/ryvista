@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { api, Refused, scope, warning, type Info, type Setup } from './api.ts'
+import { api, Refused, scope, warning, type Alert, type Info, type Setup, type Target } from './api.ts'
+import { AlertForm, Alerts, ringing, useAlerts } from './alerts.tsx'
 import { Chart } from './chart.tsx'
 import { AskBar, type Change, type Patch } from './ask.tsx'
 import { Compare } from './compare.tsx'
@@ -86,7 +87,8 @@ export function App() {
     return () => { gone = true }
   }, [db, visit])
   const { page } = view
-  const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
+  const [alerts, askAlerts] = useAlerts(!!setup?.alerts, page === 'alerts')
+  const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : page === 'esql' ? 'ES|QL' : page === 'alerts' ? 'Alerts' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
   useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
 
   const product = info?.product === 'Ryntar' ? 'Ryntar' : info?.product && `${info.product} ${info.version}`
@@ -99,7 +101,7 @@ export function App() {
           ? <select aria-label="Database" value={db} onChange={e => change({ ...START, db: e.currentTarget.value })}>{setup.databases.map(d => <option key={d}>{d}</option>)}</select>
           : <span class="soft name">{db}</span>}
         {product && <span class="soft product">{product}</span>}
-        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => (p !== 'console' && p !== 'esql') || setup?.console).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}</button>)}</nav>}
+        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => (p !== 'console' && p !== 'esql') || setup?.console).filter(([p]) => p !== 'alerts' || setup?.alerts).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}{p === 'alerts' && ringing(alerts) > 0 && <span class="badge" title="Alerts that ring or cannot be checked">{ringing(alerts)}</span>}</button>)}</nav>}
         <span class="space" />
         {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} desktop={!!own} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
@@ -110,6 +112,7 @@ export function App() {
         : error ? <main class="center"><div class="card message" role="alert"><h1>{db ? `No connection to ${db}` : 'Something is wrong'}</h1><p>{error}</p><button class="primary" onClick={() => (setup ? again() : location.reload())}>Try again</button></div></main>
         : !setup || !info ? <main class="center"><p class="soft">Connecting…</p></main>
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
+        : page === 'alerts' ? (alerts ? <Alerts list={alerts} onChange={askAlerts} change={change} /> : <main class="center"><p class="soft">{setup.alerts ? 'Loading…' : 'There are no alerts here.'}</p></main>)
         : page === 'overview' ? <Overview key={`${db}/${visit}`} db={db} onIndex={index => change({ ...START, db, index })} onSignIn={again} />
         : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
         : page === 'esql' ? (setup.console ? <Esql key={`${db}/${visit}`} view={view} change={change} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">ES|QL is switched off here.</p></main>)
@@ -119,7 +122,7 @@ export function App() {
   )
 }
 
-const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['esql', 'ES|QL'], ['console', 'Console'], ['overview', 'Overview']]
+const PAGES: [Page, string][] = [['search', 'Search'], ['dashboard', 'Dashboard'], ['esql', 'ES|QL'], ['console', 'Console'], ['overview', 'Overview'], ['alerts', 'Alerts']]
 
 /** The fields of the index, which the search and the dashboard both need. */
 function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => void }) {
@@ -158,6 +161,8 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const [live, setLive] = useState<{ count: number; behind: boolean } | null>(null)
   const [side, setSide] = useState(false)
   const [picked, setPicked] = useState<Hit[]>([])
+  const [alerting, setAlerting] = useState<Alert | null>(null)
+  const [targets, setTargets] = useState<Target[]>([])
   const [comparing, setComparing] = useState(false)
   const pit = useRef('')
   const running = useRef<AbortController | null>(null)
@@ -306,6 +311,14 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const onSort = useCallback((name: string) => change(v => (v.sort !== name ? { sort: name, oldestFirst: false, live: false }
     : name && v.oldestFirst ? { sort: '', oldestFirst: false } : { oldestFirst: !v.oldestFirst, live: false })), [change])
   const onPick = useCallback((hit: Hit) => setPicked(all => (all.some(h => nameOf(h) === nameOf(hit)) ? all.filter(h => nameOf(h) !== nameOf(hit)) : [...all, hit].slice(-COMPARED))), [])
+  const alert = () => {
+    if (!time) return
+    void api.alerts().then(l => setTargets(l.targets), () => {})
+    setAlerting({
+      name: '', on: true, db, index, query: view.query, filters: view.filters, time_field: time.name, nanos: time.nanos, metric: { op: 'count' }, above: true, limit: NaN,
+      last_ms: 5 * 60_000, every_ms: 60_000, send: [], view: encodeView({ ...view, live: false, panels: [], controls: [], esql: '' }),
+    })
+  }
   const toggleLive = () => change(v => (following ? { live: false } : { live: true, sort: '', oldestFirst: false, range: 'last' in v.range ? v.range : { last: 15 * 60_000 } }))
 
   return (
@@ -324,6 +337,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
             {live && <span class="soft">{live.count ? `${number.format(live.count)} new` : 'Waiting for new documents'}</span>}
             {picked.length > 0 && <span class="picked"><button class="second" disabled={picked.length < 2} onClick={() => setComparing(true)}>{picked.length < 2 ? 'Mark another one to compare' : `Compare ${picked.length} documents`}</button><button class="link" onClick={() => setPicked([])}>Unmark</button></span>}
             <span class="space" />
+            {setup.own && time && <button class="quiet" onClick={alert}>Alert</button>}
             {list && hits && hits.length > 0 && <Export desktop={!!setup.own} db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} sort={sort} oldestFirst={view.oldestFirst} />}
           </div>
           {time && chart && <Chart {...chart} loading={busy} onRange={(from, to) => change({ range: { from, to }, live: false })} />}
@@ -335,6 +349,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
           ) : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={!!cursor && !following} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
         </section>
       </div>
+      {alerting && <AlertForm alert={alerting} targets={targets} onClose={() => setAlerting(null)} onDone={() => { setAlerting(null); change({ page: 'alerts' }) }} />}
       {comparing && picked.length > 1 && <Compare hits={picked} time={!!time} onRemove={onPick} onClose={() => setComparing(false)} />}
     </main>
   )

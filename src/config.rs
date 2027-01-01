@@ -1,6 +1,7 @@
 //! What the program is told: flags and the config file.
 use std::{collections::HashSet, fs, net::SocketAddr, path::PathBuf};
 
+use crate::{alerts::Alert, query::Metric, send::Target};
 use serde::{Deserialize, Serialize};
 
 pub const USAGE: &str = "\
@@ -35,6 +36,134 @@ struct File {
     no_console: bool,
     #[serde(default)]
     link: Vec<Link>,
+    #[serde(default)]
+    alert: Vec<Watch>,
+    #[serde(default)]
+    send: Vec<toml::Table>,
+}
+
+/// An alert as it is written in the file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Watch {
+    name: String,
+    database: String,
+    index: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default = "timestamp")]
+    time_field: String,
+    #[serde(default = "count")]
+    measure: String,
+    #[serde(default)]
+    field: String,
+    more_than: Option<f64>,
+    less_than: Option<f64>,
+    last: String,
+    #[serde(default = "minute")]
+    every: String,
+    #[serde(default)]
+    send: Vec<String>,
+    #[serde(default)]
+    view: String,
+}
+
+fn timestamp() -> String {
+    "@timestamp".into()
+}
+
+fn count() -> String {
+    "count".into()
+}
+
+fn minute() -> String {
+    "1m".into()
+}
+
+impl Watch {
+    fn alert(self) -> Result<Alert, String> {
+        let field = self.field;
+        let metric = match self.measure.as_str() {
+            "count" if field.is_empty() => Metric::Count {},
+            _ if field.is_empty() => return Err("it needs the field that is measured".into()),
+            "avg" => Metric::Avg { field },
+            "sum" => Metric::Sum { field },
+            "min" => Metric::Min { field },
+            "max" => Metric::Max { field },
+            "unique" => Metric::Unique { field },
+            m => match m.strip_prefix('p').and_then(|p| p.parse().ok()) {
+                Some(percent) => Metric::Percentile { field, percent },
+                None => return Err(format!("measure {m:?}: count, avg, sum, min, max, unique or p95")),
+            },
+        };
+        let (above, limit) = match (self.more_than, self.less_than) {
+            (Some(n), None) => (true, n),
+            (None, Some(n)) => (false, n),
+            _ => return Err("it needs either more_than or less_than".into()),
+        };
+        let alert = Alert {
+            name: self.name,
+            on: true,
+            db: self.database,
+            index: self.index,
+            query: self.query,
+            filters: Vec::new(),
+            time_field: self.time_field,
+            nanos: false,
+            metric,
+            above,
+            limit,
+            last_ms: milliseconds(&self.last)?,
+            every_ms: milliseconds(&self.every)?,
+            send: self.send,
+            view: self
+                .view
+                .split_once('#')
+                .map(|(_, v)| format!("#{v}"))
+                .unwrap_or_default(),
+        };
+        alert.check()?;
+        Ok(alert)
+    }
+}
+
+fn milliseconds(text: &str) -> Result<i64, String> {
+    let units = [
+        ("ms", 1),
+        ("s", 1_000),
+        ("m", 60_000),
+        ("h", 3_600_000),
+        ("d", 86_400_000),
+    ];
+    let found = units.iter().find_map(|(u, ms)| {
+        let n: i64 = text.strip_suffix(u)?.parse().ok()?;
+        n.checked_mul(*ms)
+    });
+    found.ok_or(format!("{text:?} is no time, write 30s, 5m, 1h or 1d"))
+}
+
+/// A target as it is written in the file. Its secrets are in files of their own.
+fn target(mut table: toml::Table) -> Result<Target, String> {
+    for secret in ["token", "password", "url"] {
+        if secret != "url" && table.contains_key(secret) {
+            return Err(format!(
+                "write {secret}_file, the path of a file with the {secret} in it"
+            ));
+        }
+        if let Some(path) = table.remove(&format!("{secret}_file")) {
+            let path = path.as_str().ok_or(format!("{secret}_file is no path"))?;
+            let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            table.insert(secret.into(), text.trim().into());
+        }
+    }
+    let given = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+    let target: Target = serde_json::from_value(given).map_err(|e| e.to_string())?;
+    let known = serde_json::to_value(&target).expect("plain data");
+    if let Some(key) = table.keys().find(|k| known.get(k).is_none()) {
+        return Err(format!("there is no {key:?} in it"));
+    }
+    target.check()?;
+    Ok(target)
 }
 
 /// A search or a dashboard everyone finds on the first page.
@@ -71,6 +200,8 @@ pub struct Config {
     pub databases: Vec<Database>,
     pub console: bool,
     pub links: Vec<Link>,
+    pub alerts: Vec<Alert>,
+    pub targets: Vec<Target>,
 }
 
 pub enum Args {
@@ -171,7 +302,34 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
         }
     }
+    let mut targets = Vec::new();
+    for t in file.send {
+        let name = t
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("without a name")
+            .to_string();
+        targets.push(target(t).map_err(|e| format!("send {name}: {e}"))?);
+    }
+    let mut alerts: Vec<Alert> = Vec::new();
+    for w in file.alert {
+        let name = w.name.clone();
+        let wrong = |e: String| format!("alert {name:?}: {e}");
+        let a = w.alert().map_err(wrong)?;
+        if !names.contains(&a.db) {
+            return Err(wrong(format!("there is no database {:?}", a.db)));
+        }
+        if let Some(to) = a.send.iter().find(|s| !targets.iter().any(|t: &Target| t.name == **s)) {
+            return Err(wrong(format!("there is no [[send]] with the name {to:?}")));
+        }
+        if alerts.iter().any(|x| x.name == a.name) {
+            return Err(wrong("there are two with this name".into()));
+        }
+        alerts.push(a);
+    }
     Ok(Args::Run(Config {
+        alerts,
+        targets,
         console: console && !file.no_console,
         links: file.link,
         listen,
@@ -210,22 +368,51 @@ mod tests {
 
     #[test]
     fn links_of_the_config_file() {
-        let file = |text: &str| {
-            let path = std::env::temp_dir().join(format!("ryvista-{}.toml", std::process::id()));
-            fs::write(&path, text).unwrap();
-            let r = parse(["--config".to_string(), path.display().to_string()]);
-            fs::remove_file(path).unwrap();
-            match r {
-                Ok(Args::Run(c)) => Ok(c),
-                Ok(_) => unreachable!(),
-                Err(e) => Err(e),
-            }
-        };
         let c = file("no_console = true\n[[link]]\nname = 'Errors'\nview = 'https://a.b/#db=x&q=y#z'").unwrap();
         assert!(!c.console);
         assert_eq!(c.links[0].view, "#db=x&q=y#z");
         assert!(file("[[link]]\nname = 'a'\nview = 'javascript:alert(1)'").is_err());
         assert!(file("[[link]]\nname = ' '\nview = '#a'").is_err());
+    }
+
+    #[test]
+    fn alerts_of_the_file() {
+        let secret = std::env::temp_dir().join(format!("ryvista-token-{}", std::process::id()));
+        fs::write(&secret, "12:ab\n").unwrap();
+        let team = format!(
+            "[[send]]\nname = 'team'\nkind = 'telegram'\nchat = '-5'\ntoken_file = '{}'\n",
+            secret.display()
+        );
+        let db = "[[database]]\nname = 'logs'\nurl = 'http://h:9200'\n";
+        let errors = "[[alert]]\nname = 'Errors'\ndatabase = 'logs'\nindex = 'logs-*'\nquery = 'level:error'\nlast = '5m'\nsend = ['team']\n";
+        let c = file(&format!("{db}{team}{errors}more_than = 100")).unwrap();
+        assert_eq!(
+            (c.alerts[0].last_ms, c.alerts[0].every_ms, c.alerts[0].above),
+            (300_000, 60_000, true)
+        );
+        assert_eq!(c.alerts[0].metric, Metric::Count {});
+        assert!(matches!(&c.targets[0].way, crate::send::Way::Telegram { token, .. } if token == "12:ab"));
+        for bad in [
+            format!("{db}{team}{errors}"),
+            format!("{db}{team}{errors}more_than = 1\nless_than = 2"),
+            format!("{db}{team}{errors}more_than = 1\nmeasure = 'p95'"),
+            format!("{db}{errors}more_than = 1"),
+            format!("{team}{errors}more_than = 1"),
+            format!("{db}[[send]]\nname = 'x'\nkind = 'telegram'\nchat = '1'\ntoken = '1:a'"),
+            format!("{db}{}chanel = 'x'\n{errors}more_than = 1", team),
+        ] {
+            assert!(file(&bad).is_err(), "{bad}");
+        }
+        let _ = fs::remove_file(secret);
+    }
+
+    /// (each test has a file of its own: they run at the same time)
+    fn file(text: &str) -> Result<Config, String> {
+        let path = std::env::temp_dir().join(format!("ryvista-{}.toml", crate::random()));
+        fs::write(&path, text).unwrap();
+        let r = run(&["--config", path.to_str().unwrap()]);
+        fs::remove_file(path).unwrap();
+        r
     }
 
     fn run(args: &[&str]) -> Result<Config, String> {

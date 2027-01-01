@@ -1,13 +1,17 @@
 //! Ryvista: a light view into Elasticsearch and Ryntar.
+pub mod alerts;
 pub mod config;
 pub mod console;
 pub mod db;
+mod keep;
 pub mod own;
 pub mod query;
+pub mod send;
 pub mod server;
 
 use std::{future::Future, sync::Arc, time::Duration};
 
+use alerts::Alerts;
 use db::Db;
 use own::Own;
 use server::App;
@@ -53,13 +57,14 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         console: c.console,
         links: c.links.clone(),
         sessions: Default::default(),
+        alerts: Alerts::fixed(c.alerts.clone(), c.targets.clone(), c.url.clone()),
     })
 }
 
 const LOCAL: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
 /// For the window of the desktop program: one person, who keeps a list of databases.
-pub fn desktop(own: Own) -> App {
+pub fn desktop(own: Own, alerts: Alerts) -> App {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let app = App {
         databases: Default::default(),
@@ -71,6 +76,7 @@ pub fn desktop(own: Own) -> App {
         console: true,
         links: Vec::new(),
         sessions: Default::default(),
+        alerts,
     };
     app.reopen();
     app
@@ -83,13 +89,33 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let stopping = Arc::new(tokio::sync::Notify::new());
     let told = stopping.clone();
+    let watch = app.clone();
     let graceful = axum::serve(listener, server::router(app)).with_graceful_shutdown(async move {
         stop.await;
         told.notify_one();
     });
     tokio::select! {
         r = graceful.into_future() => r,
+        _ = alerts::run(watch) => unreachable!("alerts are checked for ever"),
         // (searches that are still running are not waited for any longer)
         _ = async { stopping.notified().await; tokio::time::sleep(Duration::from_secs(3)).await } => Ok(()),
     }
+}
+
+/// Opens an address in the browser of the system.
+pub fn open(page: &str) {
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else {
+        ("xdg-open", &[])
+    };
+    let quiet = std::process::Stdio::null;
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .arg(page)
+        .stdout(quiet())
+        .stderr(quiet())
+        .spawn();
 }

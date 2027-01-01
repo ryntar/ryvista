@@ -58,6 +58,7 @@ async fn database(State(db): State<Database>, m: Method, uri: Uri, headers: Head
             tokio::time::sleep(Duration::from_secs(60)).await;
             StatusCode::OK.into_response()
         }
+        "/ringing/_search" => axum::Json(json!({"hits": {"total": {"value": 132}}})).into_response(),
         p if p.ends_with("/_pit") && m == Method::POST => axum::Json(json!({"id": "pit-1"})).into_response(),
         _ => axum::Json(json!({"hits": {"hits": []}})).into_response(),
     }
@@ -424,9 +425,10 @@ async fn the_desktop_window_keeps_its_own_list() {
     let folder = std::env::temp_dir().join(format!("ryvista-own-{}", std::process::id()));
     let file = folder.join("desktop.json");
     let own = ryvista::own::Own::read(file.clone(), folder.join("files")).unwrap();
+    let alerts = ryvista::alerts::Alerts::read(folder.join("alerts.json")).unwrap();
     let (key, port) = (own.key.clone(), own.port());
     assert!((20_000..32_000).contains(&port));
-    let app = Arc::new(ryvista::desktop(own));
+    let app = Arc::new(ryvista::desktop(own, alerts));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
@@ -563,4 +565,205 @@ async fn the_desktop_window_keeps_its_own_list() {
     assert_eq!(r.0, StatusCode::NOT_FOUND);
     let r = ask(&c, &format!("{url}/api/file/a.csv"), "", json!({})).await;
     assert_eq!(r.0, StatusCode::NOT_FOUND);
+}
+
+/// A mail server that takes one mail without encryption.
+async fn mailbox() -> (u16, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let run = tokio::spawn(async move {
+        let (stream, _) = l.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"220 hello\r\n").await.unwrap();
+        let (mut mail, mut data) = (String::new(), false);
+        while let Some(line) = lines.next_line().await.unwrap() {
+            mail.push_str(&line);
+            mail.push('\n');
+            let answer: &[u8] = match line.as_str() {
+                "." => b"250 taken\r\n",
+                _ if data => continue,
+                "DATA" => b"354 go on\r\n",
+                "QUIT" => b"221 bye\r\n",
+                l if l.starts_with("EHLO") => b"250-here\r\n250 AUTH PLAIN\r\n",
+                l if l.starts_with("AUTH") => b"235 you are\r\n",
+                _ => b"250 ok\r\n",
+            };
+            data = line == "DATA";
+            write.write_all(answer).await.unwrap();
+            if line == "." {
+                break;
+            }
+        }
+        mail
+    });
+    (port, run)
+}
+
+#[tokio::test]
+async fn alerts_ring_and_tell_everyone() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", l.local_addr().unwrap());
+    let db = Database::default();
+    let asked = db.asked.clone();
+    let router = Router::new().fallback(database).with_state(db);
+    tokio::spawn(async move { axum::serve(l, router).await });
+    let (port, mail) = mailbox().await;
+
+    let folder = std::env::temp_dir().join(format!("ryvista-alerts-{}", std::process::id()));
+    let own = ryvista::own::Own::read(folder.join("desktop.json"), folder.join("files")).unwrap();
+    let mut alerts = ryvista::alerts::Alerts::read(folder.join("alerts.json")).unwrap();
+    let (shown, mut window) = mpsc::unbounded_channel();
+    alerts.tell = Some(Box::new(move |n| drop(shown.send(n.clone()))));
+    let key = own.key.clone();
+    let app = Arc::new(ryvista::desktop(own, alerts));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    tokio::spawn(ryvista::serve(listener, app, std::future::pending()));
+    let c = Client::builder().no_proxy().build().unwrap();
+    let cookie = format!("ryvista-window={key}");
+    let post = async |path: &str, body: Value| ask(&c, &format!("{url}/{path}"), &cookie, body).await;
+    let list = async || {
+        let r = c
+            .get(format!("{url}/alerts"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        r.json::<Value>().await.unwrap()
+    };
+
+    assert_eq!(
+        post("databases", json!({"name": "one", "url": to})).await.0,
+        StatusCode::OK
+    );
+    let target = |name: &str, more: Value| {
+        let mut t = json!({"name": name});
+        t.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"new": t})
+    };
+    let bot = json!({"kind": "telegram", "token": "12:ab", "chat": "-5", "server": to});
+    let post_box = json!({"kind": "mail", "server": "127.0.0.1", "port": port, "security": "none", "user": "u",
+                          "password": "pw", "from": "a@b.example", "to": "c@d.example"});
+    let web = json!({"kind": "web", "url": format!("{to}/hook/secret")});
+    assert_eq!(
+        post("targets/try", target("bot", bot.clone())).await,
+        (StatusCode::OK, json!({}))
+    );
+    for (name, way) in [("bot", bot), ("box", post_box), ("web", web)] {
+        assert_eq!(post("targets", target(name, way)).await, (StatusCode::OK, json!({})));
+    }
+    let alert = |name: &str, index: &str| {
+        json!({"new": {"name": name, "on": true, "db": "one", "index": index, "query": "level:error", "time_field": "t",
+               "filters": [{"op": "is", "field": "a", "value": 1}], "metric": {"op": "count"}, "above": true, "limit": 100,
+               "last_ms": 300_000, "every_ms": 10_000, "send": ["bot", "box", "web"], "view": "#db=one"}})
+    };
+    assert_eq!(
+        post("alerts", alert("Errors", "ringing")).await,
+        (StatusCode::OK, json!({}))
+    );
+    assert_eq!(
+        post("alerts", alert("Errors", "quiet")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(post("alerts", alert("Quiet", "quiet")).await.0, StatusCode::OK);
+
+    let text = "132 documents in the last 5 minutes, more than 100";
+    let notice = tokio::time::timeout(Duration::from_secs(5), window.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (notice.title.as_str(), notice.text.as_str(), notice.link),
+        ("Errors", text, None)
+    );
+    let mail = tokio::time::timeout(Duration::from_secs(5), mail)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        mail.contains("Subject: Errors") && mail.contains(text) && mail.contains("RCPT TO:<c@d.example>"),
+        "{mail}"
+    );
+    let sent = async |path: &str| {
+        for _ in 0..100 {
+            let all: Vec<_> = asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p == path)
+                .cloned()
+                .collect();
+            if let Some((_, body)) = all.last().filter(|(_, b)| b.contains("Errors")) {
+                return serde_json::from_str::<Value>(body).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("nothing came to {path}");
+    };
+    assert_eq!(
+        sent("POST /bot12:ab/sendMessage").await["text"],
+        format!("Errors\n{text}")
+    );
+    assert_eq!(sent("POST /hook/secret").await["message"], text);
+
+    let all = list().await;
+    let states: Vec<_> = all["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["status"]["state"].clone())
+        .collect();
+    assert_eq!(states, ["ringing", "quiet"]);
+    let text = all.to_string();
+    assert!(
+        !text.contains("12:ab") && !text.contains("\"pw\"") && !text.contains("secret"),
+        "{text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(folder.join("alerts.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // a target that goes is no longer asked for by any alert; its name can change
+    let renamed = json!({"old": "web", "new": {"name": "hook", "kind": "web", "url": ""}});
+    assert_eq!(post("targets", renamed).await, (StatusCode::OK, json!({})));
+    assert_eq!(post("targets/remove", json!({"name": "box"})).await.0, StatusCode::OK);
+    assert_eq!(list().await["alerts"][0]["alert"]["send"], json!(["bot", "hook"]));
+    assert_eq!(post("alerts/remove", json!({"name": "Errors"})).await.0, StatusCode::OK);
+    assert_eq!(list().await["alerts"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn without_alerts_in_the_file_there_are_none() {
+    let (url, c) = start(&Database::default(), &[]).await.unwrap();
+    let state: Value = c
+        .get(format!("{url}/api/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["alerts"], false);
+    let target = json!({"new": {"name": "x", "kind": "web", "url": "http://127.0.0.1:1/"}});
+    for path in ["targets", "targets/try", "alerts/remove"] {
+        let body = if path == "alerts/remove" {
+            json!({"name": "x"})
+        } else {
+            target.clone()
+        };
+        assert_eq!(
+            ask(&c, &format!("{url}/api/{path}"), "", body).await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
 }

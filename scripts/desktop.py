@@ -48,9 +48,11 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
     program = subprocess.Popen([sys.argv[1]], env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     stop = threading.Timer(90, program.kill)
     stop.start()
+    told = False
     end = "the program stopped or took longer than 90 seconds"
     for line in program.stdout:
         print(line, end="", flush=True)
+        told |= line.startswith("told: check alert")
         if "check failed" in line or "check end" in line:
             end = line.split("check ", 1)[1].strip()
             break
@@ -63,6 +65,8 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         print(f"{f.name}: {len(text.splitlines())} lines, {text.splitlines()[:2]}")
     kept = json.loads((folder / "settings/desktop.json").read_text())
     print(re.sub(r"\s+", " ", json.dumps(kept)))
+    if not told:
+        sys.exit(f"failed: nobody was told of the alert; {end}")
     if end != "end" or [f.suffix for f in files] != [".csv", ".ndjson"] or [d["name"] for d in kept["databases"]] != ["mine"]:
         sys.exit(f"failed: {end}")
 print("the window works")

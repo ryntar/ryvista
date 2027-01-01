@@ -1,3 +1,4 @@
+import type { Metric } from './api.ts'
 import type { Field } from './fields.ts'
 
 export type Op = 'count' | 'avg' | 'sum' | 'min' | 'max' | 'unique' | 'p50' | 'p95' | 'p99'
@@ -55,7 +56,7 @@ export const BEFORE: [Before, string][] = [['', 'nothing'], ['same', 'the same t
 const ROWS: Rows[] = [5, 10, 25, 50]
 
 /** Parts of a bar are put on each other: that is only right for numbers that can be added. */
-export const stacks = (p: Panel) => p.op === 'count' || p.op === 'sum'
+export const stacks = (p: { op: Op }) => p.op === 'count' || p.op === 'sum'
 
 // An address keeps * and - as they are, and would make each bracket and quote of JSON three characters long.
 const hide = (s: string) => s.replaceAll('-', '--').replaceAll('*', '-s')
@@ -119,7 +120,10 @@ export function nameOf(p: Panel): string {
 
 export const measureName = (m: Measure) => (m.op === 'count' ? 'Documents' : `${OPS.find(([o]) => o === m.op)![1]} of ${m.field}`)
 
-export function metricOf(p: Measure) {
+/** The measure a request of `metricOf` was made from. */
+export const opOf = (m: Metric): Measure => ({ op: (m.percent ? `p${m.percent}` : m.op) as Op, field: m.field ?? '' })
+
+export function metricOf(p: Measure): Metric {
   if (p.op === 'count') return { op: 'count' }
   const percent = { p50: 50, p95: 95, p99: 99 }[p.op as string]
   return percent ? { op: 'percentile', field: p.field, percent } : { op: p.op, field: p.field }

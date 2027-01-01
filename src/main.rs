@@ -41,26 +41,9 @@ async fn run(config: Config) -> Result<(), String> {
     let page = config.url.unwrap_or(format!("http://{address}"));
     println!("Ryvista {} is at {page}", env!("CARGO_PKG_VERSION"));
     if browser && address.ip().is_loopback() && std::io::stdout().is_terminal() {
-        open(&page);
+        ryvista::open(&page);
     }
     serve(listener, app, stop()).await.map_err(|e| e.to_string())
-}
-
-fn open(page: &str) {
-    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
-        ("open", &[])
-    } else if cfg!(windows) {
-        ("rundll32", &["url.dll,FileProtocolHandler"])
-    } else {
-        ("xdg-open", &[])
-    };
-    let quiet = std::process::Stdio::null;
-    let _ = std::process::Command::new(program)
-        .args(args)
-        .arg(page)
-        .stdout(quiet())
-        .stderr(quiet())
-        .spawn();
 }
 
 async fn stop() {

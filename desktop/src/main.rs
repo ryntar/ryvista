@@ -2,12 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::{future::pending, path::PathBuf, sync::Arc};
 
-use ryvista::own::Own;
+use ryvista::{alerts::Alerts, own::Own, server};
 use tauri::{
-    App, Manager, Url, WebviewUrl, WebviewWindowBuilder,
+    App, AppHandle, Manager, Url, UserAttentionType, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     async_runtime::{block_on, spawn},
-    webview::PageLoadEvent,
+    webview::{NewWindowResponse, PageLoadEvent},
 };
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_window_state::StateFlags;
 use tokio::net::TcpListener;
 
@@ -20,20 +21,61 @@ fn main() {
     tauri::Builder::default()
         // (a second start shows the window that is there)
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(w) = app.get_webview_window(WINDOW) {
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
+            show(app);
         }))
+        .plugin(tauri_plugin_notification::init())
         .plugin(state)
+        .on_window_event(|window, event| {
+            // as other programs of a Mac do: the window goes, the program stays and watches, and its icon brings it back
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && cfg!(target_os = "macos")
+                && window.state::<Arc<server::App>>().alerts.watching()
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| open(app))
-        .run(tauri::generate_context!())
-        .expect("the window opens");
+        .build(tauri::generate_context!())
+        .expect("the window opens")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show(_app);
+            }
+        });
+}
+
+fn show(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(WINDOW) {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
 }
 
 fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     let (settings, downloads) = folders(app)?;
     let own = Own::read(settings.join("desktop.json"), downloads)?;
+    let mut alerts = Alerts::read(settings.join("alerts.json"))?;
+    let handle = app.handle().clone();
+    alerts.tell = Some(Box::new(move |notice| {
+        #[cfg(feature = "check")]
+        println!("told: {}: {}", notice.title, notice.text);
+        // (a system may not show messages of programs, or be told to keep quiet: the icon of the program moves too)
+        let shown = handle
+            .notification()
+            .builder()
+            .title(&notice.title)
+            .body(&notice.text)
+            .show();
+        if let Err(e) = shown {
+            eprintln!("The system did not show a message: {e}");
+        }
+        if let Some(w) = handle.get_webview_window(WINDOW) {
+            let _ = w.request_user_attention(Some(UserAttentionType::Informational));
+        }
+    }));
     let (key, port) = (own.key.clone(), own.port());
     let listener = block_on(async {
         match TcpListener::bind(("127.0.0.1", port)).await {
@@ -43,7 +85,9 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     let port = listener.local_addr()?.port();
-    spawn(ryvista::serve(listener, Arc::new(ryvista::desktop(own)), pending()));
+    let ryvista = Arc::new(ryvista::desktop(own, alerts));
+    app.manage(ryvista.clone());
+    spawn(ryvista::serve(listener, ryvista, pending()));
 
     let page: Url = format!("http://127.0.0.1:{port}/window/{key}").parse()?;
     #[cfg(feature = "check")]
@@ -57,11 +101,23 @@ fn open(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         .on_navigation(move |to| to.host_str() == Some("127.0.0.1") && to.port() == Some(port))
         .on_document_title_changed(|window, title| {
             #[cfg(feature = "check")]
-            println!("title: {title}");
+            {
+                println!("title: {title}");
+                if title == "check close" {
+                    let _ = window.close();
+                }
+            }
             // (empty while a page is changed for another)
             if !title.is_empty() {
                 let _ = window.set_title(&title);
             }
+        })
+        // links that lead elsewhere open in the browser
+        .on_new_window(|to, _| {
+            if matches!(to.scheme(), "http" | "https") {
+                ryvista::open(to.as_str());
+            }
+            NewWindowResponse::Deny
         })
         // (the page gives its files to the program, see own.rs: each system does downloads in its own way)
         .on_download(|_, _| false)

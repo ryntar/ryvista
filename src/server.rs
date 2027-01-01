@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::{
+    alerts::{self, Alerts},
     config::{Database, Link},
     console,
     db::{self, Db, Error},
@@ -52,6 +53,7 @@ pub struct App {
     pub console: bool,
     pub links: Vec<Link>,
     pub sessions: Sessions,
+    pub alerts: Alerts,
 }
 
 /// Who is signed in where. Only in memory: a restart signs everyone out.
@@ -102,6 +104,15 @@ impl Sessions {
         id
     }
 
+    /// Someone's login for a database. Alerts of the desktop program use it, which has one person only: a login of the
+    /// window does not end while it is used.
+    pub fn any(&self, db: &str) -> Option<HeaderValue> {
+        let mut all = self.0.lock().unwrap();
+        let s = all.values_mut().find(|s| s.logins.contains_key(db))?;
+        s.used = Instant::now();
+        s.logins.get(db).cloned()
+    }
+
     /// Nobody is signed in to this database any longer.
     fn forget(&self, db: &str) {
         for s in self.0.lock().unwrap().values_mut() {
@@ -127,6 +138,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/logout", post(logout))
         .route("/databases", post(put_database))
         .route("/databases/remove", post(remove_database))
+        .route("/alerts", get(alerts::list).post(alerts::put))
+        .route("/alerts/remove", post(alerts::remove))
+        .route("/targets", post(alerts::put_target))
+        .route("/targets/remove", post(alerts::remove_target))
+        .route("/targets/try", post(alerts::try_target))
         .route("/file/{name}", post(save_file).layer(DefaultBodyLimit::disable()))
         .route("/db/{db}/info", get(info))
         .route("/db/{db}/indices", get(indices))
@@ -245,7 +261,7 @@ type Answer = Result<Response, Error>;
 type Shared = State<Arc<App>>;
 
 /// The body of a request, with errors in our own form.
-struct Body<T>(T);
+pub struct Body<T>(pub T);
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
     type Rejection = Error;
@@ -279,7 +295,7 @@ impl App {
         }
     }
 
-    fn db(&self, name: &str) -> Result<Arc<Db>, Error> {
+    pub fn db(&self, name: &str) -> Result<Arc<Db>, Error> {
         let found = self.databases.read().unwrap().iter().find(|d| d.name == name).cloned();
         found.ok_or_else(|| Error::new(StatusCode::NOT_FOUND, format!("There is no database {name:?} here")))
     }
@@ -289,7 +305,7 @@ impl App {
     }
 
     /// The database and the login for a request that reads from it.
-    fn with(&self, name: &str, headers: &HeaderMap) -> Result<(Arc<Db>, Option<HeaderValue>), Error> {
+    pub fn with(&self, name: &str, headers: &HeaderMap) -> Result<(Arc<Db>, Option<HeaderValue>), Error> {
         let (db, auth) = (self.db(name)?, self.login(name, headers));
         if auth.is_none() && !self.open {
             return Err(Error::new(StatusCode::UNAUTHORIZED, "Sign in to this database"));
@@ -308,7 +324,7 @@ async fn state(State(app): Shared) -> Json<Value> {
     let names: Vec<String> = app.databases.read().unwrap().iter().map(|d| d.name.clone()).collect();
     Json(
         json!({"version": env!("CARGO_PKG_VERSION"), "databases": names, "rows": query::ROWS, "ids": query::IDS,
-                "console": app.console, "links": app.links, "own": app.own.as_ref().map(Own::databases)}),
+                "console": app.console, "links": app.links, "alerts": app.alerts.any(), "own": app.own.as_ref().map(Own::databases)}),
     )
 }
 
@@ -519,25 +535,25 @@ async fn histogram(
     headers: HeaderMap,
     Body(r): Body<Histogram>,
 ) -> Answer {
-    let path = counts(&r.scope)?;
+    let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
 }
 
 async fn values(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Values>) -> Answer {
-    let path = counts(&r.scope)?;
+    let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body())).await
 }
 
 async fn spread(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Spread>) -> Answer {
-    let path = counts(&r.scope)?;
+    let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
 }
 
 async fn chart(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Chart>) -> Answer {
-    let path = counts(&r.scope)?;
+    let path = query::counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
 }
@@ -578,14 +594,6 @@ async fn ask(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, B
     let (method, path) = console::check(&r.method, &r.path, r.body.as_ref())?;
     let (db, auth) = app.with(&name, &headers)?;
     db.show(auth.as_ref(), method, &path, r.body).await
-}
-
-fn counts(scope: &Scope) -> Result<String, String> {
-    let keep = "error,timed_out,_shards.failed,_shards.failures.reason.reason,hits.total,aggregations";
-    Ok(format!(
-        "/{}/_search?filter_path={keep}",
-        query::index_path(&scope.index)?
-    ))
 }
 
 async fn ids(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Scope>) -> Answer {

@@ -1,6 +1,6 @@
 //! Turns what the page asks for into requests to the database. Only these bodies and paths are ever sent: there is no way
 //! to pass a request of one's own through.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// The most rows of one answer.
@@ -58,9 +58,9 @@ impl Time {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Filter {
+pub enum Filter {
     Is {
         field: String,
         value: Value,
@@ -205,7 +205,34 @@ pub fn index_path(index: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Where numbers are asked for.
+pub fn counts(scope: &Scope) -> Result<String, String> {
+    let keep = "error,timed_out,_shards.failed,_shards.failures.reason.reason,hits.total,aggregations";
+    Ok(format!("/{}/_search?filter_path={keep}", index_path(&scope.index)?))
+}
+
 impl Scope {
+    /// `time`: the field, whether it has nanoseconds, and from when to when.
+    pub fn of(
+        index: &str,
+        query: &str,
+        filters: Vec<Filter>,
+        (field, nanos, from, to): (&str, bool, i64, i64),
+    ) -> Self {
+        let time = Some(Time {
+            field: field.into(),
+            from,
+            to: Some(to),
+            nanos,
+        });
+        Self {
+            index: index.into(),
+            query: query.into(),
+            filters,
+            time,
+        }
+    }
+
     fn query(&self) -> Value {
         let (mut must, mut not) = (Vec::new(), Vec::new());
         if let Some(t) = &self.time {
@@ -430,9 +457,9 @@ pub struct Chart {
     and: Option<And>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Metric {
+pub enum Metric {
     Count {},
     Avg { field: String },
     Sum { field: String },
@@ -471,6 +498,18 @@ enum And {
 }
 
 impl Metric {
+    pub fn words(&self) -> String {
+        match self {
+            Metric::Count {} => "documents".into(),
+            Metric::Avg { field } => format!("as the average of {field}"),
+            Metric::Sum { field } => format!("as the sum of {field}"),
+            Metric::Min { field } => format!("as the smallest {field}"),
+            Metric::Max { field } => format!("as the largest {field}"),
+            Metric::Unique { field } => format!("different values of {field}"),
+            Metric::Percentile { field, percent } => format!("as the {percent}th percentile of {field}"),
+        }
+    }
+
     /// What is asked, and what of it puts values in order. Nothing when documents are counted: they are in any case.
     fn agg(&self, name: &str) -> Result<Option<(Value, String)>, String> {
         let simple = |op: &str, field: &str| Ok(Some((one(op, json!({"field": field})), name.to_string())));
@@ -493,6 +532,18 @@ impl Metric {
 }
 
 impl Chart {
+    /// One number.
+    pub fn number(scope: Scope, metric: Metric) -> Self {
+        Self {
+            scope,
+            metric,
+            more: Vec::new(),
+            over: None,
+            split: None,
+            and: None,
+        }
+    }
+
     /// The numbers are `m`, `m1`, `m2` … (absent when documents are counted), within `split` and then `time` or `and`.
     pub fn body(&self) -> Result<Value, String> {
         if self.more.len() >= MEASURES {

@@ -3,13 +3,16 @@
 use std::{
     fs::{self, File},
     io::{self, ErrorKind},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Mutex,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Database};
+use crate::{
+    config::{self, Database},
+    keep,
+};
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Kept {
@@ -30,15 +33,7 @@ pub struct Own {
 
 impl Own {
     pub fn read(path: PathBuf, downloads: PathBuf) -> Result<Self, String> {
-        let kept = match fs::read(&path) {
-            Ok(text) => serde_json::from_slice(&text).unwrap_or_else(|_| {
-                // (nothing is thrown away: someone may want to mend it)
-                let _ = fs::rename(&path, path.with_extension("broken"));
-                Kept::default()
-            }),
-            Err(e) if e.kind() == ErrorKind::NotFound => Kept::default(),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
+        let kept = keep::read(&path)?;
         let own = Self {
             path,
             downloads,
@@ -114,19 +109,8 @@ impl Own {
         let mut kept = self.kept.lock().unwrap();
         let mut next = kept.clone();
         f(&mut next)?;
-        write(&self.path, &serde_json::to_vec_pretty(&next).expect("plain data"))
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        keep::write(&self.path, &next, false)?;
         *kept = next;
         Ok(())
     }
-}
-
-/// The old file stays whole until the new one is.
-fn write(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    let new = path.with_extension("new");
-    fs::write(&new, data)?;
-    fs::rename(&new, path)
 }

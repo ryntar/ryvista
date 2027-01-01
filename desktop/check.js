@@ -26,6 +26,12 @@
         await wait(100)
         await until('file', () => document.querySelector('.status').innerText.includes(`.${kind === 'CSV' ? 'csv' : 'ndjson'}`))
       }
+      ;[...document.querySelectorAll('.status button')].find(b => b.innerText.trim() === 'Alert').click()
+      fill(await until('form of the alert', () => document.querySelector('.panel-form input[type=number]')), '-1')
+      fill([...document.querySelectorAll('.panel-form input[type=text]')].at(-1), 'check alert')
+      await wait(50)
+      button('Watch this').click()
+      await until('alert that rings', () => document.querySelector('.is-ringing'))
       button('Dashboard').click()
       ;(await until('suggestion', () => button('Suggest panels'))).click()
       await until('number', () => document.querySelector('.big'))
@@ -41,6 +47,8 @@
       await until('dashboard as it was', () => document.querySelector('.panel-box'))
       button('Databases').click()
       await until('list of databases', () => document.querySelector('dialog .pick'))
+      // (on a Mac the window goes, and the program stays and watches)
+      if (/Mac/.test(navigator.userAgent)) { say('close'); await wait(700) }
       say('end')
     }
   } catch (e) { say(`failed: ${e.message}`) }

@@ -79,7 +79,7 @@ function MoreRow({ measure, fields, onMeasure }: { measure: Measure; fields: Fie
   )
 }
 
-const FieldSelect = (p: { fields: Field[]; value: string; none: string; onField: (name: string) => void }) => (
+export const FieldSelect = (p: { fields: Field[]; value: string; none: string; onField: (name: string) => void }) => (
   <select value={p.value} onChange={e => p.onField(e.currentTarget.value)}>
     <option value="">{p.none}</option>
     {p.value && !p.fields.some(f => f.name === p.value) && <option value={p.value}>{p.value}</option>}

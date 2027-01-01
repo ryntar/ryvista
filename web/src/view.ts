@@ -7,8 +7,8 @@ export type Filter =
   | { op: 'between'; field: string; from: number | null; to: number | null }
   | { op: 'exists' | 'missing'; field: string }
 
-export type Page = 'search' | 'dashboard' | 'console' | 'overview' | 'esql'
-const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview', 'esql']
+export type Page = 'search' | 'dashboard' | 'console' | 'overview' | 'esql' | 'alerts'
+const PAGES: Page[] = ['search', 'dashboard', 'console', 'overview', 'esql', 'alerts']
 
 /** All that is being looked at. It is kept in the address, so that a link shows the same to someone else. */
 export type View = {

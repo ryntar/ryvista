@@ -294,7 +294,7 @@ fn reason(text: &[u8]) -> Option<String> {
 }
 
 /// The innermost cause: "connection refused" and not "error sending request".
-fn why(e: &dyn std::error::Error) -> String {
+pub fn why(e: &dyn std::error::Error) -> String {
     let mut e = e;
     while let Some(inner) = e.source() {
         e = inner;

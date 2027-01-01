@@ -3,10 +3,10 @@ import type { Field } from './fields.ts'
 import { parse, write } from './json.ts'
 import type { Hit, Name } from './live.ts'
 import type { Saved } from './saved.ts'
-import type { View } from './view.ts'
+import type { Filter, View } from './view.ts'
 
 export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; product?: string; version?: string }
-export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; own: Own[] | null }
+export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; alerts: boolean; own: Own[] | null }
 /** A database of the list people keep in the desktop program. Elsewhere there is no such list. */
 export type Own = { name: string; url: string; ca_cert?: string }
 export type Indices = {
@@ -41,6 +41,24 @@ export function numberOf(b: Numbers, count: boolean, nth = 0): number | null {
   const m = b[(nth ? `m${nth}` : 'm') as 'm']
   return m?.values ? (m.values[0]?.value ?? null) : (m?.value ?? null)
 }
+
+export type Metric = { op: string; field?: string; percent?: number }
+/** Something that is watched. The limit is passed above it, or else below it. */
+export type Alert = {
+  name: string; on: boolean; db: string; index: string; query: string; filters: Filter[]; time_field: string; nanos: boolean
+  metric: Metric; above: boolean; limit: number; last_ms: number; every_ms: number; send: string[]; view: string
+}
+export type Alerted = {
+  alert: Alert
+  status: { state: 'new' | 'quiet' | 'ringing' | 'failed'; value: number | null; checked: number; since: number; error: string; log: { at: number; text: string }[] }
+}
+/** Where messages go. The page never gets a token or a password back. */
+export type Target = { name: string } & (
+  | { kind: 'telegram'; token: string; chat: string; server: string }
+  | { kind: 'mail'; server: string; port: number; security: 'tls' | 'starttls' | 'none'; user: string; password: string; from: string; to: string }
+  | { kind: 'web'; url: string; host?: string }
+)
+export type AlertList = { alerts: Alerted[]; targets: Target[]; changeable: boolean }
 
 /** A table, as ES|QL gives it. */
 export type Answer = { columns?: { name: string; type: string }[]; values?: unknown[][]; is_partial?: boolean; took?: number }
@@ -110,6 +128,12 @@ export const api = {
     if (!r.ok) throw new Refused(r.status, v.error ?? r.statusText)
     return v.path
   },
+  alerts: () => call<AlertList>('alerts'),
+  putAlert: (old: string | undefined, alert: Alert) => call('alerts', { old, new: alert }),
+  removeAlert: (name: string) => call('alerts/remove', { name }),
+  putTarget: (old: string | undefined, target: Target) => call('targets', { old, new: target }),
+  tryTarget: (old: string | undefined, target: Target) => call('targets/try', { old, new: target }),
+  removeTarget: (name: string) => call('targets/remove', { name }),
   logout: (db: string) => call('logout', { db }),
   indices: (db: string) => call<Indices>(at(db, 'indices')),
   fields: (db: string, index: string, s?: AbortSignal) => call<Parameters<typeof import('./fields.ts').readFields>[0]>(at(db, 'fields'), { index }, s),
