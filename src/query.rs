@@ -7,6 +7,8 @@ use serde_json::{Map, Value, json};
 pub const ROWS: usize = 500;
 /// The most names of documents the live view asks for at once (the default `index.max_result_window`).
 pub const IDS: usize = 10_000;
+/// How moments are written in an answer: to the nanosecond, and as text, which no number of JavaScript cuts short.
+const DATE: &str = "strict_date_optional_time_nanos";
 const BARS: i64 = 1_000;
 /// How long the database may work on one search.
 pub const TIMEOUT: &str = "20s";
@@ -38,7 +40,7 @@ struct Time {
 
 impl Time {
     fn sort(&self, order: &str) -> Value {
-        let mut sort = json!({"order": order, "format": "strict_date_optional_time_nanos"});
+        let mut sort = json!({"order": order, "format": DATE});
         if self.nanos {
             // (without it Elasticsearch compares milliseconds of one index with nanoseconds of another; with it dates
             // before 1970 are an error, so only where it is needed)
@@ -85,7 +87,20 @@ pub struct Search {
     size: usize,
     #[serde(default)]
     oldest_first: bool,
+    /// By the values of a field, and only then by time. `oldest_first` is then "smallest first".
+    sort: Option<By>,
     pub cursor: Option<Cursor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct By {
+    field: String,
+    /// For the indices among them that do not have the field.
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    nanos: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +125,30 @@ pub struct Values {
     field: String,
     #[serde(default = "ten")]
     size: usize,
+    /// Also how many different ones there are, and of numbers and dates the range.
+    #[serde(default)]
+    about: About,
+}
+
+#[derive(Debug, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum About {
+    #[default]
+    Nothing,
+    Values,
+    Dates,
+    Numbers,
+}
+
+/// How many documents have which numbers: bars from `from` to `to`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spread {
+    pub scope: Scope,
+    field: String,
+    from: f64,
+    to: f64,
+    interval: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,9 +271,24 @@ impl Search {
     /// Newest first, within the point in time `pit`: so a page follows the one before without gaps or doubles.
     pub fn body(&self, pit: &str) -> Value {
         let order = if self.oldest_first { "asc" } else { "desc" };
-        let sort = match &self.scope.time {
-            Some(t) => t.sort(order),
-            None => json!([{"_shard_doc": "asc"}]),
+        let time = self.scope.time.as_ref();
+        let sort = match &self.sort {
+            Some(by) => {
+                let mut value = json!({"order": order, "missing": "_last", "unmapped_type": by.kind});
+                if by.kind == "date" {
+                    value["format"] = DATE.into();
+                }
+                if by.nanos {
+                    value["numeric_type"] = "date_nanos".into();
+                }
+                let mut sort = vec![one(&by.field, value)];
+                sort.extend(
+                    time.and_then(|t| t.sort("desc")[0].as_object().cloned())
+                        .map(Value::Object),
+                );
+                sort.into()
+            }
+            None => time.map_or_else(|| json!([{"_shard_doc": "asc"}]), |t| t.sort(order)),
         };
         let mut body = json!({
             "pit": {"id": pit, "keep_alive": KEEP},
@@ -264,15 +318,42 @@ impl Histogram {
     }
 }
 
+impl Spread {
+    pub fn body(&self) -> Result<Value, String> {
+        let (from, to, by) = (self.from, self.to, self.interval);
+        if !(by > 0.0 && to >= from && (to - from) / by <= 100.0) {
+            return Err("This range has too many bars".into());
+        }
+        Ok(json!({
+            "size": 0,
+            "query": {"bool": {"filter": [self.scope.query(), {"range": one(&self.field, json!({"gte": from, "lte": to}))}]}},
+            "timeout": TIMEOUT,
+            "aggs": {"spread": {"histogram": {"field": self.field, "interval": by, "min_doc_count": 1}}},
+        }))
+    }
+}
+
 impl Values {
     pub fn body(&self) -> Value {
-        json!({
+        let mut body = json!({
             "size": 0,
             "query": self.scope.query(),
             "track_total_hits": true,
             "timeout": TIMEOUT,
             "aggs": {"values": {"terms": {"field": self.field, "size": self.size.clamp(1, 100)}}, "with": {"filter": {"exists": {"field": self.field}}}},
-        })
+        });
+        let of = json!({"field": self.field});
+        if self.about != About::Nothing {
+            body["aggs"]["unique"] = json!({"cardinality": of});
+        }
+        if matches!(self.about, About::Dates | About::Numbers) {
+            body["aggs"]["stats"] = json!({"stats": of});
+        }
+        if self.about == About::Numbers {
+            body["aggs"]["percentiles"] =
+                json!({"percentiles": {"field": self.field, "percents": [50, 95], "keyed": false}});
+        }
+        body
     }
 }
 
@@ -570,6 +651,22 @@ mod tests {
         let s: Search =
             serde_json::from_value(json!({"scope": {"index": "a", "time": time}, "size": 1_000_000})).unwrap();
         assert_eq!(s.body("p")["size"], ROWS);
+        let s: Search = serde_json::from_value(
+            json!({"scope": {"index": "a", "time": time}, "sort": {"field": "ms", "type": "long"}, "oldest_first": true}),
+        )
+        .unwrap();
+        let sort = &s.body("p")["sort"];
+        assert_eq!(
+            sort[0]["ms"],
+            json!({"order": "asc", "missing": "_last", "unmapped_type": "long"})
+        );
+        assert_eq!(sort[1]["t"]["order"], "desc");
+        let spread = |to: f64, interval: f64| {
+            let v = json!({"scope": {"index": "a"}, "field": "ms", "from": 0, "to": to, "interval": interval});
+            serde_json::from_value::<Spread>(v).unwrap().body()
+        };
+        assert!(spread(10.0, 0.5).is_ok() && spread(0.0, 1.0).is_ok());
+        assert!(spread(10.0, 0.0).is_err() && spread(10.0, -1.0).is_err() && spread(10.0, 0.01).is_err());
         let h = |ms: i64| {
             let v = json!({"scope": {"index": "a", "time": time}, "interval_ms": ms, "time_zone": "UTC"});
             serde_json::from_value::<Histogram>(v).unwrap().body()

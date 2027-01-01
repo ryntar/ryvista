@@ -22,6 +22,9 @@ export type View = {
   timeField: string
   /** Empty: the usual ones. */
   columns: string[]
+  /** By the values of this field. Empty: by time. */
+  sort: string
+  /** Or the smallest, when it is sorted by a field. */
   oldestFirst: boolean
   live: boolean
   /** Of the dashboard. */
@@ -31,7 +34,7 @@ export type View = {
 }
 
 export const START: View = {
-  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], oldestFirst: false, live: false, panels: [], controls: [],
+  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], sort: '', oldestFirst: false, live: false, panels: [], controls: [],
 }
 
 /** It stands behind a #, and so never reaches a server or its log. */
@@ -46,6 +49,7 @@ export function encodeView(v: View): string {
   set('time', encodeRange(v.range))
   set('by', v.timeField)
   for (const c of v.columns) p.append('c', c)
+  set('sort', v.sort)
   set('order', v.oldestFirst ? 'oldest' : '')
   set('live', v.live ? '1' : '')
   for (const x of v.panels) p.append('p', encodePanel(x))
@@ -64,6 +68,7 @@ export function decodeView(hash: string): View {
     range: decodeRange(p.get('time') ?? '') ?? START.range,
     timeField: p.get('by') ?? '',
     columns: p.getAll('c').filter(Boolean),
+    sort: p.get('sort') ?? '',
     oldestFirst: p.get('order') === 'oldest',
     live: p.get('live') === '1',
     panels: p.getAll('p').map(decodePanel).filter(x => x !== null).slice(0, PANELS),

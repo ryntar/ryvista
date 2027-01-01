@@ -131,7 +131,7 @@ test('panels stand in the address, and broken ones are left out', () => {
     { ...EMPTY, kind: 'heat', by: 'host', and: 'a*b', width: 4 }, { ...EMPTY, before: 'week' }, { ...EMPTY, kind: 'text', text: '# A *b*\n- c-d', width: 2 },
   ]
   const filters: View['filters'] = [{ op: 'one_of', field: 'h', values: ['a', 1, true] }, { op: 'between', field: 'n', from: null, to: 2.5 }]
-  const v: View = { ...START, db: 'x', page: 'dashboard', panels, filters, controls: ['h', 'n'] }
+  const v: View = { ...START, db: 'x', page: 'dashboard', panels, filters, controls: ['h', 'n'], sort: 'took_ms' }
   assert.deepEqual(decodeView(encodeView(v)), v)
   for (const bad of ['', '*', 'cake*count***1', 'line*count***3', 'line*count', 'line*median***1']) assert.equal(decodePanel(bad), null)
   assert.equal(tidy({ ...panels[0]!, op: 'avg', field: 'ms' }).by, '')

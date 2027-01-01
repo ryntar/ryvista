@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { api, type Scope } from './api.ts'
+import { api, type Scope, type Sort } from './api.ts'
 import { head, row } from './csv.ts'
 import type { Field } from './fields.ts'
 import { write } from './json.ts'
@@ -9,7 +9,7 @@ const PAGE = 500
 /** The most documents of one file: they all have to fit into the memory of the browser. */
 const MOST = 100_000
 
-type Props = { db: string; scope: () => Scope; time: Field | null; columns: string[]; fields: Field[]; oldestFirst: boolean; index: string; desktop: boolean }
+type Props = { db: string; scope: () => Scope; time: Field | null; columns: string[]; fields: Field[]; sort: Sort | undefined; oldestFirst: boolean; index: string; desktop: boolean }
 
 function download(name: string, data: Blob): string {
   const a = document.createElement('a')
@@ -38,7 +38,7 @@ export function Export(p: Props) {
     setState({ done })
     try {
       for (;;) {
-        const r = await api.search(p.db, { scope, size: PAGE, oldest_first: p.oldestFirst, ...(cursor && { cursor }) }, stop.signal)
+        const r = await api.search(p.db, { scope, size: PAGE, oldest_first: p.oldestFirst, ...(p.sort && { sort: p.sort }), ...(cursor && { cursor }) }, stop.signal)
         const hits = r.hits?.hits ?? []
         cursor = { pit: r.pit_id ?? cursor?.pit ?? '', after: hits.at(-1)?.sort ?? [] }
         if (r.timed_out || r._shards?.failed) throw new Error('The database gave only a part of the documents. Choose a shorter time.')

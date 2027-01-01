@@ -24,7 +24,7 @@ use crate::{
     console,
     db::{self, Db, Error},
     own::Own,
-    query::{self, Chart, Docs, Histogram, Scope, Search, Values},
+    query::{self, Chart, Docs, Histogram, Scope, Search, Spread, Values},
 };
 
 const COOKIE: &str = "ryvista";
@@ -134,6 +134,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/search", post(search))
         .route("/db/{db}/histogram", post(histogram))
         .route("/db/{db}/values", post(values))
+        .route("/db/{db}/spread", post(spread))
         .route("/db/{db}/chart", post(chart))
         .route("/db/{db}/console", post(ask))
         .route("/db/{db}/overview/{part}", get(overview))
@@ -526,6 +527,12 @@ async fn values(State(app): Shared, Path(name): Path<String>, headers: HeaderMap
     let path = counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body())).await
+}
+
+async fn spread(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Spread>) -> Answer {
+    let path = counts(&r.scope)?;
+    let (db, auth) = app.with(&name, &headers)?;
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
 }
 
 async fn chart(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Chart>) -> Answer {

@@ -1,13 +1,13 @@
 import { memo } from 'preact/compat'
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { flatten, show, valuesOf, type Field } from './fields.ts'
+import { flatten, show, sortOf, valuesOf, type Field } from './fields.ts'
 import { write } from './json.ts'
 import { nameOf, timeOf, type Hit } from './live.ts'
 import { moment } from './time.ts'
 import type { Filter } from './view.ts'
 
 type Actions = {
-  onFilter: (f: Filter) => void; onColumn: (name: string) => void
+  onFilter: (f: Filter) => void; onColumn: (name: string) => void; onPick: (hit: Hit) => void
   /** The documents right before and after one, whatever was searched for. */
   onAround: (hit: Hit, signal: AbortSignal) => Promise<Hit[]>
 }
@@ -20,7 +20,10 @@ type Props = Actions & {
   more: boolean
   loading: boolean
   onMore: () => void
-  onOrder: () => void
+  /** The name of a field, or nothing for the time. */
+  onSort: (name: string) => void
+  sort: string
+  picked: Hit[]
 }
 
 export function Table(p: Props) {
@@ -33,6 +36,7 @@ export function Table(p: Props) {
     look.observe(end.current!)
     return () => look.disconnect()
   }, [p.more, p.loading, p.hits.length])
+  const picked = new Set(p.picked.map(nameOf))
   const span = p.columns.length + (p.time ? 2 : 1) + (p.columns.length ? 0 : 1)
   return (
     <>
@@ -40,13 +44,14 @@ export function Table(p: Props) {
         <thead>
           <tr>
             <th class="open" />
-            {p.time && <th class="when"><button onClick={p.onOrder} title="Change the order">{p.time.name} <span aria-hidden="true">{p.oldestFirst ? '↑' : '↓'}</span><span class="hidden">{p.oldestFirst ? 'oldest first' : 'newest first'}</span></button></th>}
-            {p.columns.map(c => <th key={c} class={LEVEL.test(c) ? 'narrow' : ''}>{c}<button class="quiet x" aria-label={`Remove the column ${c}`} title="Remove this column" onClick={() => p.onColumn(c)}>×</button></th>)}
+            {p.time && <th class="when"><button onClick={() => p.onSort('')} title={p.sort ? 'Sort by time' : 'Change the order'}>{p.time.name}{!p.sort && <Arrow up={p.oldestFirst} words={['oldest first', 'newest first']} />}</button></th>}
+            {p.columns.map(c => <th key={c} class={LEVEL.test(c) ? 'narrow' : ''}>{sortOf(p.fields, c)
+              ? <button onClick={() => p.onSort(c)} title={p.sort === c ? 'Change the order' : `Sort by ${c}`}>{c}{p.sort === c && <Arrow up={p.oldestFirst} words={['smallest first', 'largest first']} />}</button> : c}<button class="quiet x" aria-label={`Remove the column ${c}`} title="Remove this column" onClick={() => p.onColumn(c)}>×</button></th>)}
             {!p.columns.length && <th>Document</th>}
           </tr>
         </thead>
         <tbody>
-          {p.hits.map(h => <Row key={`${h._index}/${h._id}`} hit={h} columns={p.columns} time={p.time} span={span} fields={p.fields} onFilter={p.onFilter} onColumn={p.onColumn} onAround={p.onAround} />)}
+          {p.hits.map(h => <Row key={`${h._index}/${h._id}`} hit={h} columns={p.columns} time={p.time} span={span} fields={p.fields} onFilter={p.onFilter} onColumn={p.onColumn} onAround={p.onAround} onPick={p.onPick} picked={picked.has(nameOf(h))} />)}
         </tbody>
       </table>
       <div ref={end} class="end">{p.more && p.loading ? 'Loading more…' : !p.more && p.hits.length > 20 ? 'That is all' : ''}</div>
@@ -54,7 +59,9 @@ export function Table(p: Props) {
   )
 }
 
-type RowProps = Actions & { hit: Hit; columns: string[]; time: Field | null; span: number; fields: Field[] }
+const Arrow = ({ up, words }: { up: boolean; words: [string, string] }) => <><span aria-hidden="true"> {up ? '↑' : '↓'}</span><span class="hidden">, {words[up ? 0 : 1]}</span></>
+
+type RowProps = Actions & { picked: boolean; hit: Hit; columns: string[]; time: Field | null; span: number; fields: Field[] }
 
 // (a row is drawn again only when something it shows has changed: the live view adds rows all the time)
 const Row = memo(function Row(p: RowProps) {
@@ -62,8 +69,8 @@ const Row = memo(function Row(p: RowProps) {
   const { hit } = p
   return (
     <>
-      <tr class={open ? 'opened' : ''} onClick={e => { if (!getSelection()?.toString() && !(e.target as Element).closest('button')) setOpen(!open) }}>
-        <td class="open"><button class="quiet" aria-expanded={open} aria-label="Show the whole document" onClick={() => setOpen(!open)}>{open ? '▾' : '▸'}</button></td>
+      <tr class={open ? 'opened' : ''} onClick={e => { if (!getSelection()?.toString() && !(e.target as Element).closest('button, input')) setOpen(!open) }}>
+        <td class="open"><button class="quiet" aria-expanded={open} aria-label="Show the whole document" onClick={() => setOpen(!open)}>{open ? '▾' : '▸'}</button><input type="checkbox" checked={p.picked} aria-label="Mark this document to compare it" title="Mark to compare" onChange={() => p.onPick(hit)} /></td>
         {p.time && <td class="when">{moment(timeOf(hit))}</td>}
         {p.columns.map(c => <td key={c}><Cell name={c} values={valuesOf(hit._source, c)} /></td>)}
         {!p.columns.length && <td><Summary hit={hit} /></td>}
@@ -71,7 +78,7 @@ const Row = memo(function Row(p: RowProps) {
       {open && <tr class="whole"><td colSpan={p.span}><Whole {...p} /></td></tr>}
     </>
   )
-}, (a, b) => a.hit === b.hit && a.columns === b.columns && a.time === b.time && a.fields === b.fields)
+}, (a, b) => a.hit === b.hit && a.columns === b.columns && a.time === b.time && a.fields === b.fields && a.picked === b.picked)
 
 const LEVEL = /(^|\.)(level|severity|loglevel)$/i
 

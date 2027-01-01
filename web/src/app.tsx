@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, Refused, scope, warning, type Info, type Setup } from './api.ts'
 import { Chart } from './chart.tsx'
 import { AskBar, type Change, type Patch } from './ask.tsx'
+import { Compare } from './compare.tsx'
 import { Console } from './console.tsx'
 import { DatabaseForm, Databases, keepLast, last, Steps } from './databases.tsx'
 import { Dashboard } from './dashboard.tsx'
 import { Export } from './export.tsx'
 import { Overview } from './overview.tsx'
 import { List, SavedMenu } from './savedmenu.tsx'
-import { readFields, timeField, usualColumns, type Field } from './fields.ts'
+import { readFields, sortOf, timeField, usualColumns, type Field } from './fields.ts'
 import { EVERY, Follower, merge, nameOf, timeOf, type Hit } from './live.ts'
 import { IndexList, SignIn } from './pickers.tsx'
 import { Sidebar } from './sidebar.tsx'
@@ -21,6 +22,8 @@ const PAGE = 100
 const KEEP = 1000
 /** The documents shown before and after one. */
 const AROUND = 11
+/** The most documents beside each other. */
+const COMPARED = 5
 const number = new Intl.NumberFormat('en')
 
 type Bars = { bars: { at: number; n: number }[]; step: number; from: number; to: number }
@@ -152,6 +155,8 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const [turn, setTurn] = useState(0)
   const [live, setLive] = useState<{ count: number; behind: boolean } | null>(null)
   const [side, setSide] = useState(false)
+  const [picked, setPicked] = useState<Hit[]>([])
+  const [comparing, setComparing] = useState(false)
   const pit = useRef('')
   const running = useRef<AbortController | null>(null)
 
@@ -162,9 +167,11 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   }, [onSignIn])
   const leave = useCallback(() => { if (pit.current) { api.close(db, pit.current); pit.current = '' } }, [db])
 
-  useEffect(() => { setHits(null); setChart(null); setTotal(null); setError('') }, [db, index])
+  useEffect(() => { setHits(null); setChart(null); setTotal(null); setError(''); setPicked([]) }, [db, index])
 
   const columns = useMemo(() => (view.columns.length ? view.columns : list ? usualColumns(list) : []), [list, view.columns.join('\n')])
+
+  const sort = useMemo(() => (list && view.sort ? sortOf(list, view.sort) : undefined), [list, view.sort])
 
   const draw = useCallback(async (signal: AbortSignal) => {
     if (!time) { setChart(null); return }
@@ -187,7 +194,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     leave()
     setBusy(true); setError(''); setNote(''); setNewest(null)
     const now = Date.now()
-    const table = api.search(db, { scope: scope(view, time, now), size: PAGE, oldest_first: view.oldestFirst }, stop.signal).then(async r => {
+    const table = api.search(db, { scope: scope(view, time, now), size: PAGE, oldest_first: view.oldestFirst, ...(sort && { sort }) }, stop.signal).then(async r => {
       if (stop.signal.aborted) { if (r.pit_id) api.close(db, r.pit_id); return }
       const found = r.hits?.hits ?? []
       pit.current = r.pit_id ?? ''
@@ -214,7 +221,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     const signal = running.current?.signal
     setMoreBusy(true)
     try {
-      const r = await api.search(db, { scope: scope(view, time, Date.now()), size: PAGE, oldest_first: view.oldestFirst, cursor }, signal)
+      const r = await api.search(db, { scope: scope(view, time, Date.now()), size: PAGE, oldest_first: view.oldestFirst, ...(sort && { sort }), cursor }, signal)
       if (!signal?.aborted) {
         const found = r.hits?.hits ?? []
         pit.current = r.pit_id ?? pit.current
@@ -232,7 +239,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   }
 
   // the live view: only newest first, and up to now
-  const following = view.live && !!time && !view.oldestFirst && 'last' in view.range
+  const following = view.live && !!time && !view.oldestFirst && !view.sort && 'last' in view.range
   const rows = useRef<Hit[]>([])
   rows.current = hits ?? []
   const ready = !busy && hits !== null && !error
@@ -293,7 +300,11 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     return merge(merge([hit], before, 2 * AROUND), after, 3 * AROUND)
   }
   const onAround = useCallback((hit: Hit, signal: AbortSignal) => near.current(hit, signal), [])
-  const toggleLive = () => change(v => (following ? { live: false } : { live: true, oldestFirst: false, range: 'last' in v.range ? v.range : { last: 15 * 60_000 } }))
+  // the same field again: the other way round, and then by time again
+  const onSort = useCallback((name: string) => change(v => (v.sort !== name ? { sort: name, oldestFirst: false, live: false }
+    : name && v.oldestFirst ? { sort: '', oldestFirst: false } : { oldestFirst: !v.oldestFirst, live: false })), [change])
+  const onPick = useCallback((hit: Hit) => setPicked(all => (all.some(h => nameOf(h) === nameOf(hit)) ? all.filter(h => nameOf(h) !== nameOf(hit)) : [...all, hit].slice(-COMPARED))), [])
+  const toggleLive = () => change(v => (following ? { live: false } : { live: true, sort: '', oldestFirst: false, range: 'last' in v.range ? v.range : { last: 15 * 60_000 } }))
 
   return (
     <main class="explore">
@@ -309,8 +320,9 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
             <button class="quiet only-small" aria-expanded={side} onClick={() => setSide(!side)}>Fields</button>
             {total !== null && time ? <span><b>{number.format(total)}</b> {total === 1 ? 'document' : 'documents'}</span> : !time && hits && <span class="soft">Without a time, in the order of the index</span>}
             {live && <span class="soft">{live.count ? `${number.format(live.count)} new` : 'Waiting for new documents'}</span>}
+            {picked.length > 0 && <span class="picked"><button class="second" disabled={picked.length < 2} onClick={() => setComparing(true)}>{picked.length < 2 ? 'Mark another one to compare' : `Compare ${picked.length} documents`}</button><button class="link" onClick={() => setPicked([])}>Unmark</button></span>}
             <span class="space" />
-            {list && hits && hits.length > 0 && <Export desktop={!!setup.own} db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} oldestFirst={view.oldestFirst} />}
+            {list && hits && hits.length > 0 && <Export desktop={!!setup.own} db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} sort={sort} oldestFirst={view.oldestFirst} />}
           </div>
           {time && chart && <Chart {...chart} loading={busy} onRange={(from, to) => change({ range: { from, to }, live: false })} />}
           {hits === null ? !error && <p class="soft empty">Loading…</p> : hits.length === 0 ? !busy && !error && (
@@ -318,9 +330,10 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
               {newest !== null ? <><p class="soft">Nothing in this time, but there are documents of other times.</p><button class="primary" onClick={() => change({ range: around(newest), live: false })}>Go to the newest of them</button></>
                 : <p class="soft">{view.query || view.filters.length ? 'No document fits this search.' : 'There are no documents.'}</p>}
             </div>
-          ) : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} oldestFirst={view.oldestFirst} more={!!cursor && !following} loading={moreBusy} onMore={more} onOrder={() => change(v => ({ oldestFirst: !v.oldestFirst, live: false }))} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
+          ) : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={!!cursor && !following} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
         </section>
       </div>
+      {comparing && picked.length > 1 && <Compare hits={picked} time={!!time} onRemove={onPick} onClose={() => setComparing(false)} />}
     </main>
   )
 }

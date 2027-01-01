@@ -14,11 +14,15 @@ export type Indices = {
   aliases?: { name: string }[]
   data_streams?: { name: string; timestamp_field?: string }[]
 }
+/** A field to sort by, as the database calls it. */
+export type Sort = { field: string; type: string; nanos?: boolean }
 type Shards = { failed?: number; failures?: { reason?: { reason?: string } }[] }
 export type Found = { pit_id?: string; timed_out?: boolean; _shards?: Shards; hits?: { hits?: Hit[] } }
 export type Counts<A> = { timed_out?: boolean; _shards?: Shards; hits?: { total?: { value: number } }; aggregations?: A }
 export type Bars = Counts<{ time: { buckets?: { key: number; doc_count: number }[] } }>
-export type Top = Counts<{ values: { buckets?: { key: string | number; key_as_string?: string; doc_count: number }[] }; with: { doc_count: number } }>
+export type Top = Counts<{
+  unique?: { value: number }; stats?: { count: number; min: number | null; max: number | null; avg: number | null }; percentiles?: { values: { key: number; value: number | null }[] }
+  values: { buckets?: { key: string | number; key_as_string?: string; doc_count: number }[] }; with: { doc_count: number } }>
 
 type Value = { value?: number | null; values?: { value: number | null }[] }
 export type Point = { key: number; doc_count: number; m?: Value }
@@ -56,7 +60,7 @@ async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepa
     r = await fetch(`/api/${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { 'x-ryvista': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-      body: body === undefined ? null : JSON.stringify(body),
+      body: body === undefined ? null : write(body),
       signal: signal ?? null,
       keepalive,
     })
@@ -106,11 +110,17 @@ export const api = {
   logout: (db: string) => call('logout', { db }),
   indices: (db: string) => call<Indices>(at(db, 'indices')),
   fields: (db: string, index: string, s?: AbortSignal) => call<Parameters<typeof import('./fields.ts').readFields>[0]>(at(db, 'fields'), { index }, s),
-  search: (db: string, body: { scope: Scope; size?: number; oldest_first?: boolean; cursor?: { pit: string; after: unknown[] } }, s?: AbortSignal) =>
-    call<Found>(at(db, 'search'), body, s),
+  async search(db: string, body: { scope: Scope; size?: number; sort?: Sort; oldest_first?: boolean; cursor?: { pit: string; after: unknown[] } }, s?: AbortSignal) {
+    const r = await call<Found>(at(db, 'search'), body, s)
+    if (body.sort && body.scope.time) for (const h of r.hits?.hits ?? []) h.at = h.sort[1]
+    return r
+  },
   histogram: (db: string, scope: Scope, interval_ms: number, s?: AbortSignal) =>
     call<Bars>(at(db, 'histogram'), { scope, interval_ms, time_zone: ZONE }, s),
-  values: (db: string, scope: Scope, field: string, s?: AbortSignal, size = 10) => call<Top>(at(db, 'values'), { scope, field, size }, s),
+  values: (db: string, scope: Scope, field: string, s?: AbortSignal, size = 10, about: 'nothing' | 'values' | 'dates' | 'numbers' = 'nothing') =>
+    call<Top>(at(db, 'values'), { scope, field, size, about }, s),
+  spread: (db: string, scope: Scope, field: string, from: number, to: number, interval: number, s?: AbortSignal) =>
+    call<Counts<{ spread: { buckets?: { key: number; doc_count: number }[] } }>>(at(db, 'spread'), { scope, field, from, to, interval }, s),
   chart: (db: string, body: Ask, s?: AbortSignal) => call<Charted>(at(db, 'chart'), body, s),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
   async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {

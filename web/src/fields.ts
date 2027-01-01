@@ -1,3 +1,4 @@
+import type { Sort } from './api.ts'
 import { write } from './json.ts'
 
 export type Field = {
@@ -29,6 +30,13 @@ export function readFields(caps: Caps): Field[] {
     out.push({ name, type, exact, nanos: kinds.some(t => t.type === 'date_nanos') })
   }
   return out.sort((a, b) => (a.name < b.name ? -1 : 1))
+}
+
+/** What to sort by for a field: nothing when the database cannot. */
+export function sortOf(fields: Field[], name: string): Sort | undefined {
+  const f = fields.find(x => x.name === name)
+  if (!f?.exact) return undefined
+  return { field: f.exact, type: f.exact === f.name ? f.type : 'keyword', ...(f.nanos && { nanos: true }) }
 }
 
 const TIMES = ['@timestamp', 'timestamp', 'time', 'date', 'datetime', 'created_at', 'createdAt', 'created']

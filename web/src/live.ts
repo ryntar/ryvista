@@ -1,4 +1,4 @@
-export type Hit = { _index: string; _id: string; _source?: Record<string, unknown>; sort: unknown[] }
+export type Hit = { _index: string; _id: string; _source?: Record<string, unknown>; sort: unknown[]; /** The time, where it is not what the documents are sorted by. */ at?: unknown }
 export type Name = { index: string; id: string }
 
 const SECOND = 1000
@@ -72,13 +72,13 @@ export class Follower {
 export const nameOf = (h: Hit) => `${h._index}/${h._id}`
 
 export function timeOf(h: Hit): number {
-  const t = h.sort[0]
+  const t = h.at ?? h.sort[0]
   return typeof t === 'number' ? t : Date.parse(String(t).replace(/(\.\d{3})\d+/, '$1'))
 }
 
 /** Compares moments to the nanosecond, as the database does. */
 function exact(h: Hit): string {
-  const [whole = '', rest = ''] = String(h.sort[0]).replace('Z', '').split('.')
+  const [whole = '', rest = ''] = String(h.at ?? h.sort[0]).replace('Z', '').split('.')
   return `${whole}.${rest.padEnd(9, '0')}`
 }
 

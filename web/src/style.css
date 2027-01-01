@@ -145,6 +145,9 @@ details { display: grid; gap: 8px; } summary { cursor: pointer; color: var(--sof
 .sidebar .value { display: flex; align-items: center; font-size: 13px; }
 .sidebar .value .name { flex: 1; }
 .share { color: var(--soft); font-size: 12px; margin: 0 4px 0 8px; font-variant-numeric: tabular-nums; }
+.stats { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; margin: 0; font-size: 12px; } .stats dt { color: var(--soft); } .stats dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.spread .columns { display: flex; align-items: flex-end; gap: 1px; height: 44px; border-bottom: 1px solid var(--line); } .spread button { flex: 1; min-width: 0; height: 100%; padding: 0; display: flex; align-items: flex-end; border-radius: 0; } .spread button span { width: 100%; background: var(--bar); border-radius: 2px 2px 0 0; } .spread button:hover span { opacity: .75; }
+dialog.wide { width: min(1100px, calc(100vw - 32px)); } .compare { display: grid; gap: 14px; padding: 22px; } .compare .scroll { max-height: 68vh; overflow: auto; } .compare .list td { white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; font: 12px/1.5 var(--mono); } .compare .list th { vertical-align: top; } .compare thead th { position: sticky; top: 0; background: var(--card); } .compare input { height: auto; } .compare label { gap: 6px; }
 .track { height: 3px; border-radius: 2px; background: var(--sunk); }
 .track div { height: 100%; border-radius: 2px; background: var(--bar); }
 
@@ -177,7 +180,10 @@ details { display: grid; gap: 8px; } summary { cursor: pointer; color: var(--sof
 .docs > tbody > tr:not(.whole):hover > td { background: color-mix(in srgb, var(--sunk) 55%, transparent); }
 .docs > tbody > tr.opened > td { border-bottom-color: transparent; }
 .docs td.open button { font-size: 15px; line-height: 1; }
-.docs .open, .docs > tbody > tr > td.open { width: 34px; min-width: 34px; padding: 4px 4px 4px 8px; }
+.docs .open, .docs > tbody > tr > td.open { width: 52px; min-width: 52px; padding: 4px 4px 4px 8px; white-space: nowrap; }
+.docs td.open input { height: auto; margin: 0 0 0 4px; vertical-align: middle; opacity: 0; } .docs tr:hover td.open input, .docs td.open input:checked, .docs td.open input:focus-visible { opacity: 1; }
+@media (hover: none) { .docs td.open input { opacity: .6; } }
+.picked { display: flex; align-items: center; gap: 10px; }
 .docs > tbody > tr > td.when { width: 1%; white-space: nowrap; font: 12px/1.6 var(--mono); color: var(--soft); padding-right: 18px; }
 .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .clamp i { font-style: normal; color: var(--soft); font-size: 12px; }
