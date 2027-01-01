@@ -156,7 +156,7 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
         if (hit && !stop.signal.aborted) setNewest(timeOf(hit))
       }
     })
-    Promise.all([table, draw(stop.signal)]).catch(e => { if (!stop.signal.aborted) { failed(e); setHits(h => h ?? []) } })
+    Promise.all([table, draw(stop.signal)]).catch(e => { if (!stop.signal.aborted) { failed(e); setHits([]); setCursor(null); setChart(null); setTotal(null) } })
       .finally(() => { if (!stop.signal.aborted) setBusy(false) })
     return () => stop.abort()
   }, [wanted, list, time, turn])
@@ -195,6 +195,7 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
     const follower = new Follower(Date.now(), setup.ids, rows.current)
     let timer = 0
     let looks = 0
+    let drawn = 0
     const look = async () => {
       if (document.visibilityState === 'visible') {
         try {
@@ -213,7 +214,11 @@ function Explore({ setup, view, change, onSignIn }: { setup: Setup; view: View; 
             setCursor(null)
           }
           setLive({ count: follower.count, behind: follower.behind })
-          if (fresh.length && looks % 3 === 0 || looks % 15 === 0) await draw(stop.signal)
+          // the chart is dearer than a look: every 6 seconds when something came, else every 30
+          if (looks % 3 === 0 && (drawn !== follower.count || looks % 15 === 0)) {
+            drawn = follower.count
+            await draw(stop.signal)
+          }
           looks++
         } catch (e) { if (!stop.signal.aborted) { failed(e); return } }
       }

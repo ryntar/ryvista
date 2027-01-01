@@ -143,6 +143,7 @@ header select { height: 30px; padding: 0 8px; max-width: 220px; }
 .docs > tbody > tr:not(.whole) { cursor: pointer; }
 .docs > tbody > tr:not(.whole):hover > td { background: color-mix(in srgb, var(--sunk) 55%, transparent); }
 .docs > tbody > tr.opened > td { border-bottom-color: transparent; }
+.docs td.open button { font-size: 15px; line-height: 1; }
 .docs .open, .docs > tbody > tr > td.open { width: 34px; min-width: 34px; padding: 4px 4px 4px 8px; }
 .docs > tbody > tr > td.when { width: 1%; white-space: nowrap; font: 12px/1.6 var(--mono); color: var(--soft); padding-right: 18px; }
 .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
@@ -175,6 +176,6 @@ header select { height: 30px; padding: 0 8px; max-width: 220px; }
   .only-small { display: inline-block; }
   .ask .query { order: 1; flex-basis: 100%; }
   .ask > .popover:not(:first-child) .panel { right: auto; left: 0; }
-  .docs > tbody > tr > td.when { white-space: normal; }
+  .docs > tbody > tr > td.when { white-space: normal; overflow-wrap: normal; min-width: 96px; padding-right: 10px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
