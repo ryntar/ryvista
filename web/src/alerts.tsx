@@ -4,11 +4,11 @@ import type { Change } from './ask.tsx'
 import { withComputed } from './computed.ts'
 import { readFields, type Field } from './fields.ts'
 import { FieldSelect, FormulaInput } from './panelform.tsx'
-import { measurable, metricOf, opOf, OPS, short, stacks, type Op } from './panels.ts'
+import { measurable, metricOf, opOf, OPS, short, stacks, type Op, SERIES } from './panels.ts'
 import { SeriesChart } from './series.tsx'
 import { TargetForm, wayOf } from './targets.tsx'
 import { fill, moment, stepName } from './time.ts'
-import { decodeView, START, words } from './view.ts'
+import { decodeView, START, words, withFilter, type View } from './view.ts'
 
 const MINUTE = 60_000
 const LAST = [1, 5, 10, 15, 30, 60, 180, 720, 1440, 10_080].map(m => m * MINUTE)
@@ -35,7 +35,10 @@ export function Alerts({ list, onChange, change }: { list: AlertList; onChange: 
         {list.changeable && <button class="primary" onClick={() => change({ page: 'search' })}>Go to the search</button>}</div>
       : <ul class="alert-list">{list.alerts.map(a => <One key={a.alert.name} {...a} changeable={list.changeable} onEdit={() => setEditing(a.alert)}
           onTurn={() => run(api.putAlert(a.alert.name, { ...a.alert, on: !a.alert.on }))} onRemove={() => run(api.removeAlert(a.alert.name))}
-          onOpen={() => change({ ...decodeView(a.alert.view), ...(a.alert.view ? {} : { ...START, db: a.alert.db, index: a.alert.index, query: a.alert.query, filters: a.alert.filters }), page: 'search', range: { last: Math.max(a.alert.last_ms, 15 * MINUTE) } })} />)}</ul>}
+          onOpen={group => {
+            const v: View = a.alert.view ? decodeView(a.alert.view) : { ...START, db: a.alert.db, index: a.alert.index, query: a.alert.query, filters: a.alert.filters }
+            change({ ...v, page: 'search', range: { last: Math.max(a.alert.last_ms, 15 * MINUTE) }, ...(group !== undefined && a.alert.by && { filters: withFilter(v.filters, { op: 'is', field: a.alert.by, value: group }) }) })
+          }} />)}</ul>}
       {list.changeable && <>
         <section class="targets"><h2>Messages go to</h2>
           <ul><li><b>This computer</b><span class="soft">always, as a message of the system</span></li>
@@ -54,17 +57,18 @@ const measured = (a: Alert) => {
   return op === 'count' ? 'documents' : op === 'formula' ? `as ${field}` : `${OPS.find(([o]) => o === op)![1].toLowerCase()} of ${field}`
 }
 
-function One({ alert: a, status: s, changeable, onEdit, onTurn, onRemove, onOpen }: Alerted & { changeable: boolean; onEdit: () => void; onTurn: () => void; onRemove: () => void; onOpen: () => void }) {
+function One({ alert: a, status: s, changeable, onEdit, onTurn, onRemove, onOpen }: Alerted & { changeable: boolean; onEdit: () => void; onTurn: () => void; onRemove: () => void; onOpen: (group?: string) => void }) {
   const [open, setOpen] = useState(false)
   const state = !a.on ? 'off' : s.state
   const name = { off: 'Switched off', new: 'Not checked yet', quiet: 'Quiet', ringing: 'Ringing', failed: 'Not checked' }[state]
   return (
     <li class={`alert is-${state}`}>
       <div class="row"><span class="state">{name}</span><h2>{a.name}</h2><span class="space" />
-        <button class="quiet" onClick={onOpen}>Show the documents</button>
+        <button class="quiet" onClick={() => onOpen()}>Show the documents</button>
         {changeable && <><button class="quiet" onClick={onTurn}>{a.on ? 'Switch off' : 'Switch on'}</button><button class="quiet" onClick={onEdit}>Edit</button></>}</div>
-      <p class="soft">{a.above ? 'More' : 'Less'} than <b>{short(a.limit)}</b> {measured(a)} in the last {stepName(a.last_ms)}, {a.index} in {a.db}{a.query && <>, <code>{a.query}</code></>}{a.filters.map(f => `, ${words(f)[0]}${f.field}${words(f)[1]}`)}. Checked every {stepName(a.every_ms)}{a.send.length > 0 && `, tells ${a.send.join(', ')}`}.</p>
-      {a.on && (s.error ? <p class="error">{s.error}</p> : s.checked > 0 && <p><b>{s.value === null ? 'Nothing to measure' : short(s.value)}</b> <span class="soft">at {on(s.checked)}, {name.toLowerCase()} since {on(s.since)}</span></p>)}
+      <p class="soft">{a.above ? 'More' : 'Less'} than <b>{short(a.limit)}</b> {measured(a)} in the last {stepName(a.last_ms)}{a.by && <>, for any <b>{a.by}</b></>}, {a.index} in {a.db}{a.query && <>, <code>{a.query}</code></>}{a.filters.map(f => `, ${words(f)[0]}${f.field}${words(f)[1]}`)}. Checked every {stepName(a.every_ms)}{a.send.length > 0 && `, tells ${a.send.join(', ')}`}.</p>
+      {a.on && !s.error && s.groups.length > 0 && <ul class="groups small">{s.groups.map(g => <li key={g.name}><button class="link" title="Show its documents" onClick={() => onOpen(g.name)}>{g.name || '(empty)'}</button> <b>{short(g.value)}</b> <span class="soft">since {on(g.since)}</span></li>)}</ul>}
+      {a.on && (s.error ? <p class="error">{s.error}</p> : s.checked > 0 && <p><b>{s.value === null ? 'Nothing to measure' : a.by ? `${a.above ? 'At most' : 'At least'} ${short(s.value)}` : short(s.value)}</b> <span class="soft">at {on(s.checked)}, {name.toLowerCase()} since {on(s.since)}</span></p>)}
       <p class="row small">{s.log.length > 0 && <button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>What happened</button>}<span class="space" />{open && changeable && <button class="link danger" onClick={onRemove}>Remove this alert</button>}</p>
       {open && <ul class="log small">{s.log.map((l, i) => <li key={i}><span class="soft">{on(l.at)}</span> {l.text}</li>)}</ul>}
     </li>
@@ -96,8 +100,9 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
         <h1>{p.old === undefined ? 'Tell me when' : 'Edit the alert'}</h1>
         <label>this <select value={op} onChange={e => measure(e.currentTarget.value as Op, field)}>{OPS.map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
         {op === 'formula' ? <FormulaInput value={field} onValue={f => measure(op, f)} /> : op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, op)} value={field} none="Choose a field" onField={f => measure(op, f)} /></label>}
+        <label>for <FieldSelect fields={fields.filter(f => f.exact && f.type !== 'date')} value={fields.find(f => f.exact === a.by)?.name ?? a.by ?? ''} none="everything together" onField={f => setA(({ by: _, ...old }) => (f ? { ...old, by: fields.find(x => x.name === f)?.exact ?? f } : old))} />{a.by && <span class="soft small">Each value is measured for itself, and the message says which one it is.{!a.above && ' One that had documents today and has none now counts as 0.'}</span>}</label>
         <div class="row two">
-          <select aria-label="More or less" value={a.above ? 'more' : 'less'} onChange={e => set({ above: e.currentTarget.value === 'more' })}><option value="more">more than</option><option value="less">less than</option></select>
+          <select aria-label="More or less"  value={a.above ? 'more' : 'less'} onChange={e => set({ above: e.currentTarget.value === 'more' })}><option value="more">more than</option><option value="less">less than</option></select>
           <input type="number" step="any" required aria-label="The limit" value={Number.isNaN(a.limit) ? '' : a.limit} onInput={e => set({ limit: e.currentTarget.value === '' ? NaN : Number(e.currentTarget.value) })} />
         </div>
         <label>in the last <select value={a.last_ms} onChange={e => set({ last_ms: Number(e.currentTarget.value) })}>{pick(LAST, a.last_ms).map(ms => <option key={ms} value={ms}>{length(ms)}</option>)}</select></label>
@@ -116,28 +121,32 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
 
 /** What the number was before, in pieces of the same length: a limit is hard to choose without it. */
 function Before({ alert: a }: { alert: Alert }) {
-  const [got, setGot] = useState<{ times: number[]; values: (number | null)[]; step: number } | null>(null)
+  const [got, setGot] = useState<{ times: number[]; lines: { name: string; values: (number | null)[] }[]; step: number } | null>(null)
   const op = opOf(a.metric).op
-  const key = JSON.stringify([a.db, a.index, a.query, a.filters, a.metric, a.last_ms])
+  const key = JSON.stringify([a.db, a.index, a.query, a.filters, a.metric, a.last_ms, a.by])
   useEffect(() => {
     const stop = new AbortController()
     const timer = setTimeout(() => {
       const to = Date.now()
       const from = to - PIECES * a.last_ms
       const scope = { index: a.index, query: a.query, filters: a.filters, ...(a.computed && { computed: a.computed }), time: { field: a.time_field, nanos: a.nanos, from, to } }
-      api.chart(a.db, { scope, metric: a.metric, over: { interval_ms: a.last_ms, time_zone: ZONE } }, stop.signal).then(r => {
-        const points = new Map((r.aggregations?.time?.buckets ?? []).map(b => [b.key, numberOf(b, op === 'count')]))
-        const times = fill(new Map([...points].map(([t]) => [t, 0])), from, to, a.last_ms).map(b => b.at)
-        setGot({ times, step: a.last_ms, values: times.map(t => points.get(t) ?? (stacks({ op }) ? 0 : null)) })
+      api.chart(a.db, { scope, metric: a.metric, over: { interval_ms: a.last_ms, time_zone: ZONE }, ...(a.by && { split: { field: a.by, size: SERIES } }) }, stop.signal).then(r => {
+        const all = a.by ? (r.aggregations?.split?.buckets ?? []).map(b => ({ name: String(b.key_as_string ?? b.key), points: b.time?.buckets ?? [] })) : [{ name: 'Measured', points: r.aggregations?.time?.buckets ?? [] }]
+        const times = fill(new Map(all.flatMap(l => l.points.map(b => [b.key, 0] as const))), from, to, a.last_ms).map(b => b.at)
+        setGot({ times, step: a.last_ms, lines: all.map(l => {
+          const points = new Map(l.points.map(b => [b.key, numberOf(b, op === 'count')]))
+          return { name: l.name, values: times.map(t => points.get(t) ?? (stacks({ op }) ? 0 : null)) }
+        }) })
       }, () => stop.signal.aborted || setGot(null))
     }, 250)
     return () => { clearTimeout(timer); stop.abort() }
   }, [key])
-  const series = useMemo(() => got && [{ name: 'Measured', colour: 0, values: got.values }, ...(Number.isFinite(a.limit) ? [{ name: 'Limit', colour: -1, values: got.times.map(() => a.limit) }] : [])], [got, a.limit])
+  const series = useMemo(() => got && [...got.lines.map((l, colour) => ({ ...l, colour })), ...(Number.isFinite(a.limit) ? [{ name: 'Limit', colour: -1, values: got.times.map(() => a.limit) }] : [])], [got, a.limit])
   if (!got || !series) return <p class="soft small before">Looking at what it was before…</p>
-  const over = got.values.filter(v => v !== null && (a.above ? v > a.limit : v < a.limit)).length
+  const passed = (v: number | null | undefined) => v != null && (a.above ? v > a.limit : v < a.limit)
+  const over = got.times.filter((_, i) => got.lines.some(l => passed(l.values[i]))).length
   return (
-    <div class="before"><SeriesChart times={got.times} step={got.step} series={series} stacked={false} onRange={() => {}} />
+    <div class="before">{a.by && <ul class="legend">{got.lines.map((l, i) => <li key={l.name} class="line-of"><span class={`swatch b${i}`} /><span class="name">{l.name || '(empty)'}</span></li>)}</ul>}<SeriesChart times={got.times} step={got.step} series={series} stacked={false} onRange={() => {}} />
       <p class="soft small">{Number.isFinite(a.limit) ? (over ? `It would have been over the limit in ${over} of these ${got.times.length} pieces of time.` : 'It would not have rung in this time.').replace('over', a.above ? 'over' : 'below') : 'This is what it was before.'}</p></div>
   )
 }

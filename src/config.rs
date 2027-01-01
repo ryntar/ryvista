@@ -58,6 +58,8 @@ struct Watch {
     measure: String,
     #[serde(default)]
     field: String,
+    /// Each value of this field is measured for itself.
+    by: Option<String>,
     more_than: Option<f64>,
     less_than: Option<f64>,
     last: String,
@@ -114,6 +116,7 @@ impl Watch {
             time_field: self.time_field,
             nanos: false,
             metric,
+            by: self.by,
             above,
             limit,
             last_ms: milliseconds(&self.last)?,
@@ -401,7 +404,12 @@ mod tests {
         );
         assert_eq!(c.alerts[0].metric, Metric::Count {});
         assert!(matches!(&c.targets[0].way, crate::send::Way::Telegram { token, .. } if token == "12:ab"));
+        let more = "more_than = 5\nby = 'service'\nmeasure = 'count(level: error) / count() * 100'";
+        let c = file(&format!("{db}{team}{errors}{more}")).unwrap();
+        assert_eq!(c.alerts[0].by.as_deref(), Some("service"));
+        assert!(matches!(&c.alerts[0].metric, Metric::Formula { .. }));
         for bad in [
+            format!("{db}{team}{errors}more_than = 1\nmeasure = 'count( / 2'"),
             format!("{db}{team}{errors}"),
             format!("{db}{team}{errors}more_than = 1\nless_than = 2"),
             format!("{db}{team}{errors}more_than = 1\nmeasure = 'p95'"),

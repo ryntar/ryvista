@@ -794,6 +794,46 @@ fn last<'a>(metrics: impl Iterator<Item = &'a Metric>) -> Result<Option<Last>, S
     Ok((!f.0.is_empty()).then(|| Box::new(move |v| f.answer(v)) as Last))
 }
 
+/// The most values of a field an alert looks at.
+pub const GROUPS: usize = 100;
+/// How long a value that is no longer there is still missed, at least.
+const MISSED: i64 = 86_400_000;
+
+/// One number for each value of a field, for an alert. Those above a limit are the largest. For those below it, a value of the
+/// last day that has no documents now counts too: it is often the one that matters, a service that has gone silent.
+pub fn groups(scope: &Scope, metric: &Metric, by: &str, above: bool) -> Result<Value, String> {
+    let numbers = Map::from_iter(metric.aggs("m", &scope.computed)?);
+    let (mut scope, mut aggs, mut order) = (scope.clone(), Value::Object(numbers), "_count".to_string());
+    if above {
+        order = metric.agg("m")?.map_or(order, |(_, by)| by);
+    } else if let Some(t) = &mut scope.time {
+        aggs = json!({"now": {"filter": t.range(), "aggs": aggs}});
+        if let Some(to) = t.to {
+            t.from = t.from.min(to - MISSED);
+        }
+    }
+    let order = json!([one(&order, "desc".into()), {"_key": "asc"}]);
+    scope.dressed(json!({
+        "size": 0, "query": scope.query(), "timeout": TIMEOUT,
+        "aggs": {"split": {"terms": {"field": by, "size": GROUPS, "order": order}, "aggs": aggs}},
+    }))
+}
+
+/// What came out of `groups`: the values and their numbers.
+pub fn grouped(metric: &Metric, v: &Value) -> Result<Vec<(String, Option<f64>)>, String> {
+    let mut out = Vec::new();
+    for b in v["aggregations"]["split"]["buckets"].as_array().into_iter().flatten() {
+        let name = match (&b["key_as_string"], &b["key"]) {
+            (Value::String(s), _) | (_, Value::String(s)) => s.clone(),
+            (_, key) => key.to_string(),
+        };
+        let at = if b["now"].is_object() { &b["now"] } else { b };
+        let docs = at["doc_count"].as_f64().unwrap_or(0.0);
+        out.push((name, metric.value(at, docs)?));
+    }
+    Ok(out)
+}
+
 impl Chart {
     pub fn last(&self) -> Result<Option<Last>, String> {
         last([&self.metric].into_iter().chain(&self.more))

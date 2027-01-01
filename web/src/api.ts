@@ -55,11 +55,11 @@ export type Metric = { op: string; field?: string; percent?: number }
 /** Something that is watched. The limit is passed above it, or else below it. */
 export type Alert = {
   name: string; on: boolean; db: string; index: string; query: string; filters: Filter[]; time_field: string; nanos: boolean; computed?: ReturnType<typeof sent>
-  metric: Metric; above: boolean; limit: number; last_ms: number; every_ms: number; send: string[]; view: string
+  metric: Metric; /** Each value of this field for itself. */ by?: string; above: boolean; limit: number; last_ms: number; every_ms: number; send: string[]; view: string
 }
 export type Alerted = {
   alert: Alert
-  status: { state: 'new' | 'quiet' | 'ringing' | 'failed'; value: number | null; checked: number; since: number; error: string; log: { at: number; text: string }[] }
+  status: { state: 'new' | 'quiet' | 'ringing' | 'failed'; value: number | null; checked: number; since: number; error: string; log: { at: number; text: string }[]; groups: { name: string; value: number; since: number }[] }
 }
 /** Where messages go. The page never gets a token or a password back. */
 export type Target = { name: string } & (
