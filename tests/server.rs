@@ -1102,7 +1102,15 @@ async fn alerts_ring_and_tell_everyone() {
     );
     assert_eq!(sent("POST /hook/secret").await["message"], text);
 
-    let all = list().await;
+    // (the second one may not have been looked at yet)
+    let mut all = list().await;
+    for _ in 0..100 {
+        if all["alerts"][1]["status"]["state"] != "new" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        all = list().await;
+    }
     let states: Vec<_> = all["alerts"]
         .as_array()
         .unwrap()

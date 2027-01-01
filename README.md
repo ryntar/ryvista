@@ -41,7 +41,8 @@ megabytes of memory, no internet and no server needed. It only reads, unless you
   for everything together or for each service, host or other value, and then it says which one.
 * **Save** what was found as CSV or JSON, up to 100,000 documents a file.
 * **Load a file**, CSV, JSON or a log, also packed with gzip: drop it on the page and it becomes an index. This needs the switch for
-  changing things, below.
+  changing things, below. In an index that is there its own types count, and a fraction is never made a whole number: such a row is
+  left out, and told.
 * **Console** for requests of your own, as `GET logs-*/_search`. Only requests that read pass.
 * **Overview** of the indices, their size, and the health of the database.
 * **Manage** indices, data streams, how long data stays, backups, users and roles, where you switch it on.
@@ -96,10 +97,11 @@ In Kibana choose the dashboards under "Stack Management", "Saved Objects", and e
 its panels come over, and for each other one why it does not.
 
 What comes over: charts of Lens, of the older editors and of TSVB, with their queries, filters and formulas; texts, maps of documents,
-the fields to choose from, and the time. Saved searches and questions in ES|QL become saved searches. A chart with several numbers
+the fields to choose from, and the time. A query means what it meant in Kibana: `message: connection refused` becomes
+`message: (connection or refused)`, as one of the words is enough there. Saved searches and questions in ES|QL become saved searches. A chart with several numbers
 becomes several panels. What does not: Vega, Timelion and Canvas, moving averages and other numbers made of a row of numbers, ranges,
 and filters written as JSON. What comes over and is not quite the same, like a time of its own or a list of values to leave out, is
-written below its dashboard. Nothing you have saved is replaced unless you tick that. Kibana itself is not asked, and the file stays on
+written below its dashboard, and so is every setting that Ryvista does not know. Nothing you have saved is replaced unless you tick that. Kibana itself is not asked, and the file stays on
 your computer.
 
 ## Alerts
@@ -107,12 +109,12 @@ your computer.
 Search for what should not happen, press "Alert", and choose the limit: the form shows what the number was before, and how often it
 would have rung. Ryvista asks the database itself, every 10 seconds to once a day, and tells you once when the limit is passed and once
 when it is over. With `by` it watches each value of a field, up to 100 of them, and tells you of each that passes the limit or comes
-back; with `less_than` also one that had documents in the last day and has none now, like a service that went silent, and that one rings
+back, also of one that is no longer among the hundred largest; with `less_than` also one that had documents in the last day and has none now, like a service that went silent, and that one rings
 until it is back. When there is nothing to measure any longer, the message says that, and not that it is over. After three checks that
 failed it tells you that nobody is watching. An alert whose index or field does not exist is marked on the page, and once in the output
 of the program.
 
-A message that does not arrive is sent again for a day. What happened in the meantime comes with it, in order and with its time. Names
+A message that does not arrive is sent again for a day, also after a restart, and by mail to each address for itself. What happened in the meantime comes with it, in order and with its time. Names
 out of documents are shortened and cannot call a whole channel (`@everyone`) or hide a link.
 
 In the desktop program you set alerts up in the window. They are checked while it is open; on a Mac it stays open when you close its
@@ -235,7 +237,9 @@ served on this computer only, and only to the window: other programs and other u
 
 When the database has users, people sign in with their own name and password or an API key of the database, and see what that
 account may see. Ryvista has no users of its own. It keeps a sign-in only in memory and sends nothing to anyone but
-your database. A sign-in ends when you close the browser, and after 12 hours without a request.
+your database. A sign-in ends when you close the browser, and after 12 hours without a request. Wrong passwords
+make the next try wait. A second cookie, kept for 30 days, says only that this browser has signed in before: so nobody who guesses
+at your name keeps you out.
 
 A role that may read is enough: `read` and `view_index_metadata` on the indices.
 
@@ -298,7 +302,7 @@ Ryvista refuses to show a database that needs no sign-in to everyone who reaches
 * The console is the one place where people write requests themselves. It has a list of what may be asked, all of it
   reading; everything else is refused before it reaches the database. What people may see is still up to their account there.
 * Every search has limits: 20 seconds in the database, 500 documents and 32 MB an answer, 10,000 letters and 100 stars in a
-  query. Searches of the console have the same time and size, and can ask the database for more work than the other pages do. For a question in
+  query, and 1,000 stars in all that is asked at once. Searches of the console have the same time and size, and can ask the database for more work than the other pages do. For a question in
   ES|QL the database has no limit of time: after 22 seconds Ryvista hangs up, and the database stops it.
 * Each database gets at most 64 requests at a time, and 16 of one account; the others wait for their turn. Who takes nothing of an
   answer for 20 seconds loses it, and the place is free again.
