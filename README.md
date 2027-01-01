@@ -1,7 +1,7 @@
 # Ryvista
 
 A light view into Elasticsearch and [Ryntar](https://github.com/ryntar/ryntar): search your logs and documents, see them
-over time, put them on dashboards and maps, and be told when something is wrong, without running Kibana. One file of less than 5 MB, a few
+over time, put them on dashboards and maps, and be told when something is wrong, without running Kibana. One file of 5.4 MB, a few
 megabytes of memory, no internet and no server needed. It only reads, unless you allow it to change things.
 
 <picture>
@@ -209,7 +209,7 @@ comes back under new names, beside what is there, and without the policy it had:
 
 The desktop program for macOS, Windows and Linux shows the same page in a window and keeps a list of your databases, so there is
 nothing to start and no address to remember. It is small, because it uses the browser the system has anyway (WebKit, WebView2,
-WebKitGTK): the installer for Windows has 2.9 MB, the one for a Mac 3.5 MB (7.2 MB for both kinds of processors). Only the AppImage for Linux, which brings that browser
+WebKitGTK): the installer for Windows has 3.4 MB, the one for a Mac 4.0 MB (about 8 MB for both kinds of processors). Only the AppImage for Linux, which brings that browser
 with it, has 82 MB. Files go to your folder Downloads.
 
 ```bash
@@ -305,8 +305,8 @@ On a Mac mini (M-series, 16 GB), 2027-01-01, with 100,000 log documents:
 
 | | |
 |---|---|
-| The program | 4.5 MB on macOS and on Linux |
-| The Docker image | 7.7 MB |
+| The program | 5.4 MB on macOS and on Linux |
+| The Docker image | 9.1 MB |
 | From start to the first page | 13 ms (the very first start 0.4 s) |
 | Memory in a container, nobody there | 1 MB |
 | Memory in a container, 20 people searching and opening dashboards without a pause | at most 7.4 MB with Elasticsearch 9.5.7 and with Ryntar 1.5.2 |
@@ -323,7 +323,7 @@ pause (the fields, the chart, the newest 500 documents, the top values of a fiel
 | Memory, nobody there | 1 MB | 1.3 GB |
 | Memory, 20 people | 5 MB | 1.4 GB |
 | Opening a search, median | 183 and 199 ms | 354 and 374 ms |
-| Image, as `docker images` shows it | 7.7 MB | 2.5 GB |
+| Image, as `docker images` shows it | 9.1 MB | 2.5 GB |
 
 Kibana had a limit of 2 GB and its default settings, without sign-in. It does far more than Ryvista, and this is the price of it;
 with less memory allowed it may use less. Other programs were running on the machine, so look at the ratio more than at
