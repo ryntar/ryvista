@@ -109,6 +109,14 @@ async fn only_reading_requests_reach_the_database() {
             json!({"scope": scope, "interval_ms": 100, "time_zone": "UTC"}),
         ),
         ("values", json!({"scope": scope, "field": "host"})),
+        (
+            "chart",
+            json!({"scope": scope, "metric": {"op": "avg", "field": "ms"}, "split": {"field": "host", "size": 5}}),
+        ),
+        (
+            "console",
+            json!({"method": "POST", "path": "/logs/_count", "body": {"query": {"match_all": {}}}}),
+        ),
         ("ids", scope.clone()),
         ("docs", json!({"index": "logs-*", "docs": [{"index": "a", "id": "1"}]})),
         ("close", json!({"pit": "x"})),
@@ -118,17 +126,39 @@ async fn only_reading_requests_reach_the_database() {
     }
     c.get(format!("{api}/indices")).send().await.unwrap();
     c.get(format!("{api}/info")).send().await.unwrap();
+    for part in ["health", "indices", "nodes", "settings"] {
+        c.get(format!("{api}/overview/{part}")).send().await.unwrap();
+    }
+    for (method, path) in [
+        ("DELETE", "logs"),
+        ("POST", "_bulk"),
+        ("GET", "logs/_flush"),
+        ("GET", "a/../_flush"),
+    ] {
+        let (status, _) = ask(
+            &c,
+            &format!("{api}/console"),
+            "",
+            json!({"method": method, "path": path}),
+        )
+        .await;
+        assert_eq!(status, 400, "{method} {path}");
+    }
     let mut asked: Vec<String> = db.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
     asked.sort();
     asked.dedup();
     let reading = [
         "DELETE /_pit",
         "GET /",
+        "GET /_cat/indices",
+        "GET /_cat/nodes",
+        "GET /_cluster/health",
         "GET /_resolve/index/*",
         "GET /logs-*/_field_caps",
         "POST /_search",
         "POST /logs-*/_pit",
         "POST /logs-*/_search",
+        "POST /logs/_count",
     ];
     assert_eq!(asked, reading);
     // and there is no other way in
@@ -147,6 +177,23 @@ async fn only_reading_requests_reach_the_database() {
             .unwrap();
         assert!(r.status().is_client_error(), "{path}");
     }
+}
+
+#[tokio::test]
+async fn the_console_shows_errors_and_can_be_left_out() {
+    let db = Database::default();
+    let (url, c) = start(&db, &[]).await.unwrap();
+    let send = |url: String| {
+        let r = c.post(format!("{url}/api/db/db/console")).header("x-ryvista", "1");
+        r.json(&json!({"method": "GET", "path": "moved/_field_caps"})).send()
+    };
+    let r = send(url).await.unwrap();
+    assert_eq!(
+        (r.status().as_u16(), r.headers()["x-status"].to_str().unwrap()),
+        (200, "302")
+    );
+    let (url, _) = start(&db, &["--no-console"]).await.unwrap();
+    assert_eq!(send(url).await.unwrap().status(), 403);
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! Ryvista: a light view into Elasticsearch and Ryntar.
 pub mod config;
+pub mod console;
 pub mod db;
 pub mod query;
 pub mod server;
@@ -34,6 +35,8 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         hosts,
         secure,
         open: local || c.open_to_all,
+        console: c.console,
+        links: c.links.clone(),
         sessions: Default::default(),
     })
 }

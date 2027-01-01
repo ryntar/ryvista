@@ -17,8 +17,10 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
+    config::Link,
+    console,
     db::{self, Db, Error},
-    query::{self, Docs, Histogram, Scope, Search, Values},
+    query::{self, Chart, Docs, Histogram, Scope, Search, Values},
 };
 
 const COOKIE: &str = "ryvista";
@@ -36,6 +38,9 @@ pub struct App {
     pub secure: bool,
     /// Databases that need no password may be served: to this computer only, or because the owner said so.
     pub open: bool,
+    /// People may write requests themselves.
+    pub console: bool,
+    pub links: Vec<Link>,
     pub sessions: Sessions,
 }
 
@@ -111,6 +116,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/db/{db}/search", post(search))
         .route("/db/{db}/histogram", post(histogram))
         .route("/db/{db}/values", post(values))
+        .route("/db/{db}/chart", post(chart))
+        .route("/db/{db}/console", post(ask))
+        .route("/db/{db}/overview/{part}", get(overview))
         .route("/db/{db}/ids", post(ids))
         .route("/db/{db}/docs", post(docs))
         .route("/db/{db}/close", post(close))
@@ -254,7 +262,10 @@ impl App {
 
 async fn state(State(app): Shared) -> Json<Value> {
     let names: Vec<&str> = app.databases.iter().map(|d| d.name.as_str()).collect();
-    Json(json!({"version": env!("CARGO_PKG_VERSION"), "databases": names, "rows": query::ROWS, "ids": query::IDS}))
+    Json(
+        json!({"version": env!("CARGO_PKG_VERSION"), "databases": names, "rows": query::ROWS, "ids": query::IDS,
+                "console": app.console, "links": app.links}),
+    )
 }
 
 /// Whether the database answers, whether one has to sign in, and what it is.
@@ -407,6 +418,41 @@ async fn values(State(app): Shared, Path(name): Path<String>, headers: HeaderMap
     let path = counts(&r.scope)?;
     let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body())).await
+}
+
+async fn chart(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Chart>) -> Answer {
+    let path = counts(&r.scope)?;
+    let (db, auth) = app.with(&name, &headers)?;
+    db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
+}
+
+/// The health of the database, its indices or its nodes.
+async fn overview(State(app): Shared, Path((name, part)): Path<(String, String)>, headers: HeaderMap) -> Answer {
+    let (db, auth) = app.with(&name, &headers)?;
+    let path = match part.as_str() {
+        "health" => "/_cluster/health",
+        "indices" => "/_cat/indices?format=json&bytes=b&h=index,health,status,pri,rep,docs.count,store.size",
+        "nodes" => "/_cat/nodes?format=json&h=name,version,heap.percent,disk.used_percent,cpu,uptime",
+        _ => return Err(Error::new(StatusCode::NOT_FOUND, "There is nothing here")),
+    };
+    db.pass(auth.as_ref(), Method::GET, path, None).await
+}
+
+#[derive(Deserialize)]
+struct Ask {
+    method: String,
+    path: String,
+    body: Option<Value>,
+}
+
+/// A request people wrote themselves. What the database answers is shown as it is, also when it is an error.
+async fn ask(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Ask>) -> Answer {
+    if !app.console {
+        return Err(Error::new(StatusCode::FORBIDDEN, "The console is switched off here"));
+    }
+    let (method, path) = console::check(&r.method, &r.path, r.body.as_ref())?;
+    let (db, auth) = app.with(&name, &headers)?;
+    db.show(auth.as_ref(), method, &path, r.body).await
 }
 
 fn counts(scope: &Scope) -> Result<String, String> {

@@ -3,7 +3,7 @@ use std::{fs, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -121,7 +121,7 @@ impl Db {
         })
     }
 
-    async fn send(
+    async fn request(
         &self,
         auth: Option<&HeaderValue>,
         method: Method,
@@ -151,6 +151,17 @@ impl Db {
                 format!("{} does not answer: {text}", self.name),
             )
         })?;
+        Ok((answer, turn))
+    }
+
+    async fn send(
+        &self,
+        auth: Option<&HeaderValue>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(reqwest::Response, OwnedSemaphorePermit), Error> {
+        let (answer, turn) = self.request(auth, method, path, body).await?;
         let status = answer.status();
         if status.is_success() {
             return Ok((answer, turn));
@@ -199,6 +210,29 @@ impl Db {
         let (answer, turn) = self.send(auth, method, path, body).await?;
         let body = Body::from_stream(bounded(answer.bytes_stream(), turn));
         Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+    }
+
+    /// Like `pass`, and errors of the database are passed on too. The status of its answer is in `x-status`.
+    pub async fn show(
+        &self,
+        auth: Option<&HeaderValue>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Response, Error> {
+        let (answer, turn) = self.request(auth, method, path, body).await?;
+        let status = answer.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(Error::new(status, "Sign in to this database"));
+        }
+        let head = [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (HeaderName::from_static("x-status"), status.as_u16().into()),
+        ];
+        Ok((head, Body::from_stream(bounded(answer.bytes_stream(), turn))).into_response())
     }
 }
 

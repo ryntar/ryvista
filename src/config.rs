@@ -1,7 +1,7 @@
 //! What the program is told: flags and the config file.
 use std::{collections::HashSet, fs, net::SocketAddr, path::PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const USAGE: &str = "\
 ryvista: a light view into Elasticsearch and Ryntar
@@ -17,6 +17,7 @@ Options:
   --url URL           the address people open when there is a proxy in front
   --ca-cert FILE      trust this certificate authority (PEM) for the databases given here
   --open-to-all       serve databases that need no password to everyone who reaches the address
+  --no-console        leave out the page where people write requests themselves
   --no-browser        do not open the browser
   -h, --help          show this
   -V, --version       show the version";
@@ -30,6 +31,19 @@ struct File {
     open_to_all: bool,
     #[serde(default)]
     database: Vec<Database>,
+    #[serde(default)]
+    no_console: bool,
+    #[serde(default)]
+    link: Vec<Link>,
+}
+
+/// A search or a dashboard everyone finds on the first page.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub name: String,
+    /// What stands in the address of the page, from the # on.
+    pub view: String,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -51,6 +65,8 @@ pub struct Config {
     pub open_to_all: bool,
     pub browser: bool,
     pub databases: Vec<Database>,
+    pub console: bool,
+    pub links: Vec<Link>,
 }
 
 pub enum Args {
@@ -61,7 +77,7 @@ pub enum Args {
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = args.into_iter();
     let (mut file, mut listen, mut url, mut ca) = (File::default(), None, None, None);
-    let (mut open_to_all, mut browser, mut given) = (false, true, Vec::new());
+    let (mut open_to_all, mut browser, mut console, mut given) = (false, true, true, Vec::new());
     while let Some(arg) = args.next() {
         let (flag, mut inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
@@ -85,6 +101,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--url" => url = Some(value()?),
             "--ca-cert" => ca = Some(PathBuf::from(value()?)),
             "--open-to-all" => open_to_all = true,
+            "--no-console" => console = false,
             "--no-browser" => browser = false,
             f if f.starts_with('-') => return Err(format!("unknown option {f}, see --help")),
             _ => given.push(arg),
@@ -138,7 +155,21 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             ));
         }
     }
+    for l in &mut file.link {
+        // (the whole address may be copied from the browser)
+        match l.view.split_once('#') {
+            Some((_, view)) if !l.name.trim().is_empty() => l.view = format!("#{view}"),
+            _ => {
+                return Err(format!(
+                    "link {:?}: it needs a name, and the address of a view with its # part",
+                    l.name
+                ));
+            }
+        }
+    }
     Ok(Args::Run(Config {
+        console: console && !file.no_console,
+        links: file.link,
         listen,
         url,
         open_to_all: open_to_all || file.open_to_all,
@@ -172,6 +203,26 @@ fn check(d: &mut Database) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_of_the_config_file() {
+        let file = |text: &str| {
+            let path = std::env::temp_dir().join(format!("ryvista-{}.toml", std::process::id()));
+            fs::write(&path, text).unwrap();
+            let r = parse(["--config".to_string(), path.display().to_string()]);
+            fs::remove_file(path).unwrap();
+            match r {
+                Ok(Args::Run(c)) => Ok(c),
+                Ok(_) => unreachable!(),
+                Err(e) => Err(e),
+            }
+        };
+        let c = file("no_console = true\n[[link]]\nname = 'Errors'\nview = 'https://a.b/#db=x&q=y#z'").unwrap();
+        assert!(!c.console);
+        assert_eq!(c.links[0].view, "#db=x&q=y#z");
+        assert!(file("[[link]]\nname = 'a'\nview = 'javascript:alert(1)'").is_err());
+        assert!(file("[[link]]\nname = ' '\nview = '#a'").is_err());
+    }
 
     fn run(args: &[&str]) -> Result<Config, String> {
         match parse(args.iter().map(|s| s.to_string()))? {

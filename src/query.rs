@@ -9,7 +9,7 @@ pub const ROWS: usize = 500;
 pub const IDS: usize = 10_000;
 const BARS: i64 = 1_000;
 /// How long the database may work on one search.
-const TIMEOUT: &str = "20s";
+pub const TIMEOUT: &str = "20s";
 pub const KEEP: &str = "2m";
 
 /// What is being looked at: the same for the table, the chart and the values of a field.
@@ -161,6 +161,29 @@ impl Scope {
     }
 }
 
+impl Scope {
+    fn bars(&self, interval_ms: i64, time_zone: &str) -> Result<Value, String> {
+        let Some(Time {
+            field,
+            from,
+            to: Some(to),
+            ..
+        }) = &self.time
+        else {
+            return Err("A chart needs a time field and a range".into());
+        };
+        if interval_ms < 1 || to <= from || to.saturating_sub(*from) / interval_ms > BARS {
+            return Err("This range has too many bars".into());
+        }
+        Ok(json!({
+            "field": field,
+            "fixed_interval": format!("{interval_ms}ms"),
+            "time_zone": time_zone,
+            "min_doc_count": 1,
+        }))
+    }
+}
+
 fn one(key: &str, value: Value) -> Value {
     Value::Object(Map::from_iter([(key.to_string(), value)]))
 }
@@ -190,29 +213,13 @@ impl Search {
 
 impl Histogram {
     pub fn body(&self) -> Result<Value, String> {
-        let Some(Time {
-            field,
-            from,
-            to: Some(to),
-            ..
-        }) = &self.scope.time
-        else {
-            return Err("A chart needs a time field and a range".into());
-        };
-        if self.interval_ms < 1 || to <= from || to.saturating_sub(*from) / self.interval_ms > BARS {
-            return Err("This range has too many bars".into());
-        }
+        let bars = self.scope.bars(self.interval_ms, &self.time_zone)?;
         Ok(json!({
             "size": 0,
             "query": self.scope.query(),
             "track_total_hits": true,
             "timeout": TIMEOUT,
-            "aggs": {"time": {"date_histogram": {
-                "field": field,
-                "fixed_interval": format!("{}ms", self.interval_ms),
-                "time_zone": self.time_zone,
-                "min_doc_count": 1,
-            }}},
+            "aggs": {"time": {"date_histogram": bars}},
         }))
     }
 }
@@ -226,6 +233,89 @@ impl Values {
             "timeout": TIMEOUT,
             "aggs": {"values": {"terms": {"field": self.field, "size": 10}}, "with": {"filter": {"exists": {"field": self.field}}}},
         })
+    }
+}
+
+/// One panel of a dashboard: a number, over time or for the most frequent values of a field, or both.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chart {
+    pub scope: Scope,
+    metric: Metric,
+    over: Option<Over>,
+    split: Option<Split>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Metric {
+    Count {},
+    Avg { field: String },
+    Sum { field: String },
+    Min { field: String },
+    Max { field: String },
+    Unique { field: String },
+    Percentile { field: String, percent: f64 },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Over {
+    interval_ms: i64,
+    time_zone: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Split {
+    field: String,
+    size: usize,
+}
+
+impl Chart {
+    /// The numbers are `m` (absent when documents are counted), within `split` and `time`.
+    pub fn body(&self) -> Result<Value, String> {
+        let simple = |op: &str, field: &str| Some((one(op, json!({"field": field})), "m".to_string()));
+        let metric = match &self.metric {
+            Metric::Count {} => None,
+            Metric::Avg { field } => simple("avg", field),
+            Metric::Sum { field } => simple("sum", field),
+            Metric::Min { field } => simple("min", field),
+            Metric::Max { field } => simple("max", field),
+            Metric::Unique { field } => simple("cardinality", field),
+            Metric::Percentile { field, percent } => {
+                if !(0.0..=100.0).contains(percent) {
+                    return Err("A percentile is between 0 and 100".into());
+                }
+                let agg = json!({"percentiles": {"field": field, "percents": [percent], "keyed": false}});
+                Some((agg, format!("m[{percent:?}]")))
+            }
+        };
+        let mut aggs = Map::new();
+        if let Some((agg, _)) = &metric {
+            aggs.insert("m".into(), agg.clone());
+        }
+        if let Some(over) = &self.over {
+            let bars = self.scope.bars(over.interval_ms, &over.time_zone)?;
+            aggs = Map::from_iter([("time".into(), json!({"date_histogram": bars, "aggs": aggs}))]);
+            // (the values are put in order by the number of the whole time)
+            if let (Some((agg, _)), Some(_)) = (&metric, &self.split) {
+                aggs.insert("m".into(), agg.clone());
+            }
+        }
+        if let Some(split) = &self.split {
+            let order = metric.as_ref().map_or("_count", |(_, by)| by);
+            let order = json!([one(order, "desc".into()), {"_key": "asc"}]);
+            let terms = json!({"field": split.field, "size": split.size.clamp(1, 50), "order": order});
+            aggs = Map::from_iter([("split".into(), json!({"terms": terms, "aggs": aggs}))]);
+        }
+        let mut body = json!({
+            "size": 0, "query": self.scope.query(), "track_total_hits": true, "timeout": TIMEOUT,
+        });
+        if !aggs.is_empty() {
+            body["aggs"] = aggs.into();
+        }
+        Ok(body)
     }
 }
 
@@ -269,6 +359,31 @@ impl Docs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panels() {
+        let body = |v: Value| serde_json::from_value::<Chart>(v).map_err(|e| e.to_string())?.body();
+        let scope = json!({"index": "a", "time": {"field": "t", "from": 0, "to": 10_000}});
+        let b = body(json!({"scope": scope, "metric": {"op": "count"}})).unwrap();
+        assert!(b["aggs"].is_null() && b["size"] == 0);
+        let b = body(json!({"scope": scope, "metric": {"op": "percentile", "field": "ms", "percent": 95},
+                            "over": {"interval_ms": 1000, "time_zone": "UTC"}, "split": {"field": "host", "size": 1000}}))
+        .unwrap();
+        let split = &b["aggs"]["split"];
+        assert_eq!(split["terms"]["size"], 50);
+        assert_eq!(split["terms"]["order"][0], json!({"m[95.0]": "desc"}));
+        assert!(split["aggs"]["m"].is_object() && split["aggs"]["time"]["aggs"]["m"].is_object());
+        for bad in [
+            json!({"op": "script"}),
+            json!({"op": "avg"}),
+            json!({"op": "count", "field": "a"}),
+            json!({"op": "percentile", "field": "a", "percent": 101}),
+        ] {
+            assert!(body(json!({"scope": scope, "metric": bad})).is_err(), "{bad}");
+        }
+        let many = json!({"scope": scope, "metric": {"op": "count"}, "over": {"interval_ms": 1, "time_zone": "UTC"}});
+        assert!(body(many).is_err());
+    }
 
     fn scope(v: Value) -> Scope {
         serde_json::from_value(v).unwrap()
