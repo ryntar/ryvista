@@ -26,8 +26,12 @@ not allow them under Apache 2.0.
 Maps, machine learning, security analytics, APM, alerts, reports, user management, index management, Lens-like chart
 building, plugins. Whoever needs them should run Kibana, which also works with Ryntar.
 
+Next, right after the first release: **a desktop window** with Tauri for macOS, Windows and Linux. It shows the same page
+and uses the same server code, and adds an icon, a list of saved databases and installers. The version for the browser
+stays: a team serves it from one place, and links to what was found work there.
+
 Later, if people use the first version, in this order: simple dashboards (line, bar, number, table), a query console,
-questions in plain words with the user's own AI key, Redis keys of Ryntar, a desktop window with Tauri.
+questions in plain words with the user's own AI key, Redis keys of Ryntar.
 
 ## Screens
 
