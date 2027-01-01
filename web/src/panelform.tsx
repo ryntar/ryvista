@@ -49,7 +49,7 @@ export function PanelForm(p: Props) {
           </>}
           {(kind === 'top' || kind === 'table') && <label>How many of them <select value={panel.rows} onChange={e => set({ rows: Number(e.currentTarget.value) as Panel['rows'] })}>{[5, 10, 25, 50].map(n => <option key={n} value={n}>{n}</option>)}</select></label>}
           {time && (kind === 'number' || (overTime(panel) && !(split && panel.by))) && <label>Compare with <select value={panel.before} onChange={e => set({ before: e.currentTarget.value as Panel['before'] })}>{BEFORE.map(([b, name]) => <option key={b} value={b}>{name}</option>)}</select></label>}
-          <label>Only documents with <input type="text" spellcheck={false} placeholder="all, or for example level:error" value={panel.query} onInput={e => set({ query: e.currentTarget.value.trim() })} /></label>
+          <label>Only documents with <input type="text" spellcheck={false} placeholder="all, or for example level:error" value={panel.query} onInput={e => set({ query: e.currentTarget.value })} /></label>
           <div class="labelled"><span>of the index</span>
             <Popover title="Index of this panel" label={<span class="name">{panel.index || `${p.index}, as the dashboard`}</span>}>
               {close => <IndexList db={p.db} index={index} onIndex={i => { setPanel(old => ({ ...old, index: i === p.index ? '' : i })); close() }} />}

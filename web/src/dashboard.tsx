@@ -11,7 +11,7 @@ import { SeriesChart, type Series } from './series.tsx'
 import { Heat, Pie, Rows, textOf, timeColumns } from './shapes.tsx'
 import { Text } from './text.tsx'
 import { timeField } from './fields.ts'
-import { bounds, fill, moment, step } from './time.ts'
+import { bounds, endOf, fill, moment, nearest, step } from './time.ts'
 import { encodeView, withFilter, type Filter, type View } from './view.ts'
 
 const EVERY = 10_000
@@ -216,7 +216,7 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
       const at = new Map(parts[i]!.points.map(x => [x.key, numberOf(x, count)]))
       return { name: textOf(b), onPick: () => onBy(b), cells: panel.and ? (b.and?.buckets ?? []).map(c => (c.doc_count ? numberOf(c, count) : stacks(panel) ? 0 : null)) : times.map(t => at.get(t) ?? (stacks(panel) ? 0 : null)) }
     })
-    const columns = panel.and ? got.columns.map(c => ({ name: textOf(c), title: textOf(c), onPick: () => pick(panel.and)(c) })) : timeColumns(times, got.step, t => range(t, t + got.step))
+    const columns = panel.and ? got.columns.map(c => ({ name: textOf(c), title: textOf(c), onPick: () => pick(panel.and)(c) })) : timeColumns(times, got.step, (t, i) => range(t, endOf(times, i, got.step)))
     return <Heat name={panel.and ? panel.and : (time?.name ?? '')} rows={rows} columns={columns} numbers={!!panel.and} text={text} />
   }
 
@@ -239,7 +239,7 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
   })
   if (got.earlier) {
     // (its bars may begin at other moments: each goes to the nearest of ours)
-    const points = new Map(old.map(b => [Math.round((b.key + got.ago - times[0]!) / got.step), numberOf(b, count)]))
+    const points = new Map(old.map(b => [nearest(times, b.key + got.ago, got.step), numberOf(b, count)]))
     series.push({ name: before[0]!.toUpperCase() + before.slice(1), colour: -1, values: times.map((_, i) => points.get(i) ?? (stacks(panel) ? 0 : null)) })
   }
   const rest = split && a?.split?.sum_other_doc_count

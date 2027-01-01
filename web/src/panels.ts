@@ -96,7 +96,7 @@ export function tidy(p: Panel): Panel {
   const by = p.kind === 'number' || (p.kind === 'bars' && !stacks(p)) ? '' : p.by
   const table = p.kind === 'table'
   return {
-    ...p, op, field, by, text: '',
+    ...p, op, field, by, text: '', query: p.query.trim(),
     and: (table || p.kind === 'heat') && p.and !== by ? p.and : '',
     more: table ? p.more.filter(m => m.op === 'count' || m.field) : [],
     rows: table || p.kind === 'top' ? p.rows : EMPTY.rows,

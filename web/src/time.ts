@@ -54,14 +54,46 @@ export function stepName(ms: number): string {
   return n === 1 ? name.trim() : `${n}${name}s`
 }
 
-/** Every bar from `from` to `to`, also those without documents. `first` is the start of any bar the database gave. */
-export function fill(counts: Map<number, number>, from: number, to: number, ms: number): { at: number; n: number }[] {
-  const any = counts.keys().next().value ?? Math.floor(from / ms) * ms
-  let at = any - Math.ceil((any - from) / ms) * ms
-  const out: { at: number; n: number }[] = []
-  for (; at < to && out.length < 2000; at += ms) out.push({ at, n: counts.get(at) ?? 0 })
+/** How far the clocks of the reader are behind UTC at a moment: this changes with summer time. */
+const behind = (at: number) => new Date(at).getTimezoneOffset() * MINUTE
+
+/** When the clocks show this time (given as if it were UTC): the first of two moments, and the next one where they jump over it. */
+function shown(local: number): number {
+  const [before, after] = [local + behind(local - DAY), local + behind(local + DAY)]
+  for (const at of [Math.min(before, after), Math.max(before, after)]) if (at - behind(at) === local) return at
+  let at = after
+  while (at < before && at - behind(at) < local) at += MINUTE
+  return at
+}
+
+/** Where the bars begin, in the time of the reader as the database counts them: a day is from midnight to midnight, also when it has 23 hours. */
+function grid(from: number, to: number, ms: number): number[] {
+  const out: number[] = []
+  const first = Math.floor((from - behind(from)) / ms) * ms
+  // (clocks are changed by whole or half hours: shorter bars go on as they are)
+  if ((HOUR / 2) % ms === 0) for (let at = first + behind(from); at < to && out.length < BARS; at += ms) out.push(at)
+  else for (let local = first; shown(local) < to && out.length < BARS; local += ms) out.push(shown(local))
   return out
 }
+
+const BARS = 2000
+
+/** Every bar from `from` to `to`, also those without documents. None that the database gave is ever left out, whatever this page thinks of the clocks. */
+export function fill(counts: Map<number, number>, from: number, to: number, ms: number): { at: number; n: number }[] {
+  const given = [...counts.keys()].sort((a, b) => a - b)
+  let i = 0
+  const empty = grid(from, to, ms).filter(at => {
+    while (i < given.length && given[i]! <= at - ms / 2) i++
+    return !(i < given.length && given[i]! < at + ms / 2)
+  })
+  return [...given, ...empty].sort((a, b) => a - b).map(at => ({ at, n: counts.get(at) ?? 0 }))
+}
+
+/** The end of a bar: where the next one begins, which is not always `ms` later. */
+export const endOf = (times: number[], i: number, ms: number) => times[i + 1] ?? times[i]! + ms
+
+/** The bar a moment of another time belongs to. */
+export const nearest = (times: number[], at: number, ms: number) => times.findLastIndex(t => t <= at + ms / 2)
 
 const two = (n: number) => String(n).padStart(2, '0')
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']

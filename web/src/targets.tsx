@@ -23,12 +23,14 @@ export function TargetForm({ old, onDone, onClose }: { old?: Target; onDone: () 
     setBusy(false)
   }
   const text = (label: string, key: string, more: object = {}) => (
-    <label>{label} <input type="text" spellcheck={false} autocapitalize="off" autocomplete="off" value={(t as unknown as Record<string, string>)[key]} onInput={e => set({ [key]: e.currentTarget.value.trim() })} {...more} /></label>
+    <label>{label} <input type="text" spellcheck={false} autocapitalize="off" autocomplete="off" value={(t as unknown as Record<string, string>)[key]} onInput={e => set({ [key]: e.currentTarget.value })} {...more} /></label>
   )
+  // (spaces at the ends come with copying. In a password they may be meant)
+  const done = () => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, typeof v === 'string' && k !== 'password' ? v.trim() : v])) as Target
   const secret = old && old.kind === t.kind ? 'kept, write a new one to change it' : ''
   return (
     <dialog ref={dialog} onClose={onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
-      <form class="panel-form" onSubmit={e => { e.preventDefault(); void run(() => api.putTarget(old?.name, t), onDone) }}>
+      <form class="panel-form" onSubmit={e => { e.preventDefault(); void run(() => api.putTarget(old?.name, done()), onDone) }}>
         <h1>{old ? `Change ${old.name}` : 'Where messages go'}</h1>
         {!old && <label>Send to <select value={t.kind} onChange={e => { setT(NEW[e.currentTarget.value as Target['kind']]); setNote(null) }}><option value="telegram">Telegram</option><option value="mail">Mail</option><option value="web">A web address (Slack, Discord, Mattermost, your own)</option></select></label>}
         {t.kind === 'telegram' && <>
@@ -54,7 +56,7 @@ export function TargetForm({ old, onDone, onClose }: { old?: Target; onDone: () 
         {note && <p class={note.bad ? 'error' : 'soft'} role="status">{note.text}</p>}
         <div class="row">
           <button class="primary" disabled={busy}>{old ? 'Save' : 'Add'}</button>
-          <button type="button" class="second" disabled={busy} onClick={() => run(() => api.tryTarget(old?.name, t), () => setNote({ text: 'Sent. Has it arrived?', bad: false }))}>{busy ? 'Sending…' : 'Send a test'}</button><span class="space" />
+          <button type="button" class="second" disabled={busy} onClick={() => run(() => api.tryTarget(old?.name, done()), () => setNote({ text: 'Sent. Has it arrived?', bad: false }))}>{busy ? 'Sending…' : 'Send a test'}</button><span class="space" />
           {old && <button type="button" class="link danger" onClick={() => run(() => api.removeTarget(old.name), onDone)}>Remove</button>}
           <button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button>
         </div>

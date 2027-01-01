@@ -1,6 +1,7 @@
 import { edges, fine, fit, project, tile, unproject } from './geo.ts'
 import { world } from '../world.ts'
 import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { cell } from './csv.ts'
 import { flatten, readFields, timeField, usualColumns, show, valuesOf, type Field, wholeOf } from './fields.ts'
@@ -11,7 +12,7 @@ import { decodeComputed, encodeComputed, used, withComputed } from './computed.t
 import { changed, colours, decodePanel, EMPTY, encodePanel, missing, short, ticks, tidy, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
 import { fieldsLike, quoted, wantedAt } from './suggest.ts'
-import { bounds, decodeRange, encodeRange, fill, step, stepName } from './time.ts'
+import { bounds, decodeRange, encodeRange, endOf, fill, nearest, step, stepName } from './time.ts'
 import { decodeView, encodeView, START, withFilter, type View } from './view.ts'
 
 test('a link gives the same view', () => {
@@ -51,10 +52,48 @@ test('bars are never too many and have round widths', () => {
   assert.equal(stepName(3_600_000), 'hour')
 })
 
+const inZone = (zone: string, f: () => void) => { const old = process.env.TZ; process.env.TZ = zone; try { f() } finally { if (old === undefined) delete process.env.TZ; else process.env.TZ = old } }
+
 test('empty bars are filled in on the grid of the database', () => {
   const bars = fill(new Map([[1030, 2], [1050, 1]]), 1012, 1065, 10)
   assert.deepEqual(bars.map(b => b.at), [1020, 1030, 1040, 1050, 1060].map(x => x - 10).concat(1060))
   assert.equal(bars.reduce((s, b) => s + b.n, 0), 3)
+})
+
+test('bars go on when the clocks are changed', () => {
+  const at = (text: string) => Date.parse(text)
+  const hour = 3_600_000
+  inZone('Europe/Berlin', () => {
+    // (what Elasticsearch gives for 6 hours over 25 October 2026, when the day has 25)
+    const given = new Map([[at('2026-10-24T22:00Z'), 1], [at('2026-10-25T05:00Z'), 2], [at('2026-10-28T11:00Z'), 3]])
+    const bars = fill(given, at('2026-10-24T00:00Z'), at('2026-10-29T00:00Z'), 6 * hour)
+    assert.equal(bars.reduce((s, b) => s + b.n, 0), 6)
+    assert.ok(bars.every(b => new Date(b.at).getHours() % 6 === 0), bars.map(b => new Date(b.at).toString()).join())
+    const times = bars.map(b => b.at)
+    const night = times.indexOf(at('2026-10-24T22:00Z'))
+    assert.equal(endOf(times, night, 6 * hour) - times[night]!, 7 * hour)
+    assert.equal(nearest(times, at('2026-10-25T04:30Z'), 6 * hour), night + 1)
+    assert.equal(fill(new Map(), at('2026-03-27T23:00Z'), at('2026-03-30T22:00Z'), 24 * hour).length, 3)
+    assert.equal(fill(new Map(), at('2026-10-24T22:00Z'), at('2026-10-25T23:00Z'), hour / 2).length, 50)
+  })
+  // whatever the database counts by, nothing of it is lost
+  for (const zone of ['UTC', 'Australia/Lord_Howe', 'Asia/Kathmandu', 'Pacific/Apia']) inZone(zone, () => {
+    for (const ms of [1000, 60_000, hour, 2 * hour, 24 * hour, 7 * 24 * hour]) {
+      const from = at('2026-04-01T00:10Z')
+      const given = new Map([0, 3, 7, 30].map(i => [from + i * ms + 1234 * i, 1]))
+      const bars = fill(given, from, from + 40 * ms, ms)
+      assert.equal(bars.reduce((s, b) => s + b.n, 0), 4, `${zone} ${ms}`)
+      assert.ok(bars.length >= 36 && bars.length <= 45 && bars.every((b, i) => !i || b.at > bars[i - 1]!.at), `${zone} ${ms} ${bars.length}`)
+    }
+  })
+})
+
+test('what is written into a panel stays as it is typed', () => {
+  const p = { ...EMPTY, kind: 'top', query: ' level: error and n > 3 ' } as Panel
+  assert.equal(tidy(p).query, 'level: error and n > 3')
+  const here = new URL('.', import.meta.url)
+  const inputs = readdirSync(here).filter(f => f.endsWith('.tsx')).map(f => readFileSync(new URL(f, here), 'utf8')).join()
+  assert.ok(!/onInput=\{[^}]*\.trim\(\)/.test(inputs), 'an input that takes the space away while someone types')
 })
 
 const caps = { fields: {

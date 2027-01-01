@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { moment, stepName, tick } from './time.ts'
+import { endOf, moment, stepName, tick } from './time.ts'
 
 type Bar = { at: number; n: number }
 const HEIGHT = 96
@@ -20,8 +20,7 @@ export function Chart(p: { bars: Bar[]; step: number; from: number; to: number; 
   }, [asTable])
 
   const { bars, step } = p
-  const start = bars[0]?.at ?? p.from
-  const span = Math.max(1, bars.length * step)
+  const times = bars.map(b => b.at)
   const most = Math.max(1, ...bars.map(b => b.n))
   const slot = width / Math.max(1, bars.length)
   const wide = Math.max(1, Math.min(24, slot - 2))
@@ -33,11 +32,11 @@ export function Chart(p: { bars: Bar[]; step: number; from: number; to: number; 
   }
   const choose = (a: number, b: number) => {
     const [i, j] = a < b ? [a, b] : [b, a]
-    p.onRange(Math.max(p.from, start + i * step), Math.min(p.to, start + (j + 1) * step))
+    p.onRange(Math.max(p.from, times[i]!), Math.min(p.to, endOf(times, j, step)))
   }
   const every = Math.max(1, Math.ceil(84 / Math.max(slot, 0.01)))
   const shown = over === null ? null : bars[over]
-  const label = (b: Bar) => `${moment(b.at, step)} – ${moment(b.at + step, step)}`
+  const label = (i: number) => `${moment(times[i]!, step)} – ${moment(endOf(times, i, step), step)}`
 
   return (
     <figure class={`chart ${p.loading ? 'loading' : ''}`}>
@@ -48,7 +47,7 @@ export function Chart(p: { bars: Bar[]; step: number; from: number; to: number; 
       {asTable ? (
         <div class="bars-table"><table>
           <thead><tr><th>Time</th><th class="num">Documents</th></tr></thead>
-          <tbody>{bars.map(b => <tr key={b.at}><td>{label(b)}</td><td class="num">{number.format(b.n)}</td></tr>)}</tbody>
+          <tbody>{bars.map((b, i) => <tr key={b.at}><td>{label(i)}</td><td class="num">{number.format(b.n)}</td></tr>)}</tbody>
         </table></div>
       ) : (
         <div
@@ -67,9 +66,9 @@ export function Chart(p: { bars: Bar[]; step: number; from: number; to: number; 
             {bars.map((b, i) => i % every === 0 && i * slot + 40 < width && <text key={b.at} x={i * slot} y={HEIGHT + 14}>{tick(b.at, step)}</text>)}
           </svg>
           <span class="most">{number.format(most)}</span>
-          {shown && (
-            <div class="tip" style={{ left: `${Math.max(90, Math.min(width - 90, ((shown.at - start + step / 2) / span) * width))}px` }}>
-              <b>{number.format(shown.n)}</b> {shown.n === 1 ? 'document' : 'documents'}<br />{label(shown)}
+          {shown && over !== null && (
+            <div class="tip" style={{ left: `${Math.max(90, Math.min(width - 90, (over + 0.5) * slot))}px` }}>
+              <b>{number.format(shown.n)}</b> {shown.n === 1 ? 'document' : 'documents'}<br />{label(over)}
             </div>
           )}
         </div>

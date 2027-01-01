@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { short, ticks } from './panels.ts'
-import { moment, tick } from './time.ts'
+import { endOf, moment, tick } from './time.ts'
 
 /** `null`: there was nothing to measure at that time. The colour -1: the time that is compared with, always a line. */
 export type Series = { name: string; colour: number; values: (number | null)[] }
@@ -45,7 +45,7 @@ export function SeriesChart({ times, step, series, stacked, onRange }: Props) {
       ref={box} class="series"
       onPointerDown={e => { if (e.button === 0 && times.length) { box.current!.setPointerCapture(e.pointerId); setDrag([index(e), index(e)]) } }}
       onPointerMove={e => { if (!times.length) return; const i = index(e); setOver(i); if (drag) setDrag([drag[0], i]) }}
-      onPointerUp={() => { if (!drag) return; setDrag(null); const [a, b] = [Math.min(...drag), Math.max(...drag)]; if (b > a || stacked) onRange(times[a]!, times[b]! + step) }}
+      onPointerUp={() => { if (!drag) return; setDrag(null); const [a, b] = [Math.min(...drag), Math.max(...drag)]; if (b > a || stacked) onRange(times[a]!, endOf(times, b, step)) }}
       onPointerCancel={() => setDrag(null)} onPointerLeave={() => setOver(null)}
     >
       <svg width={width} height={HEIGHT + BELOW} role="img" aria-label={`${series.map(s => s.name).join(', ')} over time`}>
@@ -65,7 +65,7 @@ export function SeriesChart({ times, step, series, stacked, onRange }: Props) {
       </svg>
       {over !== null && times[over] !== undefined && (
         <div class={`tip at-side ${x(over) > width / 2 ? 'left' : ''}`} style={x(over) > width / 2 ? { right: `${width - x(over) + 8}px` } : { left: `${x(over) + slot + 8}px` }}>
-          <div>{moment(times[over]!, step)} – {moment(times[over]! + step, step)}</div>
+          <div>{moment(times[over]!, step)} – {moment(endOf(times, over, step), step)}</div>
           {series.map(s => <div key={s.name} class="key"><span class={`swatch ${s.colour < 0 ? 'past' : `b${s.colour}`}`} /><span class="name">{s.name}</span><b>{s.values[over] == null ? '–' : short(s.values[over]!)}</b></div>)}
         </div>
       )}

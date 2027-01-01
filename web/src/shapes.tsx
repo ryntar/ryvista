@@ -94,6 +94,6 @@ export function Rows(p: { panel: Panel; parts: Part[]; text: (n: number | null, 
   )
 }
 
-export const timeColumns = (times: number[], step: number, onPick: (t: number) => void) =>
-  times.map(t => ({ name: tick(t, step), title: moment(t, step), onPick: () => onPick(t) }))
+export const timeColumns = (times: number[], step: number, onPick: (t: number, i: number) => void) =>
+  times.map((t, i) => ({ name: tick(t, step), title: moment(t, step), onPick: () => onPick(t, i) }))
 export const plainNumber = (n: number | null) => (n === null ? '–' : short(n))
