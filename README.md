@@ -47,7 +47,7 @@ megabytes of memory, no internet and no server needed. It only reads, unless you
 * **Manage** indices, data streams, how long data stays, backups, users and roles, where you switch it on.
 * **Through SSH** to a database that only its own server can reach.
 * **Share** what you see: a search or a whole dashboard is in the address of the page. Give it a name to find it again
-  in your browser, or put it in the config file for everyone.
+  in your browser or your window, or put it in the config file for everyone.
 * Light and dark, on a computer and on a phone, in the browser or in a window of its own.
 
 It works with Elasticsearch 7.10 and later, 8 and 9, and with Ryntar. It has been tried with Elasticsearch
@@ -77,14 +77,17 @@ ryvista logs=https://10.0.0.5:9200 shop=http://localhost:9200
 
 ## Dashboards and saved searches
 
-Ryvista writes nothing into your database, so a dashboard lives in its address. "Saved" at the top keeps addresses under a name in your
-browser. To give some to everyone, copy their addresses into the config file:
+Ryvista writes nothing into your database, so a dashboard lives in its address. "Saved" at the top keeps addresses under a name: in your
+browser, and in the desktop program in a file of its own. To give some to everyone, copy their addresses into the config file:
 
 ```toml
 [[link]]
 name = "Errors of the last day"
 view = "https://logs.example.com/#db=logs&index=logs-*&q=level%3Aerror&time=1d"
 ```
+
+A link is shown only to those who may look into its database. A dashboard holds up to 10,000 letters of text, and the table of a search
+up to 10,000 documents: to see more, narrow the search or save it as a file.
 
 ### From Kibana
 
@@ -95,7 +98,9 @@ its panels come over, and for each other one why it does not.
 What comes over: charts of Lens, of the older editors and of TSVB, with their queries, filters and formulas; texts, maps of documents,
 the fields to choose from, and the time. Saved searches and questions in ES|QL become saved searches. A chart with several numbers
 becomes several panels. What does not: Vega, Timelion and Canvas, moving averages and other numbers made of a row of numbers, ranges,
-and filters written as JSON. Kibana itself is not asked, and the file stays on your computer.
+and filters written as JSON. What comes over and is not quite the same, like a time of its own or a list of values to leave out, is
+written below its dashboard. Nothing you have saved is replaced unless you tick that. Kibana itself is not asked, and the file stays on
+your computer.
 
 ## Alerts
 
@@ -114,7 +119,8 @@ In the desktop program you set alerts up in the window. They are checked while i
 window, until you quit it. After a start an alert waits until you have signed in, if the database has users. Alerts and the
 tokens and passwords of where they go are kept in a file only you can read, and the page never gets a token back.
 
-On a server they stand in the config file, and the page only shows them:
+On a server they stand in the config file, and the page only shows them. With `state = "/var/lib/ryvista/files.json"` at the top, Ryvista
+writes beside it, into `files.alerts`, what it has told already, and does not tell it again after a restart:
 
 ```toml
 [[alert]]
@@ -173,8 +179,10 @@ the status. Files that are packed, and folders inside of the folder, are left ou
 * A link is followed when root, the owner of the file it leads to, or the user of Ryvista made it. Any other one is left out and told, as
   whoever may write into the folder could have files shown that only Ryvista can read.
 * Letters have to be UTF-8. Ryvista tells when they are not.
+* A whole number that is too long for the database, beyond 9,223,372,036,854,775,807, is kept as text with all its digits.
 
-On a server the files stand in the config file, and the page shows how far they are:
+On a server the files stand in the config file, and the page shows how far they are, to everyone who is signed in, with the names of the
+files:
 
 ```toml
 state = "/var/lib/ryvista/files.json"   # at the top: Ryvista writes there how far it has read
@@ -195,7 +203,7 @@ through `open_to_all` or the user of the config file. Then there is a page "Mana
 how long data stays, back up and bring back, and manage users and roles. The account of the database decides what is really allowed.
 
 Each change is for one thing with its whole name, never for a pattern. What cannot be undone asks you to type the name first. A backup
-comes back under new names, beside what is there.
+comes back under new names, beside what is there, and without the policy it had: the policy could delete at once what was just brought back.
 
 ## In a window of its own
 
@@ -212,14 +220,15 @@ This makes a `.dmg`, an installer for Windows, or a `.deb` and an AppImage: the 
 `libwebkit2gtk-4.1-dev`, `librsvg2-dev` and `patchelf`. The installers are not signed with a paid certificate: macOS asks you to allow
 the program once in System Settings, Privacy & Security, and Windows shows a warning with "More info", "Run anyway".
 
-The list has names, addresses and the paths of certificates, never a password: you sign in after each start. The page inside is
+The list has names, addresses and the paths of certificates, never a password: you sign in after each start. When the file of the list,
+of the alerts or of what you have saved is broken, it is set aside as `….broken`, and the window says so. The page inside is
 served on this computer only, and only to the window: other programs and other users of the computer are refused.
 
 ## Signing in
 
 When the database has users, people sign in with their own name and password or an API key of the database, and see what that
 account may see. Ryvista has no users of its own. It keeps a sign-in only in memory and sends nothing to anyone but
-your database.
+your database. A sign-in ends when you close the browser, and after 12 hours without a request.
 
 A role that may read is enough: `read` and `view_index_metadata` on the indices.
 
@@ -282,7 +291,8 @@ Ryvista refuses to show a database that needs no sign-in to everyone who reaches
 * The console is the one place where people write requests themselves. It has a list of what may be asked, all of it
   reading; everything else is refused before it reaches the database. What people may see is still up to their account there.
 * Every search has limits: 20 seconds in the database, 500 documents and 32 MB an answer, 10,000 letters and 100 stars in a
-  query. A request of the console has the same time and size, and can ask the database for more work than the other pages do.
+  query. Searches of the console have the same time and size, and can ask the database for more work than the other pages do. For a question in
+  ES|QL the database has no limit of time: after 22 seconds Ryvista hangs up, and the database stops it.
 * Each database gets at most 64 requests at a time, and 16 of one account; the others wait for their turn. Who takes nothing of an
   answer for 20 seconds loses it, and the place is free again.
 * Documents of a followed log file are deleted only after the time you chose, and a shorter time only after you saw how many go.

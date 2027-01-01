@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""The same work through Kibana and through Ryvista: compare.py kibana|ryvista URL [PEOPLE] [SECONDS]. Ryvista's database is named es.
+"""The same work through Kibana and through Ryvista. Ryvista's database is named es.
 A round is what opening a search shows: the fields, the chart, the newest 500 documents, the top values of a field."""
-import http.client, json, random, sys, threading, time, urllib.parse
+import argparse, http.client, json, random, sys, threading, time, urllib.parse
 
-kind, url = sys.argv[1], urllib.parse.urlsplit(sys.argv[2])
-people, seconds = int((sys.argv + ["20"])[3] if len(sys.argv) > 3 else 20), int(sys.argv[4] if len(sys.argv) > 4 else 20)
+args = argparse.ArgumentParser(description=__doc__)
+args.add_argument("kind", choices=["kibana", "ryvista"])
+args.add_argument("url")
+args.add_argument("people", type=int, nargs="?", default=20)
+args.add_argument("seconds", type=int, nargs="?", default=20)
+args = args.parse_args()
+kind, url, people, seconds = args.kind, urllib.parse.urlsplit(args.url), args.people, args.seconds
 words = ["*", "timeout", "payment", "level:error", "status:>=500", "user OR cache", '"card expired"']
 took, failed, docs, lock, end = [], [], [0], threading.Lock(), time.time() + seconds
 HEAD = {"content-type": "application/json", "x-ryvista": "1", "kbn-xsrf": "1", "x-elastic-internal-origin": "Kibana", "elastic-api-version": "1"}
@@ -51,9 +56,20 @@ def person(n):
                 failed.append(f"{word}: {len(found['hits']['hits'])} of {total}")
 
 
-threads = [threading.Thread(target=person, args=(n,)) for n in range(people)]
+def work(n):
+    """Whoever gets no answer at all stops, and is counted."""
+    try:
+        person(n)
+    except Exception as e:
+        with lock:
+            failed.append(f"person {n} stopped: {type(e).__name__}: {e}")
+
+
+threads = [threading.Thread(target=work, args=(n,)) for n in range(people)]
 [t.start() for t in threads]
 [t.join() for t in threads]
+if not took:
+    sys.exit("\n".join(["not one round was finished", *failed[:4]]))
 took.sort()
 print(f"{kind}: {len(took)} rounds, median {took[len(took) // 2] * 1000:.0f} ms, 95% under {took[int(len(took) * 0.95)] * 1000:.0f} ms, {docs[0]} documents, {len(failed)} failed", *failed[:4], sep="\n")
 sys.exit(bool(failed))

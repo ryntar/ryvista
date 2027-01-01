@@ -78,4 +78,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         sys.exit(f"failed: {end}")
 if len(sys.argv) < 3 and [d["level"] for d in written] != ["error", "info"]:
     sys.exit(f"failed: of the log file came {written}")
+# there is no place for the settings: a window has to say so, and the program must not end without a word
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+    (pathlib.Path(folder) / "settings").write_text("a file, where the folder should be")
+    program = subprocess.Popen([sys.argv[1]], env={**os.environ, "RYVISTA_CHECK": folder}, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    stop = threading.Timer(60, program.kill)
+    stop.start()
+    said = next((line for line in program.stdout if line.startswith("explained")), None)
+    stop.cancel()
+    program.kill()
+    program.wait()
+    if not said:
+        sys.exit("failed: there was no place for the settings, and no window said so")
 print("the window works")

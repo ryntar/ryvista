@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Writes new logs all the time, to see the live view at work: write.py URL [PER_SECOND] [SECONDS]. Needs the indices of seed.py."""
-import http.client, json, random, sys, time, urllib.parse
+"""Writes new logs all the time, to see the live view at work. Needs the indices of seed.py."""
+import argparse, http.client, json, random, time, urllib.parse
 
-url, rate, seconds = urllib.parse.urlsplit(sys.argv[1]), int((sys.argv + ["1000"])[2]), int((sys.argv + ["", "30"])[3])
+args = argparse.ArgumentParser(description=__doc__)
+args.add_argument("url")
+args.add_argument("per_second", type=int, nargs="?", default=1000)
+args.add_argument("seconds", type=int, nargs="?", default=30)
+args = args.parse_args()
+url, rate, seconds = urllib.parse.urlsplit(args.url), args.per_second, args.seconds
 c, run, written = http.client.HTTPConnection(url.netloc), random.randrange(10**9), 0
 start = time.time()
 while written < rate * seconds:

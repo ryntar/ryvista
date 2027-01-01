@@ -1,0 +1,15 @@
+# Warnings of `cargo audit` that are known and accepted, each with the reason. Everything else fails .github/workflows/audit.yml.
+# Look at them again with every new version of Tauri: what is here only waits for it.
+[advisories]
+ignore = [
+  # The window on Linux (tao 0.35, glib 0.18 of GTK 3). Without an X11 display tao stops with an error instead of a word about
+  # it: nobody has a window then. Nothing here or in Tauri goes through a `VariantStrIter` of glib. Fixed in tao 0.37.2 and
+  # glib 0.20, which no version of Tauri takes yet.
+  "RUSTSEC-2026-0717",
+  "RUSTSEC-2024-0429",
+]
+
+[output]
+# (libraries nobody works on any longer are shown, and are no failure: all of them come with Tauri or a library below it)
+deny = ["unsound", "yanked"]
+quiet = false

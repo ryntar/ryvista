@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""People at work: load.py URL DATABASE [PEOPLE] [SECONDS]. Each searches, opens a field, reads on, looks for new documents and opens a dashboard."""
-import http.client, json, random, sys, threading, time, urllib.parse
+"""People at work. Each searches, opens a field, reads on, looks for new documents and opens a dashboard."""
+import argparse, http.client, json, random, sys, threading, time, urllib.parse
 
-url, db = urllib.parse.urlsplit(sys.argv[1]), sys.argv[2]
-people, seconds = int((sys.argv + ["", "20"])[3]) if len(sys.argv) > 3 else 20, int(sys.argv[4]) if len(sys.argv) > 4 else 40
+args = argparse.ArgumentParser(description=__doc__)
+args.add_argument("url")
+args.add_argument("database")
+args.add_argument("people", type=int, nargs="?", default=20)
+args.add_argument("seconds", type=int, nargs="?", default=40)
+args = args.parse_args()
+url, db, people, seconds = urllib.parse.urlsplit(args.url), args.database, args.people, args.seconds
 words = ["", "timeout", "payment", "level:error", "status:>=500", "user OR cache", '"card expired"']
 took, failed, size, lock, end = {}, [], [0], threading.Lock(), time.time() + seconds
 
@@ -49,7 +54,16 @@ def person(n):
         ask("esql", {"query": "FROM logs-* | STATS n = COUNT(*) BY level | SORT n DESC"})
 
 
-threads = [threading.Thread(target=person, args=(n,)) for n in range(people)]
+def work(n):
+    """Whoever gets no answer at all stops, and is counted."""
+    try:
+        person(n)
+    except Exception as e:
+        with lock:
+            failed.append(f"person {n} stopped: {type(e).__name__}: {e}")
+
+
+threads = [threading.Thread(target=work, args=(n,)) for n in range(people)]
 [t.start() for t in threads]
 [t.join() for t in threads]
 for what, t in took.items():

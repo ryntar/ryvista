@@ -1,0 +1,33 @@
+name: audit
+# Known holes in the libraries: once a week, and when a library changes. What is accepted, and why: .cargo/audit.toml.
+# (GitHub runs the weekly one from the main branch: it looks at develop, where the work is)
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: [Cargo.lock, web/package-lock.json, .cargo/audit.toml, .github/workflows/audit.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: develop
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - run: npm audit
+        working-directory: web
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - if: always()
+        run: cargo audit

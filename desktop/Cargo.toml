@@ -2,7 +2,7 @@
 name = "ryvista-desktop"
 version.workspace = true
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "Apache-2.0"
 description = "Ryvista in a window of its own"
 repository = "https://github.com/ryntar/ryvista"
