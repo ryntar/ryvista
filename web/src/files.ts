@@ -1,6 +1,7 @@
 import { api } from './api.ts'
 
-export const fileName = (index: string, end: string) => `${index.replace(/[^\w.-]+/g, '_').replace(/^[.]+|[-_.]+$/g, '') || 'documents'}.${end}`
+/** (thirty indices beside each other are longer than the name of a file may be) */
+export const fileName = (index: string, end: string) => `${index.replace(/[^\w.-]+/g, '_').slice(0, 100).replace(/^[.]+|[-_.]+$/g, '') || 'documents'}.${end}`
 
 /** Saves a file, and says where when that is known: the desktop program does it itself, a browser has its own way. */
 export async function saveFile(desktop: boolean, name: string, data: Blob): Promise<string> {

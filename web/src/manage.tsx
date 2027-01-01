@@ -2,7 +2,7 @@ import type { ComponentChildren } from 'preact'
 import { useCallback, useEffect, useState } from 'preact/hooks'
 import { api, Refused, type Action, type IndexRow, type Managed } from './api.ts'
 import { bytes } from './overview.tsx'
-import { simple } from './policy.ts'
+import { rolls, simple } from './policy.ts'
 import { Ask, type Blank, type Question } from './question.tsx'
 import { moment } from './time.ts'
 
@@ -73,14 +73,18 @@ const known = (n: string | null | undefined, as: (n: number) => string) => (n ==
 function Indices(t: Tools) {
   const [text, setText] = useState('')
   const [got, error] = useLoaded(t, async () => {
+    // (a user may see the indices and not the rest: that is no reason to say that there is none)
+    const refused: Record<string, string> = {}
+    const part = <T,>(what: string) => api.managed<T>(t.db, what).catch(e => { refused[what] = (e as Error).message; return {} as T })
     const [rows, aliases, explain, policies] = await Promise.all([
-      api.overview<IndexRow[]>(t.db, 'indices'), api.managed<Managed['aliases']>(t.db, 'aliases').catch(() => ({}) as Managed['aliases']),
-      api.managed<Managed['explain']>(t.db, 'explain').catch(() => ({}) as Managed['explain']), api.managed<Managed['policies']>(t.db, 'policies').catch(() => ({}) as Managed['policies'])])
-    return { rows, aliases, explain: explain.indices ?? {}, policies: Object.keys(policies).filter(p => !policies[p]!.policy._meta?.managed) }
+      api.overview<IndexRow[]>(t.db, 'indices'), part<Managed['aliases']>('aliases'), part<Managed['explain']>('explain'), part<Managed['policies']>('policies')])
+    const own = Object.entries(policies).filter(([, p]) => !p.policy._meta?.managed)
+    return { rows, refused, aliases, explain: explain.indices ?? {}, policies: own.filter(([, p]) => !rolls(p)).map(([name]) => name), rolling: own.filter(([, p]) => rolls(p)).length }
   })
   if (!got) return <Waiting error={error} />
   const { act, ask } = t
   const found = got.rows.filter(r => (t.system ? true : mine(r.index)) && r.index.toLowerCase().includes(text.trim().toLowerCase())).sort((a, b) => (a.index < b.index ? -1 : 1))
+  const others = got.rolling ? ` ${many(got.rolling, 'policy', 'policies')} that ${got.rolling === 1 ? 'begins' : 'begin'} a new index from time to time ${got.rolling === 1 ? 'is' : 'are'} only for data streams.` : ''
   const deeds = (r: IndexRow): Deed[] => {
     const index = r.index
     if (!mine(index) && !index.startsWith('.ds-')) return []
@@ -92,7 +96,9 @@ function Indices(t: Tools) {
       ...aliases.map((alias): Deed => [`Remove the name ${alias}`, { title: `Remove the name ${alias}?`, text: `The documents stay in ${index}. Programs that use this name no longer find them.`, button: 'Remove the name', run: () => act({ do: 'remove_alias', index, alias }) }]),
       ['Number of copies', { title: `Copies of ${index}`, text: 'How many copies there are besides the first one. They need other nodes: with one node it is 0.', blanks: [{ key: 'n', label: 'Copies', kind: 'number', value: r.rep ?? '0' }], button: 'Save', run: v => act({ do: 'replicas', index, replicas: v.number('n')! }) }],
       policy ? ['Take it off its policy', { title: `${index} without ${policy}?`, text: 'Nothing is deleted from it by itself any longer.', button: 'Take it off', run: () => act({ do: 'leave_policy', index }) }]
-        : ['Delete it by a policy', { title: `When does ${index} go?`, text: got.policies.length ? 'The policy also holds for what is in it already: when the index is old enough, it is deleted soon.' : 'There is no policy yet. Make one under "How long data stays".', blanks: [{ key: 'policy', label: 'Policy', kind: 'select', options: got.policies.map(p => [p, p]) }], button: 'Apply', run: v => act({ do: 'apply_policy', index, policy: v.text('policy') }) }],
+        : ['Delete it by a policy', got.policies.length
+          ? { title: `When does ${index} go?`, text: `The policy also holds for what is in it already: when the index is old enough, it is deleted soon.${others}`, blanks: [{ key: 'policy', label: 'Policy', kind: 'select', options: got.policies.map(p => [p, p]) }], button: 'Apply', run: v => act({ do: 'apply_policy', index, policy: v.text('policy') }) }
+          : { title: `When does ${index} go?`, text: got.refused.policies ? `The policies cannot be seen: ${got.refused.policies}` : `There is no policy for a single index yet. Make one under "How long data stays".${others}`, run: async () => {} }],
       closed ? ['Open', { title: `Open ${index}?`, button: 'Open', run: () => act({ do: 'open_index', index }) }]
         : ['Close', { title: `Close ${index}?`, text: 'It stays on the disk, but nothing can be read from it or written to it until it is opened again.', button: 'Close the index', run: () => act({ do: 'close_index', index }) }],
       ['Delete', { title: `Delete ${index}?`, text: `${closed ? 'It is closed, so nobody can say here how many documents are in it. Open it first to see that' : `${many(Number(r['docs.count'] ?? 0), 'document')}, ${bytes(Number(r['store.size'] ?? 0))}`}. They cannot be brought back, except from a backup.`, sure: index, button: 'Delete for good', run: () => act({ do: 'delete_index', index }) }],
@@ -103,9 +109,10 @@ function Indices(t: Tools) {
       <Stale error={error} />
       <div class="row"><input type="search" placeholder="Find an index" aria-label="Find an index" value={text} onInput={e => setText(e.currentTarget.value)} /><span class="space" />{t.loader}
         <button class="second" onClick={() => ask({ title: 'A new index', text: 'Its fields are made when the first documents come.', blanks: [{ key: 'index', label: 'Name, in small letters' }, { key: 'shards', label: 'Shards', kind: 'number', value: '1' }, { key: 'replicas', label: 'Copies on other nodes', kind: 'number', value: '0' }], button: 'Create', run: v => act({ do: 'create_index', index: v.text('index'), shards: v.number('shards')!, replicas: v.number('replicas')! }) })}>New index</button></div>
+      {Object.entries({ 'other names': got.refused.aliases, policies: got.refused.explain }).map(([what, why]) => why && <p key={what} class="warn-text small">The {what} of the indices cannot be seen: {why}</p>)}
       <Rows head={['Index', 'State', 'Documents', 'On disk', 'Copies', 'Other names', 'Policy']} none="No index has this name.">{found.slice(0, 500).map(r => <tr key={r.index}>
         <td>{r.index}</td><td>{r.status === 'close' ? 'closed' : 'open'}</td><td>{known(r['docs.count'], number.format)}</td><td>{known(r['store.size'], bytes)}</td><td>{r.rep ?? '–'}</td>
-        <td>{Object.keys(got.aliases[r.index]?.aliases ?? {}).join(', ') || '–'}</td><td>{got.explain[r.index]?.policy ?? '–'}{got.explain[r.index]?.failed_step && <span class="error"> stopped at {got.explain[r.index]!.failed_step}</span>}</td>
+        <td>{Object.keys(got.aliases[r.index]?.aliases ?? {}).join(', ') || (got.refused.aliases ? '?' : '–')}</td><td>{got.explain[r.index]?.policy ?? (got.refused.explain ? '?' : '–')}{got.explain[r.index]?.failed_step && <span class="error"> stopped at {got.explain[r.index]!.failed_step}</span>}</td>
         <td><More name={r.index} deeds={deeds(r)} ask={ask} /></td></tr>)}</Rows>
       {found.length > 500 && <p class="soft">{number.format(found.length - 500)} more: type a part of the name</p>}
     </>
@@ -118,8 +125,21 @@ function Streams(t: Tools) {
   const all = (got.data_streams ?? []).filter(s => t.system || mine(s.name))
   const { act, ask } = t
   const stays = (s: (typeof all)[number]) => (s.ilm_policy ? `by the policy ${s.ilm_policy}` : s.lifecycle?.data_retention ?? 'for ever')
+  const stay = (stream: string, now = ''): Question => {
+    const days = /^(\d+)d$/.exec(now)?.[1]
+    return {
+      title: `How long the data of ${stream} stays`, text: `Older data is deleted by the database itself.${now && !days ? ` Now it stays for ${now}.` : ''}`, button: 'Save',
+      blanks: [{ key: 'days', label: 'Days', kind: 'number', optional: true, value: days ?? '' }, { key: 'ever', label: 'Keep everything for ever', kind: 'check', value: !now }],
+      run: async v => {
+        const days = v.number('days')
+        if (v.on('ever') === (days !== null)) throw new Error(days === null ? 'Write for how many days, or choose to keep everything' : 'Either so many days, or everything for ever')
+        await act({ do: 'keep_stream', stream, days })
+      },
+    }
+  }
   const deeds = (s: (typeof all)[number]): Deed[] => (!mine(s.name) ? [] : [
-    ['How long its data stays', { title: `How long the data of ${s.name} stays`, text: 'Older data is deleted by the database itself. Leave it empty to keep everything.', blanks: [{ key: 'days', label: 'Days', kind: 'number', optional: true, value: /^\d+d$/.test(s.lifecycle?.data_retention ?? '') ? s.lifecycle!.data_retention!.slice(0, -1) : '' }], button: 'Save', run: v => act({ do: 'keep_stream', stream: s.name, days: v.number('days') }) }],
+    // (with a policy it is the policy that says so, and this would change nothing)
+    ...(s.ilm_policy ? [] : [['How long its data stays', stay(s.name, s.lifecycle?.data_retention)] as Deed]),
     ['Delete', { title: `Delete ${s.name}?`, text: `The stream goes with ${many(s.indices?.length ?? 0, 'index', 'indices')} and all documents in it. They cannot be brought back, except from a backup.`, sure: s.name, button: 'Delete for good', run: () => act({ do: 'delete_stream', stream: s.name }) }],
   ])
   return <><Stale error={error} /><Rows head={['Data stream', 'Indices behind it', 'Data stays']} none="There are no data streams.">{all.map(s => <tr key={s.name}><td>{s.name}</td><td>{s.indices?.length ?? 0}</td><td>{stays(s)}</td><td><More name={s.name} deeds={deeds(s)} ask={ask} /></td></tr>)}</Rows></>

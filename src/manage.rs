@@ -17,7 +17,8 @@ pub enum Action {
     CreateIndex {
         index: String,
         shards: u32,
-        replicas: u32,
+        /// Nothing: as many as the database gives an index by itself.
+        replicas: Option<u32>,
         /// The fields that are known before, with their types.
         #[serde(default)]
         fields: Vec<(String, Kind)>,
@@ -185,8 +186,10 @@ impl Action {
                 fields,
             } => {
                 let shards = up_to((*shards).max(1), 1024, "Shards")?;
-                let replicas = up_to(*replicas, 20, "Replicas")?;
-                let mut body = json!({"settings": {"number_of_shards": shards, "number_of_replicas": replicas}});
+                let mut body = json!({"settings": {"number_of_shards": shards}});
+                if let Some(n) = *replicas {
+                    body["settings"]["number_of_replicas"] = up_to(n, 20, "Replicas")?.into();
+                }
                 if !fields.is_empty() {
                     let known = fields.iter().map(|(name, kind)| (name.clone(), kind.mapping()));
                     body["mappings"] = json!({"properties": Value::Object(known.collect())});

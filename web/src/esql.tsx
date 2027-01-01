@@ -29,7 +29,7 @@ export function Esql({ view, change, desktop, onSignIn }: { view: View; change: 
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [turn, setTurn] = useState(0)
-  const [about, setAbout] = useState<{ index: string; fields: Field[] } | null>(null)
+  const [about, setAbout] = useState<{ index: string; fields: Field[]; /** Why they are not known. */ error?: string } | null>(null)
   const [order, setOrder] = useState<{ by: number; up: boolean } | null>(null)
   const [said, setSaid] = useState('')
   const run = (query: string) => { setText(query); if (query.trim() === view.esql) setTurn(t => t + 1); else change({ esql: query.trim() }) }
@@ -49,9 +49,11 @@ export function Esql({ view, change, desktop, onSignIn }: { view: View; change: 
       setSaid('')
       // the time belongs to a field, and that to the indices of the question
       const index = indexOf(view.esql)
-      const fields = !index ? [] : about?.index === index ? about.fields : await api.fields(db, index, stop.signal).then(readFields, () => [])
+      const known = !index ? { index, fields: [] } : about?.index === index && !about.error ? about
+        : await api.fields(db, index, stop.signal).then(c => ({ index, fields: readFields(c) }), e => ({ index, fields: [], error: (e as Error).message }))
       if (stop.signal.aborted) return
-      setAbout({ index, fields })
+      const { fields } = known
+      setAbout(known)
       const time = timeField(fields, view.timeField)
       const answer = await api.esql(db, view.esql, time ? scope(view, time, Date.now()).time : undefined, stop.signal)
       setOut({ answer, query: view.esql })
@@ -83,18 +85,20 @@ export function Esql({ view, change, desktop, onSignIn }: { view: View; change: 
         <div class="row">
           <button class="primary">{busy ? 'Asking…' : 'Ask'}</button>
           {about && (time || about.fields.some(f => f.type === 'date')) && <TimePicker range={view.range} fields={about.fields} field={time} onRange={range => change({ range })} onField={f => change({ timeField: f })} />}
-          <span class="soft small">Ctrl+Enter, on a Mac ⌘+Enter</span><span class="space" />
+          <span class="soft small keys">Ctrl+Enter, on a Mac ⌘+Enter</span><span class="space" />
           <a class="link small" href="https://www.elastic.co/docs/reference/query-languages/esql" target="_blank" rel="noreferrer">The language</a>
         </div>
       </form>
       {error && <p class="banner error" role="alert">{error}</p>}
       {out?.answer.said && <p class="banner" role="status">The database says: {out.answer.said}</p>}
+      {out && about?.error && <p class="banner" role="status">The fields of {about.index} are not known, so the time above was not asked for, and these are rows of all times: {about.error}</p>}
       {out?.answer.is_partial && <p class="banner" role="status">Some of the shards did not answer, so this is incomplete.</p>}
       {!out && !error && !busy && <div class="examples"><p class="soft">Try one of these:</p>{examples(index).map(([name, q]) => <button key={name} type="button" onClick={() => run(q)}><b>{name}</b><code>{q}</code></button>)}</div>}
       {out && <>
         <div class="row status"><span><b>{values.length.toLocaleString('en')}</b> {values.length === 1 ? 'row' : 'rows'}{out.answer.took !== undefined && <span class="soft"> in {out.answer.took} ms</span>}</span><span class="space" />
           {said && <span class="soft" role="status">{said}</span>}{values.length > 0 && <button class="quiet" onClick={save}>Save as CSV</button>}</div>
         {picture && <section class="panel-box picture">{picture.kind === 'time' ? <>
+          {(picture.measure || picture.lines > picture.series.length) && <p class="soft small">{picture.measure && `${picture.measure} by ${picture.field}`}{picture.lines > picture.series.length && `${picture.measure ? ', ' : ''}the largest ${picture.series.length} of ${picture.lines}`}</p>}
           {picture.series.length > 1 && <ul class="legend">{picture.series.map((s, i) => <li key={s.name} class="line-of"><span class={`swatch b${i}`} /><span class="name">{s.name || '(empty)'}</span></li>)}</ul>}
           <SeriesChart times={picture.times} step={picture.step} stacked={false} series={picture.series.map((s, i) => ({ ...s, colour: i }))} onRange={(from, to) => change({ range: { from, to } })} />
         </> : <><p class="soft small">{picture.measure} by {picture.field}</p><ol class="top">{picture.bars.map(b => (

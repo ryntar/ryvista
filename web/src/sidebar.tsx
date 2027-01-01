@@ -10,7 +10,7 @@ const GLYPHS: Record<string, string> = { text: 'T', match_only_text: 'T', keywor
 const glyph = (type: string) => GLYPHS[type] ?? (/long|int|short|byte|float|double/.test(type) ? '#' : '·')
 const number = new Intl.NumberFormat('en')
 
-type Props = { db: string; fields: Field[]; columns: string[]; scope: () => Scope; stamp: unknown; onFilter: (f: Filter) => void; onColumn: (name: string) => void; computed: Computed[]; onCompute: (old?: Computed) => void }
+type Props = { db: string; fields: Field[]; columns: string[]; /** The one column there is stays. */ locked: boolean; scope: () => Scope; stamp: unknown; onFilter: (f: Filter) => void; onColumn: (name: string) => void; computed: Computed[]; onCompute: (old?: Computed) => void }
 
 export function Sidebar(p: Props) {
   const [text, setText] = useState('')
@@ -26,7 +26,7 @@ export function Sidebar(p: Props) {
               <button class="quiet label" aria-expanded={open === f.name} onClick={() => setOpen(open === f.name ? '' : f.name)}>
                 <span class="glyph" title={p.computed.some(c => c.name === f.name) ? 'worked out with a formula' : f.type}>{p.computed.some(c => c.name === f.name) ? 'ƒ' : glyph(f.type)}</span><span class="name">{f.name}</span>
               </button>
-              <button class="quiet" aria-pressed={p.columns.includes(f.name)} title={p.columns.includes(f.name) ? 'Remove the column' : 'Show as a column'} aria-label={`Column ${f.name}`} onClick={() => p.onColumn(f.name)}>{p.columns.includes(f.name) ? '✓' : '+'}</button>
+              <button class="quiet" aria-pressed={p.columns.includes(f.name)} disabled={p.locked && p.columns.includes(f.name)} title={p.columns.includes(f.name) ? (p.locked ? 'The last column stays. Add another one first' : 'Remove the column') : 'Show as a column'} aria-label={`Column ${f.name}`} onClick={() => p.onColumn(f.name)}>{p.columns.includes(f.name) ? '✓' : '+'}</button>
             </div>
             {open === f.name && p.computed.some(c => c.name === f.name) && <p class="small made"><code>{p.computed.find(c => c.name === f.name)!.formula}</code> <button class="link" onClick={() => p.onCompute(p.computed.find(c => c.name === f.name))}>Edit</button></p>}
             {open === f.name && <Values {...p} field={f} />}
@@ -125,7 +125,7 @@ function Spread(p: Props & { at: string; from: number; to: number }) {
         const count = counts.get(first + i) ?? 0
         const [from, to] = [edge(i), whole ? edge(i + 1) - 1 : edge(i + 1)]
         const name = from === to ? short(from) : `${short(from)} to ${short(to)}`
-        return <button key={i} class="quiet" disabled={!count} title={`${name}: ${number.format(count)}`} aria-label={`Only ${p.at} ${name}`} onClick={() => p.onFilter({ op: 'between', field: p.at, from, to })}><span style={{ height: `${count ? Math.max(4, (count / most) * 100) : 0}%` }} /></button>
+        return <button key={i} class="quiet" disabled={!count} title={`${name}: ${number.format(count)}`} aria-label={`Only ${p.at} ${name}`} onClick={() => p.onFilter({ op: 'between', field: p.at, from, to, ...(!whole && { below: true }) })}><span style={{ height: `${count ? Math.max(4, (count / most) * 100) : 0}%` }} /></button>
       })}</div>
       <p class="soft small row"><span>{short(edge(0))}</span><span class="space" /><span>{short(edge(n))}</span></p>
     </div>

@@ -6,7 +6,8 @@ const NUMBERS = /^(long|integer|double|unsigned_long|counter_\w+)$/
 const MOST = 1000
 
 export type Drawn =
-  | { kind: 'time'; times: number[]; step: number; series: { name: string; values: (number | null)[] }[] }
+  /** `lines`: how many there would be. `measure`: what they show, when each is a value of `field`. */
+  | { kind: 'time'; times: number[]; step: number; series: { name: string; values: (number | null)[] }[]; lines: number; measure?: string; field?: string }
   | { kind: 'bars'; field: string; measure: string; bars: { name: string; n: number }[] }
 
 const number = (v: unknown) => (typeof v === 'number' ? v : typeof v === 'bigint' ? Number(v) : null)
@@ -51,13 +52,14 @@ function overTime(columns: { name: string }[], rows: unknown[][], date: number, 
   const sum = (v: (number | null)[]) => v.reduce<number>((s, x) => s + (x ?? 0), 0)
   const series = [...lines].map(([name, values]) => ({ name, values }))
   if (name !== undefined) series.sort((a, b) => sum(b.values) - sum(a.values))
-  return { kind: 'time', times, step, series: series.slice(0, SERIES) }
+  return { kind: 'time', times, step, series: series.slice(0, SERIES), lines: series.length, ...(name !== undefined && { measure: columns[numbers[0]!]!.name, field: columns[name]!.name }) }
 }
 
 /** The indices a question is about. */
 export function indexOf(query: string): string {
-  const found = /^\s*(?:FROM|TS)\s+([^|\n]+)/i.exec(query.replace(/^\s*\/\/.*$/gm, ''))
-  return found ? found[1]!.replace(/\s+METADATA\s.*$/i, '').replace(/["\s]/g, '') : ''
+  const plain = query.replace(/"""[^]*?"""|"(?:\\.|[^"\\])*"|\/\/.*|\/\*[^]*?\*\//g, t => (t[0] === '/' ? ' ' : t))
+  const found = /^\s*(?:FROM|TS)\s+([^|]+)/i.exec(plain)
+  return found ? found[1]!.replace(/\s+METADATA\s[^]*$/i, '').replace(/["\s]/g, '') : ''
 }
 
 /** Rows in the order of a column. What is missing stands last in both directions. */

@@ -23,7 +23,7 @@ export function Text({ text }: { text: string }) {
   return <div class="words">{out}</div>
 }
 
-const PARTS = /\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+|#[^\s)]*)\)/g
+const PARTS = /\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|`([^`]+)`|\[([^[\]]+)\]\((https?:\/\/[^\s)]+|#[^\s)]*)\)/g
 
 function inline(text: string): ComponentChildren[] {
   const out: ComponentChildren[] = []

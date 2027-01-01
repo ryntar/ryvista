@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Follow, type Followed, type FollowList, type Looked, type Own } from './api.ts'
 import type { Change } from './ask.tsx'
 import { beside } from './dialog.ts'
+import { Sure } from './sure.tsx'
 import { write } from './json.ts'
 import { bytes } from './overview.tsx'
 import { moment } from './time.ts'
@@ -47,10 +48,9 @@ export function LogFiles({ list, db, own, databases, onChange, onAllowed, change
   )
 }
 
-function One({ follow: f, status: s, files, count: n, left, written, failed, lost, changeable, onPut, onRemove, onAgain, onOpen }: Followed & { changeable: boolean; onPut: (f: Follow, deleteOlder?: boolean) => void; onRemove: () => void; onAgain: () => void; onOpen: () => void }) {
+function One({ follow: f, status: s, files, count: n, size, left, written, failed, lost, changeable, onPut, onRemove, onAgain, onOpen }: Followed & { changeable: boolean; onPut: (f: Follow, deleteOlder?: boolean) => void; onRemove: () => void; onAgain: () => void; onOpen: () => void }) {
   const [open, setOpen] = useState(false)
   const [shorter, setShorter] = useState<number | undefined>()
-  const size = files.reduce((all, x) => all + x.size, 0)
   // (the last line waits for a moment: it may not be finished)
   const behind = left > 64 * 1024
   const [state, name] = !f.on ? ['off', 'Switched off'] : s.error ? ['failed', 'Waiting'] : behind ? ['new', 'Reading'] : n ? ['quiet', 'Following'] : ['new', 'No file yet']
@@ -72,7 +72,7 @@ function One({ follow: f, status: s, files, count: n, left, written, failed, los
       {s.links > 0 && <p class="error">{count(s.links, 'link')} left out: neither the owner of the file nor the user of Ryvista made {s.links === 1 ? 'it' : 'them'}.</p>}
       {files.filter(x => x.note).slice(0, 3).map(x => <p key={x.path} class="soft small">{lastPart(x.path)}: {x.note}</p>)}
       <p class="row small"><button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Less' : 'More'}</button><span class="space" />
-        {open && changeable && <><button class="link" title="For an index that was deleted. What is there already stays as it is" onClick={onAgain}>Read from the beginning again</button><button class="link danger" onClick={onRemove}>Follow no longer</button></>}</p>
+        {open && changeable && <><button class="link" title="For an index that was deleted. What is there already stays as it is" onClick={onAgain}>Read from the beginning again</button><Sure label="Follow no longer" ask="What was read stays in the database." yes="Follow it no longer" onYes={onRemove} /></>}</p>
       {open && <>
         {changeable && <label class="row small keep">Keep documents <Keep value={shorter ?? f.keep_days} onValue={keep => { if (keep && keep < (f.keep_days ?? Infinity)) setShorter(keep); else { setShorter(undefined); if (keep !== f.keep_days) onPut(kept(f, keep)) } }} /></label>}
         {changeable && shorter && <Shorter follow={f} days={shorter} onYes={() => { onPut(kept(f, shorter), true); setShorter(undefined) }} onNo={() => setShorter(undefined)} />}
@@ -134,8 +134,14 @@ function FollowForm(p: { db: string; own: Own[] | null; databases: string[]; onA
     setBusy(true)
     setError('')
     try {
-      if (!allowed && mine) { await api.putDatabase({ ...mine, old: mine.name, manage: true }); p.onAllowed() }
-      await api.putFollow(kept({ on: true, db, path: path.trim(), index: to.trim(), from_start: start }, keep))
+      const f = kept({ on: true, db, path: path.trim(), index: to.trim(), from_start: start }, keep)
+      if (!allowed && mine) {
+        // (first whether it can be followed at all: else changes would be allowed for nothing)
+        await api.putFollow({ ...f, on: false })
+        await api.putDatabase({ ...mine, old: mine.name, manage: true })
+        p.onAllowed()
+      }
+      await api.putFollow(f)
       p.onDone()
     } catch (e) { setError((e as Error).message); setBusy(false) }
   }

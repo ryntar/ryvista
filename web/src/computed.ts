@@ -19,11 +19,16 @@ export const used = (formula: string, fields: Field[]): [string, From][] => fiel
   return how ? [[f.name, how] as [string, From]] : []
 })
 
-export const asField = (c: Computed): Field => ({ name: c.name, type: c.type, exact: c.name, nanos: false })
+export const asField = (c: Computed): Field => ({ name: c.name, type: c.type, exact: c.name, nanos: false, made: true })
 
-/** The fields of an index and those that are worked out from them. */
-export const withComputed = (fields: Field[], computed: Computed[]): Field[] =>
-  (computed.length ? [...fields.filter(f => !computed.some(c => c.name === f.name)), ...computed.map(asField)].sort((a, b) => (a.name < b.name ? -1 : 1)) : fields)
+/** The fields of an index and those that are worked out from them. A real field is never replaced: a link could make an error look like something else. */
+export const withComputed = (fields: Field[], computed: Computed[]): Field[] => {
+  const more = computed.filter(c => !fields.some(f => f.name === c.name))
+  return more.length ? [...fields, ...more.map(asField)].sort((a, b) => (a.name < b.name ? -1 : 1)) : fields
+}
+
+/** Those of them that `withComputed` took. The others must not be asked for either. */
+export const taken = (fields: Field[], computed: Computed[]) => computed.filter(c => fields.some(f => f.made && f.name === c.name))
 
 /** As the program takes them: what type comes out it finds itself. */
 export const sent = (computed: Computed[]) => computed.map(({ name, formula, from, zone }) => ({ name, formula, from, zone }))

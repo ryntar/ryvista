@@ -15,6 +15,7 @@ type Props = { view: View; stamp: string; fields: Field[]; time: Field | null; o
 export function Similar({ view, stamp, fields, time, onField, onFilter, onError }: Props) {
   const field = view.group === '-' || !fields.some(f => f.name === view.group) ? messageField(fields) : view.group
   const [found, setFound] = useState<{ lines: Line[]; read: number; total: number; part: boolean; from: number; to: number; field: string } | null>(null)
+  const [failed, setFailed] = useState(false)
   const [rare, setRare] = useState(false)
   const [all, setAll] = useState(false)
   const [open, setOpen] = useState('')
@@ -22,15 +23,18 @@ export function Similar({ view, stamp, fields, time, onField, onFilter, onError 
     if (!field) return
     const stop = new AbortController()
     const now = Date.now()
+    setFailed(false)
     api.drawn(view.db, scope(view, time, now), field, stop.signal).then((r: Some) => {
       setFound({ lines: linesOf(r.hits?.hits ?? [], field, time?.name ?? ''), read: r.hits?.hits?.length ?? 0, total: r.hits?.total?.value ?? 0, part: !!(r.timed_out || r._shards?.failed), field, ...bounds(view.range, now) })
-    }).catch(e => { if (!stop.signal.aborted) onError(e) })
+    }).catch(e => { if (!stop.signal.aborted) { setFailed(true); setFound(null); onError(e) } })
     return () => stop.abort()
   }, [stamp, field, time])
   const list = useMemo(() => { const p = patterns(found?.lines ?? []); return rare ? p.reverse() : p }, [found, rare])
   const texts = fields.filter(f => /^(text|match_only_text|keyword|wildcard)$/.test(f.type))
 
   if (!field) return <p class="soft empty">There is no text in these documents that could be compared.</p>
+  // (what went wrong is told above)
+  if (failed) return null
   if (!found) return <p class="soft empty">Reading the messages…</p>
   // (also those without this field: the rest of the documents has as many of them)
   const drawn = found.read

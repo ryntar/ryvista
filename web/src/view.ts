@@ -5,7 +5,7 @@ import { decodeRange, encodeRange, type Range } from './time.ts'
 export type Filter =
   | { op: 'is' | 'is_not'; field: string; value: string | number | boolean }
   | { op: 'one_of'; field: string; values: (string | number | boolean)[] }
-  | { op: 'between'; field: string; from: number | null; to: number | null }
+  | { op: 'between'; field: string; from: number | null; to: number | null; /** `to` itself no longer belongs to it. */ below?: true }
   /** A part of a map. */
   | { op: 'within'; field: string; top: number; left: number; bottom: number; right: number }
   | { op: 'exists' | 'missing'; field: string }
@@ -109,13 +109,13 @@ function filter(text: string): Filter | null {
     const edges = [value, to, ...rest]
     if (op === 'within' && edges.length === 4 && edges.every(x => typeof x === 'number')) return { op, field, top: edges[0]!, left: edges[1]!, bottom: edges[2]!, right: edges[3]! }
     const end = (x: unknown) => x === null || typeof x === 'number'
-    if (op === 'between' && end(value) && end(to) && !(value === null && to === null)) return { op, field, from: value as number | null, to: to as number | null }
+    if (op === 'between' && end(value) && end(to) && !(value === null && to === null)) return { op, field, from: value as number | null, to: to as number | null, ...(rest[0] === true && to !== null && { below: true as const }) }
   } catch { /* a link that was cut off */ }
   return null
 }
 
 function parts(f: Filter): unknown[] {
-  const rest = 'pattern' in f ? [f.pattern, f.words] : 'value' in f ? [f.value] : 'values' in f ? [f.values] : 'from' in f ? [f.from, f.to] : 'top' in f ? [f.top, f.left, f.bottom, f.right] : []
+  const rest = 'pattern' in f ? [f.pattern, f.words] : 'value' in f ? [f.value] : 'values' in f ? [f.values] : 'from' in f ? [f.from, f.to, ...(f.below ? [true] : [])] : 'top' in f ? [f.top, f.left, f.bottom, f.right] : []
   return [f.op, f.field, ...rest]
 }
 
@@ -133,7 +133,7 @@ export function words(f: Filter): [string, string] {
     case 'is': return ['', `: ${f.value}`]
     case 'is_not': return ['not ', `: ${f.value}`]
     case 'one_of': return ['', `: ${f.values.join(' or ')}`]
-    case 'between': return ['', f.from === null ? ` up to ${f.to}` : f.to === null ? ` from ${f.from}` : `: ${f.from} to ${f.to}`]
+    case 'between': return ['', f.to === null ? ` from ${f.from}` : f.from === null ? ` ${f.below ? 'below' : 'up to'} ${f.to}` : `: ${f.from} to ${f.below ? 'below ' : ''}${f.to}`]
     case 'within': return ['', ': a part of the map']
     // (a text is kept as its words: others may stand around them)
     case 'like': return ['', `${f.words ? ' with the words' : ' like'}: ${f.pattern}`]

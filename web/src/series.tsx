@@ -1,21 +1,24 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { short, ticks } from './panels.ts'
-import { endOf, moment, tick } from './time.ts'
+import { endOf, moment, tick, timeTicks } from './time.ts'
 
 /** `null`: there was nothing to measure at that time. The colour -1: the time that is compared with, always a line. */
 export type Series = { name: string; colour: number; values: (number | null)[] }
 type Props = {
   /** The start of each bar. */
   times: number[]; step: number; series: Series[]; stacked: boolean
+  /** The values are moments. */
+  date?: boolean
   onRange: (from: number, to: number) => void
 }
 
 const HEIGHT = 168
-const LEFT = 46
+const DAY = 24 * 3_600_000
 const BELOW = 20
 
 /** Lines, or bars put on each other, over time. */
-export function SeriesChart({ times, step, series, stacked, onRange }: Props) {
+export function SeriesChart({ times, step, series, stacked, date, onRange }: Props) {
+  const LEFT = date ? 104 : 46
   const box = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
   const [over, setOver] = useState<number | null>(null)
@@ -32,8 +35,11 @@ export function SeriesChart({ times, step, series, stacked, onRange }: Props) {
   const now = series.filter(s => s.colour >= 0)
   const lines = stacked ? series.filter(s => s.colour < 0) : series
   const sums = times.map((_, i) => now.reduce((sum, s) => sum + Math.max(0, s.values[i] ?? 0), 0))
-  const marks = ticks(Math.min(0, ...all), Math.max(0, ...(stacked ? sums : []), ...(stacked ? lines.flatMap(s => s.values).filter(v => v !== null) : all)))
+  // (moments have no zero anyone would want to see)
+  const marks = date && all.length ? timeTicks(Math.min(...all), Math.max(...all)) : ticks(Math.min(0, ...all), Math.max(0, ...(stacked ? sums : []), ...(stacked ? lines.flatMap(s => s.values).filter(v => v !== null) : all)))
   const [low, high] = [marks[0]!, marks[marks.length - 1]!]
+  const apart = marks[1]! - marks[0]!
+  const text = (v: number, unit = 1000) => (date ? moment(v, unit) : short(v))
   const y = (v: number) => 6 + (HEIGHT - 6) * (1 - (v - low) / (high - low || 1))
   const x = (i: number) => LEFT + i * slot
   const index = (e: PointerEvent) => Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.current!.getBoundingClientRect().left - LEFT) / slot)))
@@ -49,7 +55,7 @@ export function SeriesChart({ times, step, series, stacked, onRange }: Props) {
       onPointerCancel={() => setDrag(null)} onPointerLeave={() => setOver(null)}
     >
       <svg width={width} height={HEIGHT + BELOW} role="img" aria-label={`${series.map(s => s.name).join(', ')} over time`}>
-        {marks.map(m => <g key={m}><line class="grid" x1={LEFT} x2={width} y1={y(m)} y2={y(m)} /><text x={LEFT - 8} y={y(m) + 4} text-anchor="end">{short(m)}</text></g>)}
+        {marks.map(m => <g key={m}><line class="grid" x1={LEFT} x2={width} y1={y(m)} y2={y(m)} /><text x={LEFT - 8} y={y(m) + 4} text-anchor="end">{text(m, apart >= DAY ? DAY : apart >= 60_000 ? 60_000 : 1000)}</text></g>)}
         {drag && <rect class="drag" x={x(Math.min(...drag))} y="0" width={(Math.abs(drag[1] - drag[0]) + 1) * slot} height={HEIGHT} />}
         {over !== null && !drag && (stacked ? <rect class="over" x={x(over)} y="0" width={slot} height={HEIGHT} /> : <line class="cross" x1={x(over) + slot / 2} x2={x(over) + slot / 2} y1="0" y2={HEIGHT} />)}
         {stacked && times.map((t, i) => <g key={t}>{pile(now, i).map(([s, from, to, last]) => {
@@ -66,7 +72,7 @@ export function SeriesChart({ times, step, series, stacked, onRange }: Props) {
       {over !== null && times[over] !== undefined && (
         <div class={`tip at-side ${x(over) > width / 2 ? 'left' : ''}`} style={x(over) > width / 2 ? { right: `${width - x(over) + 8}px` } : { left: `${x(over) + slot + 8}px` }}>
           <div>{moment(times[over]!, step)} – {moment(endOf(times, over, step), step)}</div>
-          {series.map(s => <div key={s.name} class="key"><span class={`swatch ${s.colour < 0 ? 'past' : `b${s.colour}`}`} /><span class="name">{s.name}</span><b>{s.values[over] == null ? '–' : short(s.values[over]!)}</b></div>)}
+          {series.map(s => <div key={s.name} class="key"><span class={`swatch ${s.colour < 0 ? 'past' : `b${s.colour}`}`} /><span class="name">{s.name}</span><b>{s.values[over] == null ? '–' : text(s.values[over]!)}</b></div>)}
         </div>
       )}
     </div>

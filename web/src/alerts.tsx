@@ -7,8 +7,9 @@ import { readFields, type Field } from './fields.ts'
 import { FieldSelect, FormulaInput } from './panelform.tsx'
 import { measurable, metricOf, opName, opOf, OPS, short, stacks, type Op, SERIES } from './panels.ts'
 import { SeriesChart } from './series.tsx'
+import { Sure } from './sure.tsx'
 import { TargetForm, wayOf } from './targets.tsx'
-import { fill, moment, stepName } from './time.ts'
+import { endOf, fill, moment, stepName } from './time.ts'
 import { decodeView, START, words, withFilter, type View } from './view.ts'
 
 const MINUTE = 60_000
@@ -18,6 +19,8 @@ const EVERY = [10_000, 30_000, MINUTE, 5 * MINUTE, 15 * MINUTE, 60 * MINUTE, 144
 const PIECES = 48
 const length = (ms: number) => { const name = stepName(ms); return /^\d/.test(name) ? name : `1 ${name}` }
 const on = (n: number) => moment(n, 1000)
+/** What is written between two looks, and before the time of the second one, is seen by neither. */
+const gap = (a: Alert) => (a.every_ms > a.last_ms ? `It looks every ${stepName(a.every_ms)}, and only at the last ${stepName(a.last_ms)}: what comes in between is not seen.` : '')
 
 export const ringing = (l: AlertList | null) => l?.alerts.filter(a => a.alert.on && (a.status.state === 'ringing' || a.status.state === 'failed')).length ?? 0
 
@@ -69,9 +72,10 @@ function One({ alert: a, status: s, changeable, onEdit, onTurn, onRemove, onOpen
         {changeable && <><button class="quiet" onClick={onTurn}>{a.on ? 'Switch off' : 'Switch on'}</button><button class="quiet" onClick={onEdit}>Edit</button></>}</div>
       <p class="soft">{a.above ? 'More' : 'Less'} than <b>{short(a.limit)}</b> {measured(a)} in the last {stepName(a.last_ms)}{a.by && <>, for any <b>{a.by}</b></>}, {a.index} in {a.db}{a.query && <>, <code>{a.query}</code></>}{a.filters.map(f => `, ${words(f)[0]}${f.field}${words(f)[1]}`)}. Checked every {stepName(a.every_ms)}{a.send.length > 0 && `, tells ${a.send.join(', ')}`}.</p>
       {a.on && s.warning && <p class="warn-text">It cannot ring: {s.warning}.</p>}
+      {a.on && gap(a) && <p class="warn-text">{gap(a)}</p>}
       {a.on && !s.error && s.groups.length > 0 && <ul class="groups small">{s.groups.map(g => <li key={g.name}><button class="link" title="Show its documents" onClick={() => onOpen(g.name)}>{g.name || '(empty)'}</button> <b>{short(g.value)}</b> <span class="soft">since {on(g.since)}</span></li>)}</ul>}
       {a.on && (s.error ? <p class="error">{s.error}</p> : s.checked > 0 && <p><b>{s.value === null ? 'Nothing to measure' : a.by ? `${a.above ? 'At most' : 'At least'} ${short(s.value)}` : short(s.value)}</b> <span class="soft">at {on(s.checked)}, {name.toLowerCase()} since {on(s.since)}</span></p>)}
-      <p class="row small">{s.log.length > 0 && <button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>What happened</button>}<span class="space" />{open && changeable && <button class="link danger" onClick={onRemove}>Remove this alert</button>}</p>
+      <p class="row small">{s.log.length > 0 && <button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>What happened</button>}<span class="space" />{open && changeable && <Sure label="Remove this alert" ask={`Nobody is told of "${a.name}" any longer.`} yes="Remove it" onYes={onRemove} />}</p>
       {open && <ul class="log small">{s.log.map((l, i) => <li key={i}><span class="soft">{on(l.at)}</span> {l.text}</li>)}</ul>}
     </li>
   )
@@ -107,11 +111,12 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
           <select aria-label="More or less"  value={a.above ? 'more' : 'less'} onChange={e => set({ above: e.currentTarget.value === 'more' })}><option value="more">more than</option><option value="less">less than</option></select>
           <input type="number" step="any" required aria-label="The limit" value={Number.isNaN(a.limit) ? '' : a.limit} onInput={e => set({ limit: e.currentTarget.value === '' ? NaN : Number(e.currentTarget.value) })} />
         </div>
-        <label>in the last <select value={a.last_ms} onChange={e => set({ last_ms: Number(e.currentTarget.value) })}>{pick(LAST, a.last_ms).map(ms => <option key={ms} value={ms}>{length(ms)}</option>)}</select></label>
+        <label>in the last <select value={a.last_ms} onChange={e => { const last_ms = Number(e.currentTarget.value); set({ last_ms, every_ms: a.every_ms <= last_ms ? a.every_ms : EVERY.findLast(ms => ms <= last_ms) ?? a.every_ms }) }}>{pick(LAST, a.last_ms).map(ms => <option key={ms} value={ms}>{length(ms)}</option>)}</select></label>
         {!missing && <Before alert={exact} />}
         <label>Only documents with <input type="text" spellcheck={false} placeholder="all, or for example level:error" value={a.query} onInput={e => set({ query: e.currentTarget.value })} /></label>
         {a.filters.length > 0 && <p class="small soft">and {a.filters.map(f => `${words(f)[0]}${f.field}${words(f)[1]}`).join(', ')}</p>}
         <label>Check it every <select value={a.every_ms} onChange={e => set({ every_ms: Number(e.currentTarget.value) })}>{pick(EVERY, a.every_ms).map(ms => <option key={ms} value={ms}>{length(ms)}</option>)}</select></label>
+        {gap(a) && <p class="small warn-text">{gap(a)}</p>}
         {p.targets.length > 0 && <fieldset><legend>Tell this computer and</legend>{p.targets.map(t => <label key={t.name} class="row"><input type="checkbox" checked={a.send.includes(t.name)} onChange={e => set({ send: e.currentTarget.checked ? [...a.send, t.name] : a.send.filter(s => s !== t.name) })} />{t.name}</label>)}</fieldset>}
         <label>Name <input type="text" required maxLength={100} placeholder="for example: Many errors in the shop" value={a.name} onInput={e => set({ name: e.currentTarget.value })} /></label>
         {error && <p class="error" role="alert">{error}</p>}
@@ -123,7 +128,8 @@ export function AlertForm(p: { alert: Alert; old?: string; targets: Target[]; on
 
 /** What the number was before, in pieces of the same length: a limit is hard to choose without it. */
 function Before({ alert: a }: { alert: Alert }) {
-  const [got, setGot] = useState<{ times: number[]; lines: { name: string; values: (number | null)[] }[]; step: number } | null>(null)
+  const [got, setGot] = useState<{ times: number[]; lines: { name: string; values: (number | null)[] }[]; step: number; /** Which of them lie in that time as a whole. */ whole: boolean[] } | null>(null)
+  const [error, setError] = useState('')
   const op = opOf(a.metric).op
   const key = JSON.stringify([a.db, a.index, a.query, a.filters, a.metric, a.last_ms, a.by])
   useEffect(() => {
@@ -135,21 +141,25 @@ function Before({ alert: a }: { alert: Alert }) {
       api.chart(a.db, { scope, metric: a.metric, over: { interval_ms: a.last_ms, time_zone: ZONE }, ...(a.by && { split: { field: a.by, size: SERIES } }) }, stop.signal).then(r => {
         const all = a.by ? (r.aggregations?.split?.buckets ?? []).map(b => ({ name: String(b.key_as_string ?? b.key), points: b.time?.buckets ?? [] })) : [{ name: 'Measured', points: r.aggregations?.time?.buckets ?? [] }]
         const times = fill(new Map(all.flatMap(l => l.points.map(b => [b.key, 0] as const))), from, to, a.last_ms).map(b => b.at)
-        setGot({ times, step: a.last_ms, lines: all.map(l => {
+        setError('')
+        setGot({ times, step: a.last_ms, whole: times.map((t, i) => t >= from && endOf(times, i, a.last_ms) <= to), lines: all.map(l => {
           const points = new Map(l.points.map(b => [b.key, numberOf(b, op === 'count')]))
           return { name: l.name, values: times.map(t => points.get(t) ?? (stacks({ op }) ? 0 : null)) }
         }) })
-      }, () => stop.signal.aborted || setGot(null))
+      }, e => { if (!stop.signal.aborted) { setGot(null); setError((e as Error).message) } })
     }, 250)
     return () => { clearTimeout(timer); stop.abort() }
   }, [key])
   const series = useMemo(() => got && [...got.lines.map((l, colour) => ({ ...l, colour })), ...(Number.isFinite(a.limit) ? [{ name: 'Limit', colour: -1, values: got.times.map(() => a.limit) }] : [])], [got, a.limit])
+  if (error) return <p class="small error before">It cannot be shown what it was before: {error}</p>
   if (!got || !series) return <p class="soft small before">Looking at what it was before…</p>
   const passed = (v: number | null | undefined) => v != null && (a.above ? v > a.limit : v < a.limit)
-  const over = got.times.filter((_, i) => got.lines.some(l => passed(l.values[i]))).length
+  // (the first and the last piece are not there as a whole: they would always be below a limit)
+  const pieces = got.whole.filter(Boolean).length
+  const over = got.times.filter((_, i) => got.whole[i] && got.lines.some(l => passed(l.values[i]))).length
   return (
     <div class="before">{a.by && <ul class="legend">{got.lines.map((l, i) => <li key={l.name} class="line-of"><span class={`swatch b${i}`} /><span class="name">{l.name || '(empty)'}</span></li>)}</ul>}<SeriesChart times={got.times} step={got.step} series={series} stacked={false} onRange={() => {}} />
-      <p class="soft small">{Number.isFinite(a.limit) ? (over ? `It would have been over the limit in ${over} of these ${got.times.length} pieces of time.` : 'It would not have rung in this time.').replace('over', a.above ? 'over' : 'below') : 'This is what it was before.'}</p></div>
+      <p class="soft small">{Number.isFinite(a.limit) ? (over ? `It would have been over the limit in ${over} of these ${pieces} pieces of time.` : 'It would not have rung in this time.').replace('over', a.above ? 'over' : 'below') : 'This is what it was before.'}</p></div>
   )
 }
 

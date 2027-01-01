@@ -86,8 +86,11 @@ class Objects {
   private depth = 0
   private quoted = false
   private escaped = false
-  private at = 0;
+  private at = 0
+  /** What stands between the objects, and is none. */
+  private stray = '';
 
+  /** Objects, and what is there beside them. */
   * take(text: string): Generator<string> {
     this.text += text
     let begin = this.depth > 0 ? 0 : -1
@@ -97,13 +100,20 @@ class Objects {
         if (this.escaped) this.escaped = false
         else if (c === '\\') this.escaped = true
         else if (c === '"') this.quoted = false
+        if (!this.depth && this.stray.length < 120) this.stray += c
+      } else if (c === '{') { if (this.depth++ === 0) { yield* this.left(); begin = this.at } }
+      else if (!this.depth) {
+        if (/[,[\]]/.test(c)) yield* this.left()
+        else if (!/\s/.test(c) && this.stray.length < 120) this.stray += c
+        this.quoted = c === '"'
       } else if (c === '"') this.quoted = true
-      else if (c === '{') { if (this.depth++ === 0) begin = this.at }
       else if (c === '}' && this.depth > 0 && --this.depth === 0) { yield this.text.slice(begin, this.at + 1); begin = -1 }
     }
     this.text = begin < 0 ? '' : this.text.slice(begin)
     this.at = this.text.length
   }
+
+  * left(): Generator<string> { if (this.stray) yield this.stray; this.stray = '' }
 
   get open() { return this.depth > 0 }
 }
@@ -143,6 +153,7 @@ export async function* records(pieces: AsyncIterable<string>, shape: Shape): Asy
   if (shape.kind === 'array') {
     const all = new Objects()
     for await (const p of pieces) for (const text of all.take(begin(p))) yield object(text)
+    for (const text of all.left()) yield object(text)
     if (all.open) yield { bad: 'The file ends in the middle of a document' }
     return
   }
@@ -192,7 +203,7 @@ class Logs {
     if (access && at) {
       yield* this.end()
       const [, ip, user, , method, path, , status, size, from, agent] = access
-      const doc: Doc = { '@timestamp': at, message: line, client_ip: ip, status, ...(method && { method, path }), ...(size !== '-' && { bytes: size }), ...(user !== '-' && { user }), ...(from && from !== '-' && { referrer: from }), ...(agent && agent !== '-' && { user_agent: agent }) }
+      const doc: Doc = { '@timestamp': at, message: line, ...(isIp(ip!) ? { client_ip: ip } : { client: ip }), status, ...(method && { method, path }), ...(size !== '-' && { bytes: size }), ...(user !== '-' && { user }), ...(from && from !== '-' && { referrer: from }), ...(agent && agent !== '-' && { user_agent: agent }) }
       yield { doc }
       return
     }
@@ -261,11 +272,13 @@ export function dateOf(text: string): string | null {
   if (m) {
     const mo = MONTHS.indexOf(m[1]!.toLowerCase())
     if (mo < 0) return null
-    // (these have no year: it is the last one in which this is not in the future)
+    // (these have no year: it is the last one in which this is not in the future, and for 29 February that may be long ago)
     const now = new Date()
-    const at = (y: number) => local(y, mo + 1, +m![2]!, +m![3]!, +m![4]!, +m![5]!, 0, '')
-    const here = at(now.getFullYear())
-    return here && Date.parse(here) > now.getTime() + 86_400_000 ? at(now.getFullYear() - 1) : here
+    for (let back = 0; back <= 8; back++) {
+      const at = local(now.getFullYear() - back, mo + 1, +m[2]!, +m[3]!, +m[4]!, +m[5]!, 0, '')
+      if (at && Date.parse(at) <= now.getTime() + 86_400_000) return at
+    }
+    return null
   }
   m = /^(\d{10})(?:\.(\d{1,6}))?$/.exec(t)
   if (m) return new Date(Number(m[1]) * 1000 + Number((m[2] ?? '').padEnd(3, '0').slice(0, 3))).toISOString()
@@ -321,10 +334,8 @@ export function typesOf(docs: Doc[]): [string, Type][] {
 
 /** A document as it is sent: times in the form the database reads, and the words of a table as the numbers they are. */
 export function ready(doc: Doc, types: Map<string, Type | ''>): Doc {
-  const out: Doc = {}
-  for (const [k, v] of Object.entries(doc)) {
+  return Object.fromEntries(Object.entries(doc).filter(([k]) => types.get(k) !== '').map(([k, v]) => {
     const type = types.get(k)
-    if (type === '') continue
     const one = (x: unknown): unknown => {
       if (typeof x === 'string' && type === 'long') return whole(x) ?? x
       if (typeof x === 'string' && type === 'double' && isNumber(x)) return Number(x)
@@ -332,9 +343,8 @@ export function ready(doc: Doc, types: Map<string, Type | ''>): Doc {
       if (type === 'date' && (typeof x === 'string' || typeof x === 'number')) return dateOf(String(x)) ?? x
       return x
     }
-    out[k] = Array.isArray(v) ? v.map(one) : one(v)
-  }
-  return out
+    return [k, Array.isArray(v) ? v.map(one) : one(v)]
+  }))
 }
 
 /** How the letters of a file may be written. */

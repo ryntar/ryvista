@@ -24,8 +24,8 @@ async function* one(text: string) { yield text }
 async function look(start: string, shape: Shape, whole: boolean): Promise<Sample> {
   const all = []
   for await (const r of records(one(start), shape)) if (all.push(r) >= SAMPLE) break
-  // (the last one was cut off with the text)
-  if (!whole && all.length > 1 && all.length < SAMPLE) all.pop()
+  // (the last one was cut off with the text. Of JSON it is no document then, and the one before it is whole)
+  if (!whole && all.length > 1 && all.length < SAMPLE && (shape.kind === 'csv' || shape.kind === 'text' || 'bad' in all.at(-1)!)) all.pop()
   const docs = all.flatMap(r => ('doc' in r ? [r.doc] : []))
   const why = all.flatMap(r => ('bad' in r ? [r.bad] : []))
   return { shape, docs, bad: why.length, why: why[0] ?? '', types: new Map(typesOf(docs)) }
@@ -92,7 +92,11 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
       show()
     }
     try {
-      if (!there) await api.manage(db, { do: 'create_index', index: name, shards: 1, replicas: 0, fields: [...types].filter((t): t is [string, Type] => t[1] !== '' && !t[0].includes('.')) })
+      if (!there) {
+        await api.manage(db, { do: 'create_index', index: name, shards: 1, fields: [...types].filter((t): t is [string, Type] => t[1] !== '' && !t[0].includes('.')) })
+        // (when the first documents do not arrive, the next try finds the index there)
+        setNames(n => [...n, name])
+      }
       // (in an index that is there its own types count: what it keeps as words stays as it is written)
       else {
         const own = new Map(readFields(await api.fields(db, name)).map(f => [f.name, f.type]))
@@ -132,10 +136,10 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
         {error && <p class="error" role="alert">{error}</p>}
         {state ? <>
           <progress max={file.size} value={ended === 'Done' ? file.size : Math.min(state.read, file.size)} aria-label="How much of the file was read" />
-          <p role="status"><b>{number.format(state.written)}</b> documents written{ended ? '' : `, ${bytes(state.read)} of ${bytes(file.size)} read`}{ended && ended !== 'Done' && <>. {ended}</>}</p>
+          <p role="status"><b>{number.format(state.written)}</b> {state.written === 1 ? 'document' : 'documents'} written{ended ? '' : `, ${bytes(state.read)} of ${bytes(file.size)} read`}{ended && ended !== 'Done' && <>. {ended}</>}</p>
           {state.odd && <p class="warn-text small">Some letters could not be read and stand there as {UNREAD}: this file may have another encoding.</p>}
           {state.note && <p class="warn-text small">{state.note}</p>}
-          {state.failed + state.bad > 0 && <div class="small"><p class="warn-text">{number.format(state.failed + state.bad)} were left out:</p><ul class="log">{state.reasons.map(r => <li key={r}>{r}</li>)}</ul></div>}
+          {state.failed + state.bad > 0 && <div class="small"><p class="warn-text">{number.format(state.failed + state.bad)} left out:</p><ul class="log">{state.reasons.map(r => <li key={r}>{r}</li>)}</ul></div>}
           <div class="row">{busy ? <button type="button" class="second" onClick={() => running.current?.abort()}>Stop</button>
             : <><button type="button" class="primary" disabled={!state.written} onClick={finish}>Look at the documents</button><button type="button" class="link" onClick={() => dialog.current!.close()}>Close</button></>}</div>
         </> : !sample ? !error && <p class="soft">Looking into the file…</p> : <>
@@ -168,11 +172,13 @@ export function Loader({ db, file, onDone, onClose }: { db: string; file: File; 
 export function LoadButton({ db, allowed, own, onKibana, onAllowed, onDone, plain }: { db: string; allowed: boolean; own?: Own | undefined; onKibana: (file: File) => void; onAllowed: () => void; onDone: Loaded; plain?: boolean }) {
   const [file, setFile] = useState<File | null>(null)
   const [asking, setAsking] = useState<File | null>(null)
-  const [over, setOver] = useState(false)
+  const [over, setOver] = useState('')
   const [error, setError] = useState('')
   const input = useRef<HTMLInputElement>(null)
-  const take = async (f: File | undefined) => {
+  const take = async (files: FileList | null | undefined) => {
+    const f = files?.[0]
     if (!f) return
+    if (files.length > 1) { setOver('One file at a time, please'); setTimeout(() => setOver(''), 3000); return }
     // (dashboards that were exported from Kibana are no documents)
     const start = await f.slice(0, 1 << 20).text().catch(() => '')
     if (isKibana(start)) onKibana(f)
@@ -182,9 +188,9 @@ export function LoadButton({ db, allowed, own, onKibana, onAllowed, onDone, plai
   latest.current = take
   useEffect(() => {
     const files = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files') && !document.querySelector('dialog[open]')
-    const move = (e: DragEvent) => { if (files(e)) { e.preventDefault(); setOver(true) } }
-    const leave = (e: DragEvent) => { if (!e.relatedTarget) setOver(false) }
-    const drop = (e: DragEvent) => { if (!files(e)) return; e.preventDefault(); setOver(false); void latest.current(e.dataTransfer!.files[0]) }
+    const move = (e: DragEvent) => { if (files(e)) { e.preventDefault(); setOver('Drop a CSV, JSON or log file here') } }
+    const leave = (e: DragEvent) => { if (!e.relatedTarget) setOver('') }
+    const drop = (e: DragEvent) => { if (!files(e)) return; e.preventDefault(); setOver(''); void latest.current(e.dataTransfer!.files) }
     addEventListener('dragover', move); addEventListener('dragleave', leave); addEventListener('drop', drop)
     return () => { removeEventListener('dragover', move); removeEventListener('dragleave', leave); removeEventListener('drop', drop) }
   }, [])
@@ -194,8 +200,8 @@ export function LoadButton({ db, allowed, own, onKibana, onAllowed, onDone, plai
   return (
     <>
       <button type="button" class={plain ? 'link' : 'second'} onClick={() => input.current!.click()}>Load a file</button>
-      <input ref={input} type="file" hidden accept=".csv,.tsv,.json,.ndjson,.jsonl,.log,.txt,.gz" onChange={e => { void take(e.currentTarget.files?.[0]); e.currentTarget.value = '' }} />
-      {over && <div class="drop"><p>Drop a CSV, JSON or log file here</p></div>}
+      <input ref={input} type="file" hidden accept=".csv,.tsv,.json,.ndjson,.jsonl,.log,.txt,.gz" onChange={e => { void take(e.currentTarget.files).finally(() => { input.current!.value = '' }) }} />
+      {over && <div class="drop" role="status"><p>{over}</p></div>}
       {asking && <Allow db={db} error={error} onYes={allow} onClose={() => setAsking(null)} />}
       {file && <Loader db={db} file={file} onClose={() => setFile(null)} onDone={(i, r) => { setFile(null); onDone(i, r) }} />}
     </>

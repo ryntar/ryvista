@@ -14,13 +14,14 @@ import { LogFiles, stuck, useFollows } from './follow.tsx'
 import { Importer } from './importer.tsx'
 import { LoadButton, type Loaded } from './loader.tsx'
 import { Similar } from './similar.tsx'
-import { COMPUTED, encodeComputed, sent, withComputed, type Computed } from './computed.ts'
+import { COMPUTED, encodeComputed, sent, taken, withComputed, type Computed } from './computed.ts'
 import { ComputedForm } from './computedform.tsx'
 import { Manage } from './manage.tsx'
 import { Overview } from './overview.tsx'
 import { List, SavedMenu } from './savedmenu.tsx'
 import { readFields, sortOf, timeField, usualColumns, type Field } from './fields.ts'
 import { EVERY, Follower, merge, nameOf, timeOf, type Hit } from './live.ts'
+import { useFile } from './saved.ts'
 import { IndexList, SignIn } from './pickers.tsx'
 import { Sidebar } from './sidebar.tsx'
 import { Table } from './table.tsx'
@@ -28,6 +29,8 @@ import { bounds, fill, step } from './time.ts'
 import { decodeView, encodeView, START, withFilter, type Filter, type Page, type View } from './view.ts'
 
 const PAGE = 100
+/** The most rows of one search. Each stays in the page, and nobody reads on to the ten thousandth. */
+const ROWS = 10_000
 /** How many rows the live view keeps. */
 const KEEP = 1000
 /** The documents shown before and after one. */
@@ -69,6 +72,7 @@ export function App() {
     try {
       const s = await api.setup()
       if (s.own && !location.hash && last()) { history.replaceState(null, '', last()); dispatchEvent(new PopStateEvent('popstate')) }
+      if (s.own) useFile(s.saved)
       setSetup(s)
     } catch (e) { setError((e as Error).message) }
   }, [])
@@ -103,6 +107,13 @@ export function App() {
   /** Changes were switched on. What was open stays open, and when it needs a new sign-in, that is asked for. */
   const allowed = () => { void begin(); void api.info(db).then(setInfo, e => setError((e as Error).message)) }
 
+  const ready = info?.state === 'ready'
+  // (alerts and log files belong to all databases: one that does not answer must not hide them)
+  const shown = (p: Page) => (p === 'alerts' ? setup?.alerts : p === 'files' ? setup?.follows : p === 'search' || (ready && (p === 'console' || p === 'esql' ? setup?.console : p !== 'manage' || info.manage)))
+  const pages = setup?.databases.length && (ready || setup.alerts || setup.follows) ? PAGES.filter(([p]) => shown(p)) : []
+  // (someone who has not signed in gets lists with nothing in them)
+  const open = setup && (own || info?.state !== 'sign_in')
+  const [told, setTold] = useState(false)
   const [importing, setImporting] = useState<{ file?: File } | null>(null)
   const mine = own?.find(d => d.name === db)
   const loaded: Loaded = (index, range) => change({ ...START, db, index, ...(range && { range }) })
@@ -117,24 +128,25 @@ export function App() {
           ? <select aria-label="Database" value={db} onChange={e => change({ ...START, db: e.currentTarget.value })}>{setup.databases.map(d => <option key={d}>{d}</option>)}</select>
           : <span class="soft name">{db}</span>}
         {product && <span class="soft product">{product}</span>}
-        {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => (p !== 'console' && p !== 'esql') || setup?.console).filter(([p]) => (p !== 'alerts' || setup?.alerts) && (p !== 'files' || setup?.follows) && (p !== 'manage' || info.manage)).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}{p === 'alerts' && ringing(alerts) > 0 && <span class="badge" title="Alerts that ring or cannot be checked">{ringing(alerts)}</span>}{p === 'files' && stuck(follows) > 0 && <span class="badge" title="Files that are not read">{stuck(follows)}</span>}</button>)}</nav>}
+        {pages.length > 0 && <nav class="pages">{pages.map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}{p === 'alerts' && ringing(alerts) > 0 && <span class="badge" title="Alerts that ring or cannot be checked">{ringing(alerts)}</span>}{p === 'files' && stuck(follows) > 0 && <span class="badge" title="Files that are not read">{stuck(follows)}</span>}</button>)}</nav>}
         <span class="space" />
-        {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} desktop={!!own} onImport={() => setImporting({})} />}
+        {info?.state === 'ready' && <SavedMenu links={info.links ?? []} desktop={!!own} onImport={() => setImporting({})} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
         {own && own.length > 0 && <Databases own={own} onDone={listed} />}
         <Theme />
       </header>
+      {setup && setup.lost.length > 0 && !told && <div class="banner lost row" role="alert"><span>{setup.lost.map(t => <span key={t}>{t} </span>)}</span><span class="space" /><button class="link" onClick={() => setTold(true)}>All right</button></div>}
       <Safe at={`${page} ${db} ${visit}`}>{own && !setup?.databases.length ? <main class="center"><div class="card"><DatabaseForm key={own[0]?.name} {...(own[0] && { old: own[0] })} onDone={listed} /></div></main>
+        : open && page === 'alerts' ? (alerts ? <Alerts list={alerts} onChange={askAlerts} change={change} /> : <main class="center"><p class="soft">{setup.alerts ? 'Loading…' : 'There are no alerts here.'}</p></main>)
+        : open && page === 'files' ? (follows ? <LogFiles list={follows} db={db} own={own} databases={setup.databases} onChange={askFollows} onAllowed={allowed} change={change} /> : <main class="center"><p class="soft">{setup.follows ? 'Loading…' : 'No files are followed here.'}</p></main>)
         : error ? <main class="center"><div class="card message" role="alert"><h1>{db ? `No connection to ${db}` : 'Something is wrong'}</h1><p>{error}</p><button class="primary" onClick={() => (setup ? again() : location.reload())}>Try again</button></div></main>
         : !setup || !info ? <main class="center"><p class="soft">Connecting…</p></main>
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
-        : page === 'alerts' ? (alerts ? <Alerts list={alerts} onChange={askAlerts} change={change} /> : <main class="center"><p class="soft">{setup.alerts ? 'Loading…' : 'There are no alerts here.'}</p></main>)
-        : page === 'files' ? (follows ? <LogFiles list={follows} db={db} own={own} databases={setup.databases} onChange={askFollows} onAllowed={allowed} change={change} /> : <main class="center"><p class="soft">{setup.follows ? 'Loading…' : 'No files are followed here.'}</p></main>)
         : page === 'manage' ? (info.manage ? <Manage key={`${db}/${visit}`} db={db} loader={loader} onSignIn={again} /> : <main class="center"><p class="soft">Changes are switched off for this database.{own && ' You can switch them on under "Databases".'}</p></main>)
         : page === 'overview' ? <Overview key={`${db}/${visit}`} db={db} onIndex={index => change({ ...START, db, index })} onSignIn={again} />
-        : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
+        : page === 'console' ? (setup.console ? <Console key={`${db}/${visit}`} db={db} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">The console is switched off here.</p></main>)
         : page === 'esql' ? (setup.console ? <Esql key={`${db}/${visit}`} view={view} change={change} desktop={!!own} onSignIn={again} /> : <main class="center"><p class="soft">ES|QL is switched off here.</p></main>)
-        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} />{loader && <p class="row load-row">{loader}<span class="soft small">CSV, JSON or a log: it becomes an index. You can also drop it here.</span></p>}{follows?.changeable && <p class="row load-row"><button type="button" class="second" onClick={() => change({ page: 'files' })}>Follow a log file</button><span class="soft small">Each line that comes can be searched at once.</span></p>}<List links={setup.links} /></div></main>
+        : !view.index ? <main class="center"><div class="card choose"><h1>What do you want to look at?</h1><IndexList db={db} index="" onIndex={index => change({ index })} />{loader && <p class="row load-row">{loader}<span class="soft small">CSV, JSON or a log: it becomes an index. You can also drop it here.</span></p>}{follows?.changeable && <p class="row load-row"><button type="button" class="second" onClick={() => change({ page: 'files' })}>Follow a log file</button><span class="soft small">Each line that comes can be searched at once.</span></p>}<List links={info.links ?? []} desktop={!!own} /></div></main>
         : <Work key={`${db}/${visit}`} setup={setup} view={view} change={change} onSignIn={again} onImport={() => setImporting({})} />}</Safe>
       {importing && info?.state === 'ready' && <Importer db={db} {...importing} onClose={() => setImporting(null)} onDone={hash => { setImporting(null); change(decodeView(hash)) }} />}
     </>
@@ -169,16 +181,26 @@ function Work(p: { setup: Setup; view: View; change: Change; onSignIn: () => voi
   }, [db, index])
   const made = p.view.computed.map(encodeComputed).join('\n')
   const list = useMemo(() => (fields?.index === index ? withComputed(fields.list, p.view.computed) : null), [fields, index, made])
+  // (a link cannot put a formula in the place of a real field, and people hear that it tried)
+  const left = list ? p.view.computed.filter(c => !taken(list, [c]).length).map(c => c.name).join(', ') : ''
+  const view = useMemo(() => (left && list ? { ...p.view, computed: taken(list, p.view.computed) } : p.view), [p.view, left, list])
   const time = useMemo(() => (list ? timeField(list, wanted) : null), [list, wanted])
   if (error) return <main class="explore"><AskBar {...p} fields={null} time={null} busy={false} onAgain={p.onSignIn} /><p class="banner error" role="alert">{error}</p></main>
-  return p.view.page === 'dashboard' ? <Dashboard {...p} fields={list} time={time} /> : <Explore {...p} list={list} time={time} />
+  return (
+    <>
+      {left && <p class="banner lost" role="status">These indices have {left.includes(', ') ? 'fields' : 'a field'} called {left}. What is in the documents is shown, and not the formula of the same name in this view.</p>}
+      {view.page === 'dashboard' ? <Dashboard {...p} view={view} fields={list} time={time} /> : <Explore {...p} view={view} list={list} time={time} />}
+    </>
+  )
 }
 
 function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; view: View; change: Change; onSignIn: () => void; list: Field[] | null; time: Field | null }) {
   const { db, index } = view
   const [hits, setHits] = useState<Hit[] | null>(null)
-  const [cursor, setCursor] = useState<{ pit: string; after: unknown[] } | null>(null)
+  /** `now`: when it was searched. The pages after the first belong to the same time. */
+  const [cursor, setCursor] = useState<{ pit: string; after: unknown[]; now: number } | null>(null)
   const [chart, setChart] = useState<Bars | null>(null)
+  const [undrawn, setUndrawn] = useState('')
   const [total, setTotal] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [moreBusy, setMoreBusy] = useState(false)
@@ -220,6 +242,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     const counts = new Map((r.aggregations?.time?.buckets ?? []).map(b => [b.key, b.doc_count]))
     setChart({ bars: fill(counts, from, to, ms), step: ms, from, to })
     setTotal(r.hits?.total?.value ?? 0)
+    setUndrawn('')
     const w = warning(r)
     if (w) setNote(w)
   }, [db, time, view])
@@ -230,14 +253,14 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     running.current?.abort()
     const stop = (running.current = new AbortController())
     leave()
-    setBusy(true); setError(''); setNote(''); setNewest(null)
+    setBusy(true); setError(''); setNote(''); setNewest(null); setUndrawn('')
     const now = Date.now()
     const table = api.search(db, { scope: scope(view, time, now), size: PAGE, oldest_first: view.oldestFirst, ...(sort && { sort }) }, stop.signal).then(async r => {
       if (stop.signal.aborted) { if (r.pit_id) api.close(db, r.pit_id); return }
       const found = r.hits?.hits ?? []
       pit.current = r.pit_id ?? ''
       setHits(found)
-      setCursor(found.length === PAGE && r.pit_id ? { pit: r.pit_id, after: found.at(-1)!.sort } : null)
+      setCursor(found.length === PAGE && r.pit_id ? { pit: r.pit_id, after: found.at(-1)!.sort, now } : null)
       const w = warning(r)
       if (w) setNote(w)
       if (!found.length && time) {
@@ -248,8 +271,16 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
         if (hit && !stop.signal.aborted) setNewest(timeOf(hit))
       }
     })
-    Promise.all([table, draw(stop.signal)]).catch(e => { if (!stop.signal.aborted) { failed(e); setHits([]); setCursor(null); setChart(null); setTotal(null) } })
-      .finally(() => { if (!stop.signal.aborted) setBusy(false) })
+    // (each for itself: documents that were found stay when only the picture of them fails)
+    const listed = table.catch(e => { if (!stop.signal.aborted) { failed(e); setHits([]); setCursor(null) } })
+    const pictured = draw(stop.signal).catch(e => {
+      if (stop.signal.aborted) return
+      setChart(null)
+      setTotal(null)
+      if (e instanceof Refused && e.status === 401) failed(e)
+      else setUndrawn((e as Error).message)
+    })
+    Promise.all([listed, pictured]).finally(() => { if (!stop.signal.aborted) setBusy(false) })
     return () => stop.abort()
   }, [wanted, list, time, turn])
   useEffect(() => { addEventListener('pagehide', leave); return () => { removeEventListener('pagehide', leave); leave() } }, [leave])
@@ -259,7 +290,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     const signal = running.current?.signal
     setMoreBusy(true)
     try {
-      const r = await api.search(db, { scope: scope(view, time, Date.now()), size: PAGE, oldest_first: view.oldestFirst, ...(sort && { sort }), cursor }, signal)
+      const r = await api.search(db, { scope: scope(view, time, cursor.now), size: PAGE, oldest_first: view.oldestFirst, ...(sort && { sort }), cursor: { pit: cursor.pit, after: cursor.after } }, signal)
       if (!signal?.aborted) {
         const found = r.hits?.hits ?? []
         pit.current = r.pit_id ?? pit.current
@@ -268,7 +299,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
           const names = new Set((h ?? []).map(nameOf))
           return [...(h ?? []), ...found.filter(x => !names.has(nameOf(x)))]
         })
-        setCursor(found.length === PAGE ? { pit: r.pit_id ?? cursor.pit, after: found.at(-1)!.sort } : null)
+        setCursor(found.length === PAGE ? { pit: r.pit_id ?? cursor.pit, after: found.at(-1)!.sort, now: cursor.now } : null)
       }
     } catch (e) {
       if (!signal?.aborted) {
@@ -338,7 +369,11 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   const onFilter = useCallback((f: Filter) => change(v => ({ filters: withFilter(v.filters, f) })), [change])
   const usual = useRef(columns)
   usual.current = columns
-  const onColumn = useCallback((name: string) => change(() => ({ columns: usual.current.includes(name) ? usual.current.filter(c => c !== name) : [...usual.current, name] })), [change])
+  // (without any column the usual ones come back: the last of them stays, unless there are no usual ones)
+  const locked = columns.length === 1 && !!list && usualColumns(list).length > 0
+  const fixed = useRef(locked)
+  fixed.current = locked
+  const onColumn = useCallback((name: string) => fixed.current && usual.current.includes(name) || change(() => ({ columns: usual.current.includes(name) ? usual.current.filter(c => c !== name) : [...usual.current, name] })), [change])
   const near = useRef<(hit: Hit, signal: AbortSignal) => Promise<Hit[]>>(null!)
   near.current = async (hit, signal) => {
     const at = timeOf(hit)
@@ -376,7 +411,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
       {late && <p class="banner error" role="alert">{late} New documents are looked for again in a moment.</p>}
       {live?.behind && <p class="banner" role="status">More is written than can be followed. Add a filter to see everything.</p>}
       <div class={`body ${side ? 'with-side' : ''}`}>
-        {list && <Sidebar db={db} fields={list} columns={columns} stamp={`${wanted} ${turn}`} scope={() => scope(view, time, Date.now())} onFilter={onFilter} onColumn={onColumn} computed={view.computed} onCompute={old => setMaking(old ? { old } : {})} />}
+        {list && <Sidebar db={db} fields={list} columns={columns} locked={locked} stamp={`${wanted} ${turn}`} scope={() => scope(view, time, Date.now())} onFilter={onFilter} onColumn={onColumn} computed={view.computed} onCompute={old => setMaking(old ? { old } : {})} />}
         <section class="results">
           <div class="row status" aria-live="polite">
             <button class="quiet only-small" aria-expanded={side} onClick={() => setSide(!side)}>Fields</button>
@@ -388,6 +423,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
             {setup.own && time && <button class="quiet" onClick={alert}>Alert</button>}
             {list && hits && hits.length > 0 && <Export desktop={!!setup.own} db={db} index={index} scope={() => scope(view, time, Date.now())} time={time} columns={columns} fields={list} sort={sort} oldestFirst={view.oldestFirst} />}
           </div>
+          {undrawn && !error && <p class="banner error" role="alert">How many there are over time cannot be shown: {undrawn}</p>}
           {time && chart && <Chart {...chart} loading={busy} onRange={(from, to) => change({ range: { from, to }, live: false })} />}
           {hits === null ? !error && <p class="soft empty">Loading…</p> : hits.length === 0 ? !busy && !error && (
             <div class="empty"><h2>Nothing found</h2>
@@ -395,7 +431,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
                 : <p class="soft">{view.query || view.filters.length ? 'No document fits this search.' : 'There are no documents.'}</p>}
             </div>
           ) : view.group && list ? <Similar view={view} stamp={`${wanted} ${turn}`} fields={list} time={time} onError={failed} onField={group => change({ group })} onFilter={(f, show) => change(v => ({ filters: withFilter(v.filters, f), ...(show && { group: '' }) }))} />
-            : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={!!cursor && !following} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
+            : <div class="scroll"><Table hits={hits} fields={list ?? []} columns={columns} time={time} sort={view.sort} oldestFirst={view.oldestFirst} picked={picked} onPick={onPick} more={!!cursor && !following && hits.length < ROWS} end={cursor && hits.length >= ROWS ? `These are the first ${number.format(ROWS)}. Narrow the search to see others, or save all of them into a file.` : 'That is all'} locked={locked} loading={moreBusy} onMore={more} onSort={onSort} onFilter={onFilter} onColumn={onColumn} onAround={onAround} /></div>}
         </section>
       </div>
       {alerting && <AlertForm alert={alerting} targets={targets} onClose={() => setAlerting(null)} onDone={() => { setAlerting(null); change({ page: 'alerts' }) }} />}

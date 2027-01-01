@@ -14,6 +14,7 @@ export function Chart(p: { bars: Bar[]; step: number; from: number; to: number; 
   const [drag, setDrag] = useState<[number, number] | null>(null)
   const [asTable, setAsTable] = useState(false)
   useEffect(() => {
+    if (asTable) return
     const look = new ResizeObserver(([e]) => setWidth(Math.floor(e!.contentRect.width)))
     look.observe(box.current!)
     return () => look.disconnect()

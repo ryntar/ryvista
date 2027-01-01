@@ -58,10 +58,8 @@ export function Importer({ db, file: given, onDone, onClose }: { db: string; fil
   const nameless = !!found?.unknown.length
 
   const finish = () => {
-    for (const b of chosen) {
-      if (!save({ name: b.name, view: encodeView({ ...settled(b).view, db }) })) { setError('This browser does not let pages keep anything'); return }
-    }
-    onDone(encodeView({ ...settled(chosen[0]!).view, db }))
+    void save(...chosen.map(b => ({ name: b.name, view: encodeView({ ...settled(b).view, db }) })))
+      .then(() => onDone(encodeView({ ...settled(chosen[0]!).view, db })), e => setError((e as Error).message))
   }
   const line = (raw: Brought) => {
     const b = settled(raw)

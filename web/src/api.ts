@@ -7,8 +7,8 @@ import type { Hit, Name } from './live.ts'
 import type { Saved } from './saved.ts'
 import type { Filter, View } from './view.ts'
 
-export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; manage?: boolean; product?: string; version?: string }
-export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; alerts: boolean; follows: boolean; own: Own[] | null }
+export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; manage?: boolean; product?: string; version?: string; links?: Saved[] }
+export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; alerts: boolean; follows: boolean; own: Own[] | null; /** Nothing when there is no file for them, or not yet. */ saved: Saved[] | null; /** Files of the program that could not be read, each as a text. */ lost: string[] }
 /** A database of the list people keep in the desktop program. Elsewhere there is no such list. */
 export type Own = { name: string; url: string; ssh?: string; ca_cert?: string; manage?: boolean }
 export type Indices = {
@@ -71,7 +71,7 @@ export type Target = { name: string } & (
 export type Follow = { on: boolean; db: string; path: string; index: string; from_start: boolean; keep_days?: number }
 export type Followed = {
   follow: Follow; status: { error: string; more: number; links: number; plain: number; old: number; reasons: string[]; last: number }
-  files: { path: string; size: number; left: number; note: string }[]; count: number; left: number; written: number; failed: number; lost: boolean
+  files: { path: string; size: number; left: number; note: string }[]; count: number; size: number; left: number; written: number; failed: number; lost: boolean
 }
 export type FollowList = { follows: Followed[]; changeable: boolean }
 /** What is at a path of this computer. */
@@ -87,7 +87,7 @@ export type Node = { name: string; version?: string; 'heap.percent'?: string; 'd
 
 /** The changes the program knows. It makes the requests from them itself. */
 export type Action =
-  | { do: 'create_index'; index: string; shards: number; replicas: number; fields?: [string, string][] } | { do: 'delete_index' | 'close_index' | 'open_index' | 'leave_policy'; index: string }
+  | { do: 'create_index'; index: string; shards: number; replicas?: number; fields?: [string, string][] } | { do: 'delete_index' | 'close_index' | 'open_index' | 'leave_policy'; index: string }
   | { do: 'replicas'; index: string; replicas: number } | { do: 'add_alias' | 'remove_alias'; index: string; alias: string } | { do: 'apply_policy'; index: string; policy: string }
   | { do: 'delete_stream'; stream: string } | { do: 'keep_stream'; stream: string; days: number | null }
   | { do: 'put_policy'; policy: string; days: number; rollover_days: number | null; rollover_gb: number | null; replace: boolean } | { do: 'delete_policy'; policy: string }
@@ -120,17 +120,12 @@ export class Refused extends Error {
   }
 }
 
-/** `onHead`: told what stands beside the answer, when it is a good one. */
-async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepalive = false, onHead?: (h: Headers) => void): Promise<T> {
+/** Every request goes through here: whatever happens on its way is said in words. */
+async function send(path: string, init: RequestInit = {}): Promise<{ r: Response; text: string }> {
+  const { signal } = init
   let r: Response
   try {
-    r = await fetch(`/api/${path}`, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: { 'x-ryvista': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-      body: body === undefined ? null : write(body),
-      signal: signal ?? null,
-      keepalive,
-    })
+    r = await fetch(`/api/${path}`, { ...init, headers: { 'x-ryvista': '1', ...init.headers } })
   } catch (e) {
     if (signal?.aborted) throw e
     throw new Refused(0, 'Ryvista does not answer. Is it still running?')
@@ -139,13 +134,20 @@ async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepa
     if (signal?.aborted) throw e
     throw new Refused(0, 'The answer broke off. It may be longer than 32 MB: choose a shorter time or fewer rows.', true)
   })
+  if (r.ok) return { r, text }
+  let why: string | undefined
+  // (a server between may answer with a page of its own)
+  try { why = (JSON.parse(text) as { error?: string }).error } catch { /* told below */ }
+  throw new Refused(r.status, why ?? `Error ${r.status}, and not from Ryvista itself: is there a server between that refuses this?`)
+}
+
+const posted = (body: unknown, signal?: AbortSignal): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: write(body), signal: signal ?? null })
+
+/** `onHead`: told what stands beside the answer, when it is a good one. */
+async function call<T>(path: string, body?: unknown, signal?: AbortSignal, keepalive = false, onHead?: (h: Headers) => void): Promise<T> {
+  const { r, text } = await send(path, { ...(body === undefined ? { signal: signal ?? null } : posted(body, signal)), keepalive })
   let v: unknown
-  try {
-    v = parse(text)
-  } catch {
-    throw new Refused(r.status, `An answer that is no JSON (${r.status})`)
-  }
-  if (!r.ok) throw new Refused(r.status, (v as { error?: string }).error ?? `Error ${r.status}`)
+  try { v = parse(text) } catch { throw new Refused(r.status, `An answer that is no JSON (${r.status})`) }
   onHead?.(r.headers)
   return v as T
 }
@@ -172,11 +174,9 @@ export const api = {
   removeDatabase: (name: string, withAll = false) => call('databases/remove', { name, with_all: withAll }),
   /** The desktop program puts a file into the folder for downloads, and says where. */
   async file(name: string, data: Blob) {
-    const r = await fetch(`/api/file/${encodeURIComponent(name)}`, { method: 'POST', headers: { 'x-ryvista': '1' }, body: data })
-    const v = await r.json() as { path: string; error?: string }
-    if (!r.ok) throw new Refused(r.status, v.error ?? r.statusText)
-    return v.path
+    return (JSON.parse((await send(`file/${encodeURIComponent(name)}`, { method: 'POST', body: data })).text) as { path: string }).path
   },
+  putSaved: (all: Saved[]) => call('saved', all),
   alerts: () => call<AlertList>('alerts'),
   putAlert: (old: string | undefined, alert: Alert) => call('alerts', { old, new: alert }),
   removeAlert: (name: string) => call('alerts/remove', { name }),
@@ -220,11 +220,7 @@ export const api = {
   load: (db: string, index: string, docs: unknown[], last: boolean, s?: AbortSignal) => call<{ written: number; failed: number; reasons: string[]; note?: string }>(at(db, 'load'), { index, docs, last }, s),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
   async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {
-    const r = await fetch(`/api/${at(db, 'console')}`, {
-      method: 'POST', headers: { 'x-ryvista': '1', 'content-type': 'application/json' }, body: write({ method, path, body }), signal,
-    })
-    const text = await r.text()
-    if (!r.ok) throw new Refused(r.status, (JSON.parse(text) as { error: string }).error)
+    const { r, text } = await send(at(db, 'console'), posted({ method, path, body }, signal))
     return { status: Number(r.headers.get('x-status')), text }
   },
   ids: (db: string, scope: Scope, s?: AbortSignal) => call<Found>(at(db, 'ids'), scope, s),

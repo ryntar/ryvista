@@ -4,7 +4,7 @@ import type { Change } from './ask.tsx'
 import { valueOf, type Field } from './fields.ts'
 import { isNumber } from './panels.ts'
 import { Popover } from './pickers.tsx'
-import { beginning } from './suggest.ts'
+import { beginning, quoted } from './suggest.ts'
 import { CONTROLS, type Filter, type View } from './view.ts'
 
 type Value = string | number | boolean
@@ -40,12 +40,13 @@ function Control({ name, view, change, fields, time }: Props & { name: string })
   const set = (f: Filter | null) => change(v => ({ filters: [...v.filters.filter(x => !(chosenIn(x) && x.field === at)), ...(f ? [f] : [])] }))
   const remove = () => change(v => ({ controls: v.controls.filter(c => c !== name), filters: v.filters.filter(x => !(chosenIn(x) && x.field === at)) }))
   const some = now?.op === 'one_of' ? (now.values.length > 2 ? `${now.values.length} values` : now.values.join(', ')) : now?.op === 'is' ? String(now.value)
-    : now?.op === 'between' ? `${now.from ?? '…'} – ${now.to ?? '…'}` : 'any'
+    : now?.op === 'between' ? `${now.from ?? '…'} – ${now.below ? 'below ' : ''}${now.to ?? '…'}` : 'any'
   return (
     <Popover title={`Choose values of ${name}`} label={<><span class="soft">{name}</span> <span class={`name ${now ? 'chosen' : ''}`}>{some}</span></>}>
       {close => <div class="control">
         {!field ? <p class="soft small">These indices have no such field.</p>
-          : isNumber(field) ? <Between key={JSON.stringify(now)} now={now?.op === 'between' ? now : now?.op === 'is' ? { from: Number(now.value), to: Number(now.value) } : undefined} onSet={(from, to) => { set(from === null && to === null ? null : { op: 'between', field: at, from, to }); close() }} />
+          // (several values of a number come from a link, or from a dashboard of Kibana)
+          : isNumber(field) && now?.op !== 'one_of' ? <Between key={JSON.stringify(now)} now={now?.op === 'between' ? now : now?.op === 'is' ? { from: Number(now.value), to: Number(now.value) } : undefined} onSet={(from, to) => { set(from === null && to === null ? null : { op: 'between', field: at, from, to, ...(now?.op === 'between' && now.below && to === now.to && { below: true }) }); close() }} />
           : <Options view={view} field={field} time={time} now={now} onSet={set} />}
         <p class="row small">{now && <button class="link" onClick={() => set(null)}>Any value</button>}<span class="space" /><button class="link" onClick={remove}>Remove this field</button></p>
       </div>}
@@ -58,17 +59,19 @@ function Options({ view, field, time, now, onSet }: { view: View; field: Field; 
   const [top, setTop] = useState<Top | null>(null)
   const [error, setError] = useState('')
   const at = field.exact!
+  const others = JSON.stringify(view.filters.filter(f => f !== now))
   const chosen: Value[] = now?.op === 'one_of' ? now.values : now?.op === 'is' ? [now.value] : []
   useEffect(() => {
     const stop = new AbortController()
     const timer = setTimeout(() => {
       // what there is under all the other filters
-      const filters = view.filters.filter(f => f !== now)
-      const find = text.trim() && field.type !== 'boolean' ? beginning(at, text.trim()) : ''
+      const filters = JSON.parse(others) as Filter[]
+      // (the digits of a number are not looked for by their beginning)
+      const find = !text.trim() || field.type === 'boolean' ? '' : isNumber(field) ? `${at}:${quoted(text.trim())}` : beginning(at, text.trim())
       api.values(view.db, scope({ ...view, filters, also: find ? [find] : [] }, time, Date.now()), at, stop.signal, 50).then(t => { setTop(t); setError('') }, e => stop.signal.aborted || setError((e as Error).message))
     }, text ? 150 : 0)
     return () => { clearTimeout(timer); stop.abort() }
-  }, [text, view.query, view.range, at])
+  }, [text, view.db, view.index, view.query, view.range, others, at])
   const toggle = (v: Value) => {
     const next = chosen.includes(v) ? chosen.filter(x => x !== v) : [...chosen, v]
     onSet(!next.length ? null : next.length === 1 ? { op: 'is', field: at, value: next[0]! } : { op: 'one_of', field: at, values: next })

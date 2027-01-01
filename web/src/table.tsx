@@ -1,5 +1,6 @@
 import { memo } from 'preact/compat'
 import { useEffect, useRef, useState } from 'preact/hooks'
+import { copy } from './copy.ts'
 import { flatten, show, sortOf, valuesOf, type Field, wholeOf } from './fields.ts'
 import { write } from './json.ts'
 import { nameOf, timeOf, type Hit } from './live.ts'
@@ -24,6 +25,10 @@ type Props = Actions & {
   onSort: (name: string) => void
   sort: string
   picked: Hit[]
+  /** The one column there is stays: without any the usual ones would come back. */
+  locked: boolean
+  /** Said under the last row when there is no more. */
+  end: string
 }
 
 export function Table(p: Props) {
@@ -46,7 +51,7 @@ export function Table(p: Props) {
             <th class="open" />
             {p.time && <th class="when"><button onClick={() => p.onSort('')} title={p.sort ? 'Sort by time' : 'Change the order'}>{p.time.name}{!p.sort && <Arrow up={p.oldestFirst} words={['oldest first', 'newest first']} />}</button></th>}
             {p.columns.map(c => <th key={c} class={LEVEL.test(c) ? 'narrow' : ''}>{sortOf(p.fields, c)
-              ? <button onClick={() => p.onSort(c)} title={p.sort === c ? 'Change the order' : `Sort by ${c}`}>{c}{p.sort === c && <Arrow up={p.oldestFirst} words={['smallest first', 'largest first']} />}</button> : c}<button class="quiet x" aria-label={`Remove the column ${c}`} title="Remove this column" onClick={() => p.onColumn(c)}>×</button></th>)}
+              ? <button onClick={() => p.onSort(c)} title={p.sort === c ? 'Change the order' : `Sort by ${c}`}>{c}{p.sort === c && <Arrow up={p.oldestFirst} words={['smallest first', 'largest first']} />}</button> : c}{p.fields.find(f => f.name === c)?.made && <span title="Worked out with a formula"> ƒ</span>}<button class="quiet x" disabled={p.locked} aria-label={`Remove the column ${c}`} title={p.locked ? 'The last column stays. Add another one first' : 'Remove this column'} onClick={() => p.onColumn(c)}>×</button></th>)}
             {!p.columns.length && <th>Document</th>}
           </tr>
         </thead>
@@ -54,7 +59,7 @@ export function Table(p: Props) {
           {p.hits.map(h => <Row key={`${h._index}/${h._id}`} hit={h} columns={p.columns} time={p.time} span={span} fields={p.fields} onFilter={p.onFilter} onColumn={p.onColumn} onAround={p.onAround} onPick={p.onPick} picked={picked.has(nameOf(h))} />)}
         </tbody>
       </table>
-      <div ref={end} class="end">{p.more && p.loading ? 'Loading more…' : !p.more && p.hits.length > 20 ? 'That is all' : ''}</div>
+      <div ref={end} class="end">{p.more && p.loading ? 'Loading more…' : !p.more && p.hits.length > 20 ? p.end : ''}</div>
     </>
   )
 }
@@ -99,9 +104,9 @@ const VALUES = 200
 
 function Whole({ hit, fields, onFilter, onColumn, columns, time, onAround }: RowProps) {
   const [tab, setTab] = useState<'fields' | 'json' | 'around'>('fields')
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState('')
   const text = write(hit._source, 2)
-  const copy = () => navigator.clipboard?.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500) }, () => {})
+  const take = async () => { setCopied(await copy(text)); setTimeout(() => setCopied(''), 2500) }
   return (
     <div class="document">
       <div class="row">
@@ -110,7 +115,7 @@ function Whole({ hit, fields, onFilter, onColumn, columns, time, onAround }: Row
           <button aria-pressed={tab === 'json'} onClick={() => setTab('json')}>JSON</button>
           {time && <button aria-pressed={tab === 'around'} onClick={() => setTab('around')}>Before and after</button>}
         </div>
-        <button class="quiet" onClick={copy}>{copied ? 'Copied' : 'Copy JSON'}</button>
+        <button class="quiet" onClick={take}>{copied || 'Copy JSON'}</button>
         <span class="soft name">{hit._index} / {hit._id}</span>
       </div>
       {tab === 'json' ? <pre>{text}</pre> : tab === 'around' ? <Around hit={hit} columns={columns} onAround={onAround} /> : (

@@ -51,6 +51,8 @@ export function Heat(p: {
   columns: { name: string; title: string; onPick: () => void }[]
   /** Every cell with its number: there is room for that only with few columns. */
   numbers: boolean; text: (n: number | null) => string
+  /** They can be added: then 0 is the same as nothing there. Of an average it is a number as any other. */
+  adds: boolean
 }) {
   const all = p.rows.flatMap(r => r.cells).filter(n => n !== null)
   if (!all.length) return <p class="soft small">Nothing found</p>
@@ -64,7 +66,7 @@ export function Heat(p: {
             <th scope="row"><button class="quiet" title={`Only ${named(r.name)}`} onClick={r.onPick}>{named(r.name)}</button></th>
             {r.cells.map((n, i) => {
               const s = n === null ? 0 : strength(n, low, high)
-              return <td key={i} title={`${named(r.name)}, ${p.columns[i]!.title}: ${p.text(n)}`}>{n !== null && n !== 0 && <span class={`cell ${s > 0.55 ? 'strong' : ''}`} style={{ '--much': `${Math.round(8 + s * 92)}%` }}>{p.numbers && p.text(n)}</span>}</td>
+              return <td key={i} title={`${named(r.name)}, ${p.columns[i]!.title}: ${p.text(n)}`}>{n !== null && (n !== 0 || !p.adds) && <span class={`cell ${s > 0.55 ? 'strong' : ''}`} style={{ '--much': `${Math.round(8 + s * 92)}%` }}>{p.numbers && p.text(n)}</span>}</td>
             })}
           </tr>))}
         </tbody>

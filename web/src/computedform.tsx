@@ -46,7 +46,7 @@ export function ComputedForm(p: Props) {
         <label>Formula <textarea rows={2} spellcheck={false} autocapitalize="off" required placeholder="took_ms / 1000" value={formula} onInput={e => setFormula(e.currentTarget.value)} /></label>
         {error ? <p class="error" role="alert">{error}</p> : out && <p class="small" role="status">{values.length ? <><span class="soft">In the newest documents: </span>{values.map((v, i) => <><code key={v}>{v || '(empty)'}</code>{i < values.length - 1 && ' '}</>)}</> : <span class="warn-text">None of the newest documents gets a value from this.</span>}</p>}
         <label>Name <input type="text" required maxLength={100} spellcheck={false} autocapitalize="off" autocomplete="off" placeholder="seconds" value={name} onInput={e => setName(e.currentTarget.value)} /></label>
-        <details class="small"><summary>What a formula can do</summary><dl class="examples">{EXAMPLES.map(([f, what]) => <><dt><code>{f}</code></dt><dd class="soft">{what}</dd></>)}</dl></details>
+        <details class="small"><summary>What a formula can do</summary><dl class="formula-help">{EXAMPLES.map(([f, what]) => <><dt><code>{f}</code></dt><dd class="soft">{what}</dd></>)}</dl></details>
         <div class="row"><button class="primary" disabled={!!wrong || out?.of !== formula}>{formula.trim() && wrong ? wrong : p.old ? 'Save' : 'Add the field'}</button><button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button><span class="space" />
           {p.old && <button type="button" class="link danger" onClick={p.onRemove}>Remove the field</button>}</div>
       </form>

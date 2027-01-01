@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, type Target } from './api.ts'
 import { beside } from './dialog.ts'
+import { Sure } from './sure.tsx'
 
 export const wayOf = (t: Target) => (t.kind === 'telegram' ? `Telegram, chat ${t.chat}` : t.kind === 'mail' ? `mail to ${t.to}` : `web address at ${t.host ?? '?'}`)
 
@@ -29,6 +30,8 @@ export function TargetForm({ old, onDone, onClose }: { old?: Target; onDone: () 
   // (spaces at the ends come with copying. In a password they may be meant)
   const done = () => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, typeof v === 'string' && k !== 'password' ? v.trim() : v])) as Target
   const secret = old && old.kind === t.kind ? 'kept, write a new one to change it' : ''
+  // (the program gives a password only to the server and the user it was written for)
+  const other = old?.kind === 'mail' && t.kind === 'mail' && (t.server.trim() !== old.server || t.user.trim() !== old.user)
   return (
     <dialog ref={dialog} onClose={onClose} {...beside}>
       <form class="panel-form" onSubmit={e => { e.preventDefault(); void run(() => api.putTarget(old?.name, done()), onDone) }}>
@@ -47,7 +50,7 @@ export function TargetForm({ old, onDone, onClose }: { old?: Target; onDone: () 
             <input type="number" aria-label="Port" min={1} max={65535} required value={t.port} onInput={e => set({ port: Number(e.currentTarget.value) })} />
           </div>
           {text('User', 'user')}
-          {text('Password, or an app password when the mailbox has two steps', 'password', { type: 'password', placeholder: secret })}
+          {text('Password, or an app password when the mailbox has two steps', 'password', { type: 'password', required: !!t.user.trim() && (!secret || other), placeholder: other ? 'write it again: the server or the user is another one' : secret })}
           {text('From', 'from', { required: true, placeholder: 'alerts@example.com' })}
           <label>To, several with a comma <input type="text" required spellcheck={false} value={t.to} onInput={e => set({ to: e.currentTarget.value })} /></label>
         </>}
@@ -58,7 +61,7 @@ export function TargetForm({ old, onDone, onClose }: { old?: Target; onDone: () 
         <div class="row">
           <button class="primary" disabled={busy}>{old ? 'Save' : 'Add'}</button>
           <button type="button" class="second" disabled={busy} onClick={() => run(() => api.tryTarget(old?.name, done()), () => setNote({ text: 'Sent. Has it arrived?', bad: false }))}>{busy ? 'Sending…' : 'Send a test'}</button><span class="space" />
-          {old && <button type="button" class="link danger" onClick={() => run(() => api.removeTarget(old.name), onDone)}>Remove</button>}
+          {old && <Sure label="Remove" ask="No alert tells it any longer." yes="Remove it" disabled={busy} onYes={() => void run(() => api.removeTarget(old.name), onDone)} />}
           <button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button>
         </div>
       </form>

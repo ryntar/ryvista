@@ -120,6 +120,12 @@ export function tick(ms: number, unit: number): string {
   return unit >= MINUTE ? text : `${text}:${two(d.getSeconds())}`
 }
 
+/** Marks for an axis of moments: whole minutes, hours or days, from before the first moment to after the last. */
+export function timeTicks(low: number, high: number): number[] {
+  const ms = Math.max(SECOND, step(low, high, 4))
+  return grid(low, high + ms + 1, ms)
+}
+
 /** What `<input type="datetime-local">` takes. */
 export function toInput(ms: number): string {
   const d = new Date(ms)

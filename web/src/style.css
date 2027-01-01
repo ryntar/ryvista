@@ -278,14 +278,14 @@ dialog::backdrop { background: rgba(6, 18, 15, .45); }
 .panel-form label input, .panel-form label select { width: 100%; color: var(--ink); font-size: 14px; }
 
 .console { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; height: calc(100vh - 52px); padding: 14px 20px; }
-.console section { display: grid; grid-template-rows: 36px minmax(0, 1fr); gap: 10px; min-height: 0; }
+.console section { display: grid; grid-template: 36px minmax(0, 1fr) / minmax(0, 1fr); gap: 10px; min-height: 0; }
 .console textarea, .console pre { margin: 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); font: 13px/1.55 var(--mono); }
 .console textarea { resize: none; tab-size: 2; }
 .console pre { overflow: auto; }
 .console pre.error { white-space: pre-wrap; color: var(--bad); }
 
 .esql form { display: grid; gap: 10px; } .esql textarea { width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); font: 13px/1.55 var(--mono); resize: vertical; }
-.esql .status { margin: 16px 0 8px; } .esql .picture { margin-bottom: 14px; } .esql .picture .space { flex: 1; } .esql .answer td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; } .esql .num { font-variant-numeric: tabular-nums; }
+.esql .status { margin: 16px 0 8px; } .esql .picture { margin-bottom: 14px; } .esql .picture .space { flex: 1; } .esql .answer td { white-space: normal; overflow-wrap: break-word; min-width: 7em; vertical-align: top; } .esql .answer td.num { min-width: 0; } .esql form .row { flex-wrap: wrap; } .esql .num { font-variant-numeric: tabular-nums; }
 .examples { display: grid; gap: 10px; margin-top: 20px; max-width: 720px; } .examples button { display: grid; gap: 6px; padding: 12px 14px; text-align: left; border: 1px solid var(--line); border-radius: 12px; background: var(--card); } .examples button:hover { border-color: var(--accent); } .examples code { white-space: pre-wrap; font: 12px/1.5 var(--mono); color: var(--soft); }
 label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseline; color: var(--ink); font-size: 14px; font-weight: 400; } label.check input, .sign-in label.check input, .panel-form label.check input { width: auto; height: auto; }
 .tabs { flex-wrap: wrap; gap: 4px; } .tabs [aria-pressed=true] { background: var(--wash); color: var(--accent); } .deeds { height: 28px; max-width: 110px; font-size: 12px; } .list td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 180px; } .primary.bad { background: var(--bad); border-color: var(--bad); }
@@ -296,10 +296,11 @@ label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseli
 .similar-head { padding: 4px 0 8px; gap: 14px; } .similar-head button { white-space: nowrap; } .similar-head label { gap: 6px; color: var(--soft); } .similar-head select { height: 28px; font-size: 13px; }
 .similar td { vertical-align: top; } .similar .num b { display: block; } .similar .said { width: 100%; white-space: normal; overflow-wrap: anywhere; } .similar .said .link { border: 0; text-decoration: none; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; } .similar .said i { font-style: normal; color: var(--accent); font-weight: 700; } .similar pre { margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--sunk); white-space: pre-wrap; font-size: 12px; max-height: 240px; overflow: auto; }
 .spark rect { fill: var(--bar); }
-.made { margin: 0 4px 4px 26px; } .made code { overflow-wrap: anywhere; } .examples { margin: 8px 0 0; } .examples dt { margin-top: 6px; } .examples dd { margin: 0; } .panel-form textarea { font-family: var(--mono); font-size: 13px; }
+.made { margin: 0 4px 4px 26px; } .made code { overflow-wrap: anywhere; } .formula-help { margin: 8px 0 0; } .formula-help dt { margin-top: 6px; } .formula-help dd { margin: 0; } .panel-form textarea { font-family: var(--mono); font-size: 13px; }
 .brought, .brought ul { margin: 0; padding: 0; list-style: none; } .brought { display: grid; gap: 14px; } .brought details, .brought > li > p { margin: 4px 0 0 25px; } .brought summary { color: var(--soft); cursor: pointer; } .brought ul { margin: 4px 0 0; display: grid; gap: 4px; } .panel-form .brought label.check { display: flex; } .importer .id { overflow-wrap: anywhere; }
 .groups { display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .load-row { margin: 14px 0 0; } .load-row button { flex: none; } dialog.wide-form { width: min(760px, calc(100vw - 32px)); } .fields-of { max-height: 320px; overflow: auto; } .fields-of td select { height: 28px; font-size: 13px; color: var(--ink); } .fields-of .example { max-width: 260px; overflow: hidden; text-overflow: ellipsis; } progress { width: 100%; accent-color: var(--accent); } .log li { overflow-wrap: anywhere; }
+.lost { margin: 10px 20px 0; } .lost .link { flex: none; } .sure { flex-wrap: wrap; } .console .said { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .console pre b { display: block; margin-top: 12px; color: var(--soft); }
 .drop { position: fixed; inset: 0; z-index: 9; display: grid; place-items: center; background: rgba(6, 18, 15, .45); pointer-events: none; } .drop p { padding: 26px 40px; border: 2px dashed var(--accent); border-radius: 16px; background: var(--card); font-size: 18px; font-weight: 600; }
 .badge { display: inline-block; min-width: 18px; margin-left: 6px; padding: 0 5px; border-radius: 9px; background: var(--bad); color: var(--card); font-size: 11px; line-height: 18px; text-align: center; }
 .files { margin: 0; padding: 0; list-style: none; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; } .files li + li { border-top: 1px solid var(--line); } .files li.soft { padding: 7px 12px; } .files button { display: flex; gap: 12px; align-items: baseline; width: 100%; padding: 7px 12px; border: 0; background: none; color: var(--ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; } .files button:hover { background: var(--wash); } .files .name { flex: 1; min-width: 0; overflow-wrap: anywhere; } .files .soft { flex: none; font-size: 12px; }
@@ -345,6 +346,7 @@ label.check, .sign-in label.check { display: flex; gap: 8px; align-items: baseli
 @media (max-width: 600px) {
   .status, .similar-head { flex-wrap: wrap; row-gap: 8px; } .status .space { display: none; }
   .two-ways { flex: none; } .two-ways button { white-space: nowrap; }
+  .keys { display: none; } .load-row, .overview > .row { flex-wrap: wrap; } .overview button { white-space: nowrap; }
   .similar thead { display: none; }
   .similar tr { display: grid; grid-template-columns: auto 1fr auto; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
   .similar td { border: 0; padding-top: 2px; padding-bottom: 2px; } .similar .said { grid-column: 1 / -1; order: 1; }

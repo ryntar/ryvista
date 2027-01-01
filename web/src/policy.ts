@@ -1,6 +1,8 @@
 import type { Managed } from './api.ts'
 
 type Policy = Managed['policies'][string]
+/** Whether it begins a new index from time to time. That works only for a data stream, or a name with one index that is written to. */
+export const rolls = (p: Policy) => Object.values(p.policy.phases).some(x => !!x?.actions && 'rollover' in x.actions)
 /** A policy this form can show as a whole. Others have steps that would be lost. */
 export function simple(p: Policy) {
   const { phases, ...about } = p.policy

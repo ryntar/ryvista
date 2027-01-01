@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, numberOf, Refused, warning, type Places, type Scope } from './api.ts'
 import { edges, fine, fit, project, tile, within, type Look } from './geo.ts'
 import { metricOf, short, stacks, type Measure } from './panels.ts'
+import { moment } from './time.ts'
 import type { Filter } from './view.ts'
 
 type World = { grid: number; land: string; borders: string }
@@ -14,7 +15,7 @@ const WHOLE: Look = { x: 0.5, y: 0.45, span: 1 }
 const LEAST = 4
 const MOST = 20
 
-type Props = { db: string; field: string; measure: Measure; name: string; scope: () => Scope; stamp: string; tall: number; onFilter: (f: Filter) => void; onSignIn: () => void; /** Whether an answer is awaited. */ onBusy: (on: boolean) => void }
+type Props = { db: string; field: string; measure: Measure; /** What is measured is a moment. */ date: boolean; name: string; scope: () => Scope; stamp: string; tall: number; onFilter: (f: Filter) => void; onSignIn: () => void; /** Whether an answer is awaited. */ onBusy: (on: boolean) => void }
 
 /** Where the documents are: a circle for those close to each other, and more of them the nearer one looks. */
 export function MapView(p: Props) {
@@ -22,6 +23,9 @@ export function MapView(p: Props) {
   const [look, setLook] = useState<Look | null>(null)
   const [got, setGot] = useState<Places | null>(null)
   const [error, setError] = useState('')
+  const [bare, setBare] = useState('')
+  /** The circle the Tab key comes to. The arrows go from one to the next. */
+  const [here, setHere] = useState(0)
   const [over, setOver] = useState<number | null>(null)
   const [width, setWidth] = useState(0)
   const box = useRef<HTMLDivElement>(null)
@@ -29,9 +33,10 @@ export function MapView(p: Props) {
   useEffect(() => {
     const see = new ResizeObserver(([e]) => setWidth(e!.contentRect.width))
     see.observe(box.current!)
-    outlines().then(setDrawn, () => setError('The outlines of the countries did not come'))
     return () => see.disconnect()
   }, [])
+  // (asked for again with each answer, as long as they have not come)
+  useEffect(() => { if (!drawn) outlines().then(w => { setDrawn(w); setBare('') }, () => setBare('The outlines of the countries did not come')) }, [got])
   const tall = width ? Math.min(p.tall, Math.max(240, width * 0.9)) : p.tall
   const ratio = width ? tall / width : 0.5
   const failed = (signal: AbortSignal) => (e: unknown) => {
@@ -61,7 +66,7 @@ export function MapView(p: Props) {
     // (not for each step of a hand that is moving)
     const timer = setTimeout(() => {
       const e = edges(shown, ratio)
-      api.places(p.db, { scope: p.scope(), field: p.field, metric: metricOf(p.measure), part: { ...e, zoom: fine(shown.span, width) } }, stop.signal).then(r => { p.onBusy(false); setGot(r); setError(''); setOver(null) }, failed(stop.signal))
+      api.places(p.db, { scope: p.scope(), field: p.field, metric: metricOf(p.measure), part: { ...e, zoom: fine(shown.span, width) } }, stop.signal).then(r => { p.onBusy(false); setGot(r); setError(''); setOver(null); setHere(0) }, failed(stop.signal))
     }, got ? 200 : 0)
     return () => { clearTimeout(timer); stop.abort() }
   }, [key])
@@ -99,7 +104,7 @@ export function MapView(p: Props) {
   }, [])
   const note = got && warning(got)
   const hover = over === null ? null : all[over]
-  const words = (c: (typeof all)[number]) => `${number.format(c.docs)} ${c.docs === 1 ? 'document' : 'documents'}${count ? '' : `, ${p.name}: ${c.n === null ? 'nothing to measure' : short(c.n)}`}`
+  const words = (c: (typeof all)[number]) => `${number.format(c.docs)} ${c.docs === 1 ? 'document' : 'documents'}${count ? '' : `, ${p.name}: ${c.n === null ? 'nothing to measure' : p.date ? moment(c.n, 1000) : short(c.n)}`}`
   return (
     <div class="map" ref={box} style={{ height: `${tall}px` }}>
       {shown && width > 0 && <svg width={width} height={tall} role="group" aria-label={`Map of ${p.field}`}
@@ -120,14 +125,20 @@ export function MapView(p: Props) {
           const r = most > 0 ? Math.max(LEAST, MOST * Math.sqrt(Math.max(0, sizes[i]!) / most)) : LEAST
           const strong = adds || high <= low ? 0.62 : 0.25 + 0.7 * (((c.n ?? low) - low) / (high - low))
           const nearer = () => { if (!drag.current?.moved) setLook(tile(c.key, ratio)) }
-          return <circle key={c.key} class="spot" cx={x} cy={y} r={r} fill-opacity={strong} tabIndex={0} role="button" aria-label={`${words(c)}. Look nearer`} onClick={nearer}
-            onKeyDown={e => { if (e.key === 'Enter') nearer() }} onPointerEnter={() => setOver(i)} onPointerLeave={() => setOver(null)} onFocus={() => setOver(i)} onBlur={() => setOver(null)} />
+          return <circle key={c.key} class="spot" cx={x} cy={y} r={r} fill-opacity={strong} tabindex={i === here ? 0 : -1} role="button" aria-label={`${words(c)}. Look nearer`} onClick={nearer}
+            onKeyDown={e => {
+              const by = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]
+              if (e.key === 'Enter' || e.key === ' ') nearer()
+              else if (by) e.currentTarget.parentElement!.querySelectorAll<SVGElement>('.spot')[(i + by + all.length) % all.length]!.focus()
+              else return
+              e.preventDefault()
+            }} onPointerEnter={() => setOver(i)} onPointerLeave={() => setOver(null)} onFocus={() => { setOver(i); setHere(i) }} onBlur={() => setOver(null)} />
         })}
       </svg>}
       {hover && shown && (() => { const [x, y] = place(hover.at); return <div class="tip" role="status" style={{ left: `${Math.min(Math.max(x, 90), width - 90)}px`, top: `${y < 60 ? y + 24 : y - 44}px` }}>{words(hover)}</div> })()}
       <div class="map-tools"><button class="quiet" aria-label="Nearer" title="Nearer" onClick={() => near(0.5)}>+</button><button class="quiet" aria-label="Farther" title="Farther" onClick={() => near(2)}>−</button><button class="quiet" title="Show all places" onClick={() => setLook(null)}>All</button>
         {shown && <button class="quiet" title="Filter the whole dashboard by what the map shows" onClick={() => { const e = edges(shown, ratio); const r = (n: number) => Number(n.toFixed(5)); p.onFilter({ op: 'within', field: p.field, top: r(e.top), left: r(e.left), bottom: r(e.bottom), right: r(e.right) }) }}>Only here</button>}</div>
-      {error ? <p class="map-note error">{error}</p> : note ? <p class="map-note warn-text">{note}</p> : got && !all.length ? <p class="map-note soft">Nothing here</p> : null}
+      {error ? <p class="map-note error">{error}</p> : note ? <p class="map-note warn-text">{note}</p> : bare ? <p class="map-note error">{bare}</p> : got && !all.length ? <p class="map-note soft">Nothing here</p> : null}
     </div>
   )
 }

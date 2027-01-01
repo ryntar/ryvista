@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api, numberOf, Refused, scope, warning, ZONE, type Ask, type Cell, type Charted } from './api.ts'
 import { AskBar, type Change } from './ask.tsx'
+import { taken } from './computed.ts'
 import { controlled, Controls } from './controls.tsx'
 import type { Field } from './fields.ts'
 import { Known, useFields } from './known.ts'
 import { MapView } from './map.tsx'
 import { PanelForm } from './panelform.tsx'
-import { changed, colours, EMPTY, HEAT, measureName, metricOf, missing, nameOf, overTime, PANELS, SERIES, short, stacks, suggest, WITHIN, type Before, type Measure, type Panel } from './panels.ts'
+import { changed, colours, EMPTY, HEAT, isMoment, measureName, metricOf, missing, nameOf, overTime, PANELS, SERIES, short, stacks, suggest, WITHIN, type Before, type Measure, type Panel } from './panels.ts'
 import { SeriesChart, type Series } from './series.tsx'
 import { Heat, Pie, Rows, textOf, timeColumns } from './shapes.tsx'
 import { Text } from './text.tsx'
@@ -101,13 +102,14 @@ function PanelView(p: Props) {
   const scopeKey = encodeView({ ...view, panels: [], columns: [], controls: [], live: false, page: 'search' })
   // (a filter of a field that another index does not have would leave nothing of it)
   const filters = view.filters.filter(f => index === view.index || fields?.some(x => x.name === f.field || x.exact === f.field))
+  const computed = fields ? taken(fields, view.computed) : []
   const ignored = fields && filters.length < view.filters.length
 
   useEffect(() => {
     if (wrong || !fields || panel.kind === 'text' || panel.kind === 'map') return
     const stop = new AbortController()
     working(true)
-    load({ ...view, index, also, filters }, panel, fields, time, stop.signal).then(g => { setGot(g); setError(''); working(false) }, e => {
+    load({ ...view, index, also, filters, computed }, panel, fields, time, stop.signal).then(g => { setGot(g); setError(''); working(false) }, e => {
       if (stop.signal.aborted) return
       if (e instanceof Refused && e.status === 401) p.onSignIn()
       setError((e as Error).message)
@@ -130,8 +132,8 @@ function PanelView(p: Props) {
       </header>
       {panel.kind === 'text' ? <Text text={panel.text} />
         : wrong || unread || error ? <p class="error small">{wrong || unread || error}</p>
-        : panel.kind === 'map' && fields ? <MapView key={panel.by} db={view.db} field={panel.by} measure={{ op: panel.op, field: panel.op === 'unique' ? exactOf(fields, panel.field) : panel.field }} name={measureName(panel)} tall={panel.width === 4 ? 420 : 300}
-            stamp={`${scopeKey} ${turn}`} onBusy={working} scope={() => { const now = Date.now(); const { from, to } = bounds(view.range, now); return scope({ ...view, index, also, filters }, time, now, from, to) }} onFilter={onFilter} onSignIn={p.onSignIn} />
+        : panel.kind === 'map' && fields ? <MapView key={panel.by} db={view.db} field={panel.by} measure={{ op: panel.op, field: panel.op === 'unique' ? exactOf(fields, panel.field) : panel.field }} date={isMoment(fields, panel)} name={measureName(panel)} tall={panel.width === 4 ? 420 : 300}
+            stamp={`${scopeKey} ${turn}`} onBusy={working} scope={() => { const now = Date.now(); const { from, to } = bounds(view.range, now); return scope({ ...view, index, also, filters, computed }, time, now, from, to) }} onFilter={onFilter} onSignIn={p.onSignIn} />
         : !got || !fields ? <p class={`soft small ${panel.kind === 'number' ? '' : 'room'}`}>Loading…</p>
         : <Shown {...p} fields={fields} time={time} got={got} asTable={asTable} onFilter={onFilter} />}
       {note && <p class="small warn-text">{note}</p>}
@@ -177,10 +179,9 @@ async function load(view: View & { also: string[] }, panel: Panel, fields: Field
 function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }: Props & { got: Got; asTable: boolean; onFilter: (f: Filter) => void }) {
   const { aggregations: a, hits } = got.data
   const count = panel.op === 'count'
-  const isDate = (m: Measure) => (m.op === 'min' || m.op === 'max') && fields.find(f => f.name === m.field)?.type === 'date'
-  const textIn = (n: number | null, m: Measure) => (n === null ? '–' : isDate(m) ? moment(n, 1000) : short(n))
+  const textIn = (n: number | null, m: Measure) => (n === null ? '–' : isMoment(fields, m) ? moment(n, 1000) : short(n))
   const text = (n: number | null) => textIn(n, panel)
-  const date = isDate(panel)
+  const date = isMoment(fields, panel)
   const pick = (name: string) => (b: Cell) => { const field = fields.find(f => f.name === name); onFilter({ op: 'is', field: field?.exact ?? name, value: valueOf(field, b) }) }
   const onBy = pick(panel.by)
   const range = (from: number, to: number) => change({ range: { from: Math.max(from, got.from), to: Math.min(to, got.to) }, live: false })
@@ -220,7 +221,7 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
       return { name: textOf(b), onPick: () => onBy(b), cells: panel.and ? (b.and?.buckets ?? []).map(c => (c.doc_count ? numberOf(c, count) : stacks(panel) ? 0 : null)) : times.map(t => at.get(t) ?? (stacks(panel) ? 0 : null)) }
     })
     const columns = panel.and ? got.columns.map(c => ({ name: textOf(c), title: textOf(c), onPick: () => pick(panel.and)(c) })) : timeColumns(times, got.step, (t, i) => range(t, endOf(times, i, got.step)))
-    return <Heat name={panel.and ? panel.and : (time?.name ?? '')} rows={rows} columns={columns} numbers={!!panel.and} text={text} />
+    return <Heat name={panel.and ? panel.and : (time?.name ?? '')} rows={rows} columns={columns} numbers={!!panel.and} text={text} adds={stacks(panel)} />
   }
 
   const split = panel.by !== ''
@@ -258,7 +259,7 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
           <thead><tr><th>Time</th>{series.map(s => <th key={s.name} class="num">{s.name}</th>)}</tr></thead>
           <tbody>{times.map((t, i) => <tr key={t}><td>{moment(t, got.step)}</td>{series.map(s => <td key={s.name} class="num">{text(s.values[i] ?? null)}</td>)}</tr>)}</tbody>
         </table></div>
-      ) : <SeriesChart times={times} step={got.step} series={series} stacked={panel.kind === 'bars'} onRange={range} />}
+      ) : <SeriesChart times={times} step={got.step} series={series} stacked={panel.kind === 'bars'} date={date} onRange={range} />}
     </>
   )
 }

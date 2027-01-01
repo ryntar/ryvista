@@ -38,6 +38,9 @@ test('JSON, in lines and as a list', async () => {
   assert.deepEqual(await read('{\n "a": 1\n}\n{\n "a": 2\n}'), [{ a: 1 }, { a: 2 }])
   assert.deepEqual(await read('{"a":1}\nnonsense\n{"a":2}'), [{ a: 1 }, { bad: 'nonsense' }, { a: 2 }])
   assert.equal('bad' in (await read('[{"a":1},{"a":')).at(-1)!, true)
+  // (what is no object is told, each for itself)
+  assert.deepEqual(await read('[1, "x, {y}", {"a":1}, null, [2, 3], {"a":"]"}]', { kind: 'array' }), [{ bad: '1' }, { bad: '"x, {y}"' }, { a: 1 }, { bad: 'null' }, { bad: '2' }, { bad: '3' }, { a: ']' }])
+  assert.deepEqual(await read('[{"a":1}] rest', { kind: 'array' }), [{ a: 1 }, { bad: 'rest' }])
 })
 
 test('lines of logs, as the program reads them', async () => {
@@ -54,6 +57,9 @@ test('logs', async () => {
   const access = '1.2.3.4 - - [01/Jan/2027:12:00:00 +0600] "GET /a?b=1 HTTP/1.1" 200 512 "-" "curl/8"\n'
   assert.equal(shapeOf(access.repeat(3)).kind, 'text')
   assert.deepEqual((await read(access))[0], { '@timestamp': '2027-01-01T06:00:00.000Z', message: access.trim(), client_ip: '1.2.3.4', status: '200', method: 'GET', path: '/a?b=1', bytes: '512', user_agent: 'curl/8' })
+  // (29 February is not in every year)
+  const leap = (await read('Feb 29 10:00:00 mac sshd[1]: in\n', { kind: 'text' }))[0]!
+  assert.match(String(leap['@timestamp']), /^20(2[048]|3[26])-0(2-29|2-28|3-01)T/)
   assert.deepEqual(await read('one\ntwo\n', { kind: 'text' }), [{ message: 'one' }, { message: 'two' }])
 })
 
@@ -71,6 +77,8 @@ test('types', () => {
     ['long', 'double', 'double', 'keyword', 'boolean', 'ip', 'keyword'])
   assert.deepEqual([is('created_at', '1798750000'), is('phone', '1798750000'), is('day', '2027-01-01'), is('message', 'a'), is('x', 'a'.repeat(300)), is('x', null, ''), is('p', { lat: 1, lon: 2 }), is('o', { a: 1 })],
     ['date', 'long', 'date', 'text', 'text', null, 'geo_point', null])
+  const odd = ready(JSON.parse('{"__proto__":"5","constructor":"x"}'), new Map([['__proto__', 'long']]))
+  assert.deepEqual(Object.entries(odd), [['__proto__', 5], ['constructor', 'x']])
   assert.deepEqual(typesOf([{ a: '1' }, { a: 'x', b: '2027-01-01' }]), [['a', 'keyword'], ['b', 'date']])
   assert.deepEqual(ready({ n: ' +5', d: '2027-01-01', left: 1, k: 'x' }, new Map([['n', 'long'], ['d', 'date'], ['left', '']])), { n: 5, d: '2027-01-01T00:00:00.000Z', k: 'x' })
   assert.deepEqual(ready({ n: '9007199254740993', m: 'none', f: '1.50', b: 'true', v: '1.50' }, new Map([['n', 'long'], ['m', 'long'], ['f', 'double'], ['b', 'boolean'], ['v', 'keyword']])), { n: 9007199254740993n, m: 'none', f: 1.5, b: true, v: '1.50' })

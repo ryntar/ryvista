@@ -88,9 +88,12 @@ function measure(text: string): Measure | null {
 
 export const overTime = (p: Panel) => p.kind === 'line' || p.kind === 'bars'
 
+/** The longest text of a panel. */
+export const WORDS = 10_000
+
 /** Leaves out what does not go together. */
 export function tidy(p: Panel): Panel {
-  if (p.kind === 'text') return { ...EMPTY, kind: 'text', title: p.title, width: p.width, text: p.text }
+  if (p.kind === 'text') return { ...EMPTY, kind: 'text', title: p.title, width: p.width, text: p.text.slice(0, WORDS) }
   const op = p.kind === 'pie' && !stacks(p) ? 'count' : p.op
   const field = op === 'count' ? '' : p.field
   const by = p.kind === 'number' || (p.kind === 'bars' && !stacks(p)) ? '' : p.by
@@ -136,6 +139,9 @@ export function metricOf(p: Measure): Metric {
 const NUMBERS = /^(long|integer|short|byte|double|float|half_float|scaled_float|unsigned_long)$/
 export const isNumber = (f: Field) => NUMBERS.test(f.type)
 
+/** Whether what comes out is a moment. */
+export const isMoment = (fields: Field[], m: Measure) => (m.op === 'min' || m.op === 'max') && fields.find(f => f.name === m.field)?.type === 'date'
+
 /** The fields an operation can work with. */
 export function measurable(fields: Field[], op: Op): Field[] {
   if (op === 'formula') return []
@@ -180,6 +186,7 @@ export function ticks(least: number, most: number): number[] {
 /** 1234 as 1,234 and 12345678 as 12.3M. */
 export function short(n: number): string {
   const size = Math.abs(n)
+  if (size > 0 && size < 1e-4) return String(Number(n.toPrecision(2)))
   if (size >= 1e6) return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n)
   return new Intl.NumberFormat('en', { maximumFractionDigits: size >= 100 ? 0 : size >= 1 ? 2 : 4 }).format(n)
 }

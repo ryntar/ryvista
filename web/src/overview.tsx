@@ -9,7 +9,7 @@ export function bytes(n: number): string {
   return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${UNITS[i]}`
 }
 
-type Row = { name: string; health: string; closed: boolean; docs: number; size: number; shards: string }
+type Row = { name: string; health: string; closed: boolean; /** Nothing for a closed index: the database does not know it then. */ docs: number | null; size: number | null; shards: string }
 type Order = 'name' | 'docs' | 'size'
 
 /** How the database is, and what is in it. */
@@ -32,14 +32,16 @@ export function Overview({ db, onIndex, onSignIn }: { db: string; onIndex: (name
     api.overview<Health>(db, 'health', stop.signal).then(setHealth, failed(setHealth))
     api.overview<Node[]>(db, 'nodes', stop.signal).then(setNodes, () => {})
     api.overview<IndexRow[]>(db, 'indices', stop.signal).then(all => setRows(all.map(r => ({
-      name: r.index, health: r.health ?? '', closed: r.status === 'close', docs: Number(r['docs.count'] ?? 0), size: Number(r['store.size'] ?? 0), shards: `${r.pri ?? '?'} × ${1 + Number(r.rep ?? 0)}`,
+      name: r.index, health: r.health ?? '', closed: r.status === 'close', docs: count(r['docs.count']), size: count(r['store.size']), shards: `${r.pri ?? '?'} × ${1 + Number(r.rep ?? 0)}`,
     }))), failed(setRows))
     return () => stop.abort()
   }, [db, turn])
 
   const all = Array.isArray(rows) ? rows : []
   const found = all.filter(r => (hidden || !r.name.startsWith('.') || r.name.startsWith('.ds-')) && r.name.toLowerCase().includes(text.trim().toLowerCase()))
-    .sort((a, b) => (order === 'name' ? (a.name < b.name ? -1 : 1) : b[order] - a[order]))
+    .sort((a, b) => (order === 'name' ? (a.name < b.name ? -1 : 1) : (b[order] ?? -1) - (a[order] ?? -1)))
+  const closed = all.some(r => r.docs === null)
+  const note = closed && <span class="soft small"> without the closed ones</span>
   const head = (key: Order, name: string) => <th class={key === 'name' ? '' : 'num'} aria-sort={order === key ? (key === 'name' ? 'ascending' : 'descending') : undefined}><button onClick={() => setOrder(key)}>{name} <span aria-hidden="true">{order === key ? (key === 'name' ? '↑' : '↓') : ''}</span></button></th>
   return (
     <main class="overview">
@@ -47,8 +49,8 @@ export function Overview({ db, onIndex, onSignIn }: { db: string; onIndex: (name
         <dl class="facts">
           <div><dt>{health.cluster_name}</dt><dd><Light health={health.status} /></dd></div>
           <div><dt>Indices</dt><dd>{Array.isArray(rows) ? number.format(rows.length) : '–'}</dd></div>
-          <div><dt>Documents</dt><dd>{Array.isArray(rows) ? number.format(all.reduce((s, r) => s + r.docs, 0)) : '–'}</dd></div>
-          <div><dt>On disk, with copies</dt><dd>{Array.isArray(rows) ? bytes(all.reduce((s, r) => s + r.size, 0)) : '–'}</dd></div>
+          <div><dt>Documents</dt><dd>{Array.isArray(rows) ? number.format(all.reduce((s, r) => s + (r.docs ?? 0), 0)) : '–'}{note}</dd></div>
+          <div><dt>On disk, with copies</dt><dd>{Array.isArray(rows) ? bytes(all.reduce((s, r) => s + (r.size ?? 0), 0)) : '–'}{note}</dd></div>
           <div><dt>Shards without a place</dt><dd>{number.format(health.unassigned_shards)}</dd></div>
         </dl>
       )}
@@ -66,7 +68,7 @@ export function Overview({ db, onIndex, onSignIn }: { db: string; onIndex: (name
           <thead><tr>{head('name', 'Index')}<th>State</th>{head('docs', 'Documents')}{head('size', 'On disk')}<th class="num">Shards × copies</th></tr></thead>
           <tbody>{found.slice(0, 1000).map(r => <tr key={r.name}>
             <td>{r.closed ? r.name : <button class="link" onClick={() => onIndex(r.name)}>{r.name}</button>}</td>
-            <td>{r.closed ? 'closed' : <Light health={r.health} />}</td><td class="num">{number.format(r.docs)}</td><td class="num">{bytes(r.size)}</td><td class="num">{r.shards}</td></tr>)}</tbody>
+            <td>{r.closed ? 'closed' : <Light health={r.health} />}</td><td class="num">{r.docs === null ? '–' : number.format(r.docs)}</td><td class="num">{r.size === null ? '–' : bytes(r.size)}</td><td class="num">{r.shards}</td></tr>)}</tbody>
         </table></div>
       )}
       {found.length > 1000 && <p class="soft">{number.format(found.length - 1000)} more: type a part of the name</p>}
@@ -74,6 +76,7 @@ export function Overview({ db, onIndex, onSignIn }: { db: string; onIndex: (name
   )
 }
 
+const count = (n: string | null | undefined) => (n === null || n === undefined || n === '' ? null : Number(n))
 const part = (text?: string) => (text ? `${Math.round(Number(text))}%` : '–')
 const WORDS: Record<string, string> = { green: 'healthy', yellow: 'copies missing', red: 'data missing' }
 const Light = ({ health }: { health: string }) => <span class={`light ${health}`}>{WORDS[health] ?? (health || '–')}</span>

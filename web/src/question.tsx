@@ -9,7 +9,8 @@ export type Question = {
   title: string
   text?: string
   blanks?: Blank[]
-  button: string
+  /** Without one it only says something. */
+  button?: string
   /** What cannot be undone is done only after its name was typed. */
   sure?: string
   run: (v: { text: (key: string) => string; number: (key: string) => number | null; on: (key: string) => boolean }) => Promise<unknown>
@@ -47,7 +48,7 @@ export function Ask({ q, onDone, onClose }: { q: Question; onDone: () => void; o
                 placeholder={b.placeholder ?? ''} value={String(given[b.key])} onInput={e => set(b.key, e.currentTarget.value)} />}</label>)}
         {q.sure && <label><span>Type <b>{q.sure}</b> to go on</span><input type="text" spellcheck={false} autocapitalize="off" autocomplete="off" value={name} onInput={e => setName(e.currentTarget.value)} /></label>}
         {error && <p class="error" role="alert">{error}</p>}
-        <div class="row"><button class={q.sure ? 'primary bad' : 'primary'} disabled={busy || (!!q.sure && name !== q.sure)}>{q.button}</button><button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button></div>
+        <div class="row">{q.button && <button class={q.sure ? 'primary bad' : 'primary'} disabled={busy || (!!q.sure && name !== q.sure)}>{q.button}</button>}<button type="button" class="link" onClick={() => dialog.current!.close()}>{q.button ? 'Cancel' : 'Close'}</button></div>
       </form>
     </dialog>
   )

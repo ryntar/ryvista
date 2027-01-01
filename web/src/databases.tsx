@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Own } from './api.ts'
 import { beside } from './dialog.ts'
+import { Sure } from './sure.tsx'
 
 type Done = (name: string) => void
 
@@ -53,7 +54,7 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
       <div class="row">
         <button class="primary" disabled={busy}>{old ? 'Save' : 'Add'}</button>
         {onCancel && <button type="button" class="link" onClick={onCancel}>Cancel</button>}<span class="space" />
-        {old && <button type="button" class="link danger" disabled={busy} onClick={() => void remove(false)}>Remove from the list</button>}
+        {old && <Sure label="Remove from the list" ask="The database itself stays as it is." yes="Remove it here" disabled={busy} onYes={() => void remove(false)} />}
       </div>
     </form>
   )
@@ -99,10 +100,13 @@ export const keepLast = () => { try { localStorage.setItem(KEY, location.hash) }
 /** What a browser has around the page. */
 export function Steps() {
   useEffect(() => {
+    const mac = /Mac/.test(navigator.userAgent)
     const key = (e: KeyboardEvent) => {
       const main = e.ctrlKey || e.metaKey
-      if ((main && e.key === '[') || (e.altKey && e.key === 'ArrowLeft')) history.back()
-      else if ((main && e.key === ']') || (e.altKey && e.key === 'ArrowRight')) history.forward()
+      // (where something is written these keys go from word to word, and on a Mac they never mean the page)
+      const alt = e.altKey && !mac && !(e.target as Element).closest?.('input, textarea, select')
+      if ((main && e.key === '[') || (alt && e.key === 'ArrowLeft')) history.back()
+      else if ((main && e.key === ']') || (alt && e.key === 'ArrowRight')) history.forward()
       else if ((main && e.key === 'r') || e.key === 'F5') location.reload()
       else return
       e.preventDefault()

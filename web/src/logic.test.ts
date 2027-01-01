@@ -7,19 +7,20 @@ import { cell } from './csv.ts'
 import { flatten, readFields, sortOf, timeField, valueOf, usualColumns, show, valuesOf, type Field, wholeOf } from './fields.ts'
 import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
-import { simple } from './policy.ts'
+import { rolls, simple } from './policy.ts'
 import { drawn, indexOf, ordered } from './esql.ts'
-import { decodeComputed, encodeComputed, used, withComputed } from './computed.ts'
-import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, opOf, short, ticks, tidy, type Panel } from './panels.ts'
+import { fileName } from './files.ts'
+import { decodeComputed, encodeComputed, taken, used, withComputed } from './computed.ts'
+import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, isMoment, opOf, short, ticks, tidy, WORDS, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
-import { fieldsLike, quoted, wantedAt } from './suggest.ts'
-import { bounds, decodeRange, encodeRange, endOf, fill, nearest, step, stepName } from './time.ts'
-import { decodeView, encodeView, START, withFilter, type View } from './view.ts'
+import { fieldsLike, fits, quoted, wantedAt } from './suggest.ts'
+import { bounds, decodeRange, encodeRange, endOf, fill, nearest, step, stepName, timeTicks } from './time.ts'
+import { decodeView, encodeView, START, withFilter, words, type View } from './view.ts'
 
 test('a link gives the same view', () => {
   const v: View = {
     ...START, db: 'my db/1', index: 'logs-*,a:b', query: 'level:error AND "a&b#c" +1', timeField: 'when', columns: ['host.name', 'a b'],
-    filters: [{ op: 'is', field: 'n', value: 3 }, { op: 'is_not', field: 's', value: 'a"]&' }, { op: 'is', field: 'b', value: false }, { op: 'missing', field: 'x' }, { op: 'like', field: 'm', pattern: 'a * b', words: true }],
+    filters: [{ op: 'is', field: 'n', value: 3 }, { op: 'is_not', field: 's', value: 'a"]&' }, { op: 'is', field: 'b', value: false }, { op: 'missing', field: 'x' }, { op: 'like', field: 'm', pattern: 'a * b', words: true }, { op: 'between', field: 'm', from: 1, to: 2, below: true }, { op: 'between', field: 'm', from: 1, to: 2 }],
     group: '-', computed: [{ name: 'x', formula: 'if(a = "b*-|", 1, 2)', type: 'double', zone: 'Asia/Bishkek', from: [['a', 'word']] }], range: { from: 1, to: 2000 }, oldestFirst: true, live: true,
   }
   assert.deepEqual(decodeView(encodeView(v)), v)
@@ -29,6 +30,9 @@ test('a link gives the same view', () => {
 test('a broken link does not break the page', () => {
   const v = decodeView('#index=a&f=[1,2&f=["is","a",{"x":1}]&f=["script","a"]&time=9-1')
   assert.deepEqual(v, { ...START, index: 'a' })
+  // (without an end there is nothing to be below of)
+  assert.deepEqual(decodeView('#f=["between","a",1,null,true]').filters, [{ op: 'between', field: 'a', from: 1, to: null }])
+  assert.deepEqual(words({ op: 'between', field: 'a', from: 1, to: 2, below: true }), ['', ': 1 to below 2'])
 })
 
 test('a filter and its opposite do not stand together', () => {
@@ -48,6 +52,10 @@ test('bars are never too many and have round widths', () => {
   for (const span of [1, 50, 1000, 60_000, 3_600_000, 86_400_000, 3e10, 3e12, 1e15]) {
     const ms = step(0, span, 80)
     assert.ok(span / ms <= 80 && ms >= 1, `${span}: ${ms}`)
+  }
+  for (const [low, high] of [[5_000_000, 5_000_000], [1_798_750_123_456, 1_798_757_000_000], [0, 3e10]] as const) {
+    const marks = timeTicks(low, high)
+    assert.ok(marks.length >= 2 && marks.length <= 7 && marks[0]! <= low && marks.at(-1)! >= high, marks.join())
   }
   assert.equal(stepName(1_800_000), '30 minutes')
   assert.equal(stepName(3_600_000), 'hour')
@@ -120,6 +128,10 @@ test('values of a document', () => {
   const doc = { a: { 'b.c': 1, b: [{ c: 2 }, { c: [3, null] }] }, 'a.b.c': 4, t: null }
   assert.deepEqual(valuesOf(doc, 'a.b.c').sort(), [1, 2, 3, 4])
   assert.deepEqual(valuesOf(doc, 't'), [])
+  // (every object has these, and no document does)
+  for (const name of ['constructor', 'toString', 'a.constructor', 'hasOwnProperty.call']) assert.deepEqual(valuesOf(doc, name), [], name)
+  assert.deepEqual(valuesOf({ constructor: 'Bau AG' }, 'constructor'), ['Bau AG'])
+  assert.deepEqual(readFields({ fields: { 'constructor.name': { keyword: { type: 'keyword', aggregatable: true } } } }).map(f => [f.name, f.exact]), [['constructor.name', 'constructor.name']])
   assert.deepEqual([...flatten({ x: [1, 2], y: { z: 'q' } })], [['x', [1, 2]], ['y.z', ['q']]])
   const long = Array.from({ length: 300_000 }, (_, i) => i)
   const before = performance.now()
@@ -218,6 +230,8 @@ test('only what the form for a policy shows can be changed with it', () => {
   assert.deepEqual(policy({ delete: { delete_searchable_snapshot: true } }), as)
   assert.deepEqual(policy({ delete: {} }, { actions: { rollover: { max_age: '7d' } } }), { ...as, age: '7' })
   for (const other of [policy({ delete: {}, wait_for_snapshot: { policy: 'nightly' } }), policy({ delete: { delete_searchable_snapshot: false } }), policy({}), policy({ delete: {} }, { min_age: '5d', actions: {} }), policy({ delete: {} }, undefined, { _meta: { by: 'me' } })]) assert.equal(other, null)
+  const of = (actions?: Record<string, unknown>) => rolls({ policy: { phases: { hot: { ...(actions && { actions }) }, delete: { min_age: '30d', actions: { delete: {} } } } } })
+  assert.deepEqual([of(), of({}), of({ rollover: { max_age: '7d' } })], [false, false, true])
 })
 
 test('steps of an axis', () => {
@@ -227,6 +241,7 @@ test('steps of an axis', () => {
   assert.ok(ticks(-5, 7)[0]! <= -5)
   assert.equal(short(1234.5), '1,235')
   assert.equal(short(12_345_678), '12.3M')
+  assert.deepEqual([0, 0.5, 1 / 30_000, -2.34567e-9].map(short), ['0', '0.5', '0.000033', '-2.3e-9'])
 })
 
 test('long whole numbers keep their digits', () => {
@@ -273,6 +288,42 @@ test('what can be completed', () => {
   assert.equal(quoted('AND'), '"AND"')
   assert.equal(quoted('node-1'), '"node-1"')
   assert.deepEqual(fieldsLike(fields, 'na').map(x => x.name), ['host.name'])
+  const other = [f('уровень'), f('größe', 'long')]
+  assert.deepEqual(wantedAt('уро', 3, other), { kind: 'field', text: 'уро', from: 0 })
+  assert.equal(wantedAt('a уровень:вы', 12, other)?.kind, 'value')
+})
+
+test('names that fit what was written', () => {
+  const all = ['logs-2027.01', 'logs-app', 'Metrics', 'a.b']
+  const of = (t: string) => all.filter(fits(t))
+  assert.deepEqual([of(''), of('logs-*'), of('*app'), of('log'), of('a.b'), of('a*b,met*'), of('*s-*0*'), of('logs-app*app')], [all, all.slice(0, 2), ['logs-app'], all.slice(0, 2), ['a.b'], ['Metrics', 'a.b'], ['logs-2027.01'], []])
+  const before = performance.now()
+  assert.equal(fits(`${'*a'.repeat(40)}*b`)('a'.repeat(5000)), false)
+  assert.ok(performance.now() - before < 100)
+})
+
+test('a text of brackets does not hold up the page', () => {
+  const p = decodePanel(encodePanel({ ...EMPTY, kind: 'text', text: '['.repeat(1_000_000) }))!
+  assert.equal(p.text.length, WORDS)
+  const link = String.raw`\[([^[\]]+)\]\(`
+  assert.ok(readFileSync(new URL('./text.tsx', import.meta.url), 'utf8').includes(link))
+  const before = performance.now()
+  assert.equal(new RegExp(link).test(p.text), false)
+  assert.ok(performance.now() - before < 200)
+})
+
+test('the name of a file is never too long', () => {
+  assert.equal(fileName(Array.from({ length: 60 }, (_, i) => `logs-${i}`).join(','), 'csv').length <= 104, true)
+  assert.deepEqual([fileName('logs-*,b', 'csv'), fileName('*', 'csv')], ['logs-_b.csv', 'documents.csv'])
+})
+
+test('each of these has one place in the page', () => {
+  const only = (what: RegExp, ...files: string[]) => assert.deepEqual(readdirSync(new URL('.', import.meta.url)).filter(f => /\.tsx?$/.test(f) && !f.endsWith('.test.ts') && what.test(readFileSync(new URL(f, import.meta.url), 'utf8'))).sort(), files, String(what))
+  // (in a drawing only the small letters count: with the others no key ever comes there)
+  only(/tabIndex/)
+  only(/navigator\.clipboard/, 'copy.ts')
+  only(/\bfetch\(/, 'api.ts', 'map.tsx')
+  only(/class="link danger"/, 'computedform.tsx', 'panelform.tsx', 'sure.tsx')
 })
 
 test('a value keeps its colour', () => {
@@ -290,12 +341,17 @@ test('a table of ES|QL is drawn where that makes sense', () => {
   const lines = drawn({ columns: c('long', 'date', 'keyword'), values: [day(1, 3), day(2, 1), day(9, 1, 'b')] })
   assert.ok(lines?.kind === 'time')
   assert.deepEqual([lines.times.length, lines.step, lines.series], [2, 7_200_000, [{ name: 'b', values: [9, null] }, { name: 'a', values: [2, 1] }]])
+  assert.deepEqual([lines.lines, lines.measure, lines.field], [2, 'c0', 'c2'])
+  const many = drawn({ columns: c('long', 'date', 'keyword'), values: Array.from({ length: 40 }, (_, i) => day(i, 1 + (i % 2), `n${i >> 1}`)) })
+  assert.ok(many?.kind === 'time')
+  assert.deepEqual([many.series.length, many.lines], [5, 20])
   // the same moment twice is no line
   assert.equal(drawn({ columns: c('long', 'date'), values: [day(1, 1).slice(0, 2), day(2, 1).slice(0, 2), day(2, 2).slice(0, 2)] }), null)
   assert.equal(drawn({ columns: c('keyword', 'double'), values: [['a', 1.5], ['b', 2]] })?.kind, 'bars')
   assert.equal(drawn({ columns: c('keyword', 'double'), values: [['a', 1.5], ['a', 2]] }), null)
   assert.equal(drawn({ columns: c('geo_point', 'double'), values: [['a', 1.5], ['b', 2]] }), null)
   assert.deepEqual(['from logs-*, b metadata _id | limit 1', '// x\nFROM "a b"\n| LIMIT 1', 'ROW a = 1'].map(indexOf), ['logs-*,b', 'ab', ''])
+  assert.deepEqual(['/* FROM x */ FROM a // b\n , c | LIMIT 1', 'FROM "a//b" METADATA\n _id\n| LIMIT 1', '/* a\n */ // FROM y\nfrom z'].map(indexOf), ['a,c', 'a//b', 'z'])
   assert.deepEqual(ordered([[2], [null], [10], [1]], 0, false).map(r => r[0]), [10, 2, 1, null])
 })
 
@@ -351,6 +407,11 @@ test('fields worked out from others', () => {
   assert.deepEqual(used('took_ms / 2 + length(message) + spot', fields), [['took_ms', 'number'], ['message', 'text']])
   const c = { name: 'speed', formula: 'took_ms / 2', type: 'double', zone: 'UTC', from: [['took_ms', 'number'] as ['took_ms', 'number']] }
   assert.deepEqual(withComputed(fields, [c]).map(x => x.name), ['at', 'host', 'message', 'speed', 'spot', 'took_ms'])
+  // (a link never puts a formula in the place of a real field)
+  const fake = { ...c, name: 'host' }
+  assert.equal(withComputed(fields, [fake]).find(x => x.name === 'host')?.type, 'keyword')
+  assert.deepEqual(taken(withComputed(fields, [c, fake]), [c, fake]), [c])
+  assert.deepEqual([isMoment(fields, { op: 'max', field: 'at' }), isMoment(fields, { op: 'unique', field: 'at' }), isMoment(fields, { op: 'max', field: 'took_ms' })], [true, false, false])
   assert.deepEqual(decodeComputed(encodeComputed(c)), c)
   for (const bad of ['', '{}', '["a"]', '["a","b","script"]', '[1,2,3]']) assert.equal(decodeComputed(bad), null)
   assert.deepEqual(wholeOf({ _source: { a: 1 }, fields: { speed: [2] } }), { a: 1, speed: [2] })

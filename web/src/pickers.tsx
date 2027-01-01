@@ -2,6 +2,7 @@ import type { ComponentChildren } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Indices } from './api.ts'
 import type { Field } from './fields.ts'
+import { fits } from './suggest.ts'
 import { bounds, PRESETS, rangeName, toInput, type Range } from './time.ts'
 
 /** A button with a panel under it, which closes by itself. */
@@ -38,8 +39,8 @@ export function IndexList(p: { db: string; index: string; onIndex: (index: strin
     ...(list?.indices ?? []).filter(i => !i.data_stream).map(i => [i.name, 'index']),
   ] as [string, string][]
   // a pattern in the field is tried out on the names there are
-  const like = new RegExp(`^(${typed.split(',').map(t => (t.includes('*') ? t.trim().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*') : `.*${t.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*`)).join('|')})$`, 'i')
-  const found = names.filter(([n]) => like.test(n)).sort(([a], [b]) => Number(b === typed) - Number(a === typed))
+  const like = fits(typed)
+  const found = names.filter(([n]) => like(n)).sort(([a], [b]) => Number(b === typed) - Number(a === typed))
   const custom = typed && !names.some(([n]) => n === typed)
   const pattern = typed.includes('*') || typed.includes(',')
   return (

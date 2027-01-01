@@ -9,6 +9,8 @@ export type Field = {
   nanos: boolean
   /** A whole number in some of the indices, and one with a fraction in others. */
   uneven?: true
+  /** It is in no document, but worked out with a formula. */
+  made?: true
 }
 
 type Caps = { fields?: Record<string, Record<string, { type: string; aggregatable: boolean; metadata_field?: boolean }>> }
@@ -24,17 +26,19 @@ const FAMILIES: [string, Set<string>][] = [
 
 export function readFields(caps: Caps): Field[] {
   const all = caps.fields ?? {}
+  // (every object has a `constructor`, and a field may be called so too)
+  const at = (name: string) => (Object.hasOwn(all, name) ? all[name] : undefined)
   const out: Field[] = []
   for (const [name, types] of Object.entries(all)) {
     const kinds = Object.values(types).filter(t => t.type !== 'unmapped')
     if (!kinds.length || name.startsWith('_') || kinds.some(t => t.metadata_field || t.type === 'object' || t.type === 'nested')) continue
-    const parent = name.includes('.') ? all[name.slice(0, name.lastIndexOf('.'))] : undefined
+    const parent = name.includes('.') ? at(name.slice(0, name.lastIndexOf('.'))) : undefined
     // (message.keyword belongs to message)
     if (parent && !Object.values(parent).some(t => t.type === 'object' || t.type === 'nested')) continue
     const family = FAMILIES.find(([, all]) => kinds.every(t => all.has(t.type)))?.[0]
     const type = family === 'date' ? family : kinds.length === 1 ? kinds[0]!.type : family ?? 'mixed'
     const aggregatable = kinds.every(t => t.aggregatable) && type !== 'mixed'
-    const beside = Object.values(all[`${name}.keyword`] ?? {})
+    const beside = Object.values(at(`${name}.keyword`) ?? {})
     const exact = aggregatable ? name : beside.length && beside.every(t => t.aggregatable) ? `${name}.keyword` : null
     out.push({ name, type, exact, nanos: kinds.some(t => t.type === 'date_nanos'), ...(kinds.length > 1 && type === 'double' && { uneven: true as const }) })
   }
@@ -74,18 +78,18 @@ export function usualColumns(fields: Field[]): string[] {
 
 export type Source = Record<string, unknown>
 
-/** The values of a field in a document: through objects, lists of objects and names with a dot in them. */
 /** A document with the fields that were worked out for it. */
 export const wholeOf = (h: { _source?: Source; fields?: Record<string, unknown[]> }): Source | undefined => (h.fields ? { ...h._source, ...h.fields } : h._source)
 
+/** The values of a field in a document: through objects, lists of objects and names with a dot in them. */
 export function valuesOf(source: unknown, name: string): unknown[] {
   if (Array.isArray(source)) return source.flatMap(s => valuesOf(s, name))
   if (source === null || typeof source !== 'object') return []
   const o = source as Source
-  const out: unknown[] = name in o ? ([o[name]].flat(Infinity) as unknown[]).filter(v => v !== null && v !== undefined) : []
+  const out: unknown[] = Object.hasOwn(o, name) ? ([o[name]].flat(Infinity) as unknown[]).filter(v => v !== null && v !== undefined) : []
   for (let dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
     const head = name.slice(0, dot)
-    if (head in o) out.push(...valuesOf(o[head], name.slice(dot + 1)))
+    if (Object.hasOwn(o, head)) out.push(...valuesOf(o[head], name.slice(dot + 1)))
   }
   return out
 }
