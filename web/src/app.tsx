@@ -3,6 +3,7 @@ import { api, Refused, scope, warning, type Info, type Setup } from './api.ts'
 import { Chart } from './chart.tsx'
 import { AskBar, type Change, type Patch } from './ask.tsx'
 import { Console } from './console.tsx'
+import { DatabaseForm, Databases, keepLast, last, Steps } from './databases.tsx'
 import { Dashboard } from './dashboard.tsx'
 import { Export } from './export.tsx'
 import { Overview } from './overview.tsx'
@@ -50,13 +51,30 @@ export function App() {
   const [info, setInfo] = useState<Info | null>(null)
   const [error, setError] = useState('')
   const [visit, setVisit] = useState(0)
-  useEffect(() => { api.setup().then(setSetup, e => setError(e.message)) }, [])
+  const again = useCallback(() => setVisit(n => n + 1), [])
+  const begin = useCallback(async () => {
+    try {
+      const s = await api.setup()
+      if (s.own && !location.hash && last()) { history.replaceState(null, '', last()); dispatchEvent(new PopStateEvent('popstate')) }
+      setSetup(s)
+    } catch (e) { setError((e as Error).message) }
+  }, [])
+  useEffect(() => { void begin() }, [])
+  const own = setup?.own ?? null
+  useEffect(() => { if (own) keepLast() }, [own, view])
+  /** After the list of the desktop program was changed, or one of it was chosen. */
+  const listed = async (name: string) => {
+    setError('')
+    await begin()
+    if (name) change(v => (v.db === name ? {} : { ...START, db: name }))
+    again()
+  }
   useEffect(() => {
-    if (setup && !setup.databases.includes(view.db)) change({ db: setup.databases[0]!, ...(view.db ? { index: '' } : {}) }, true)
+    if (setup?.databases.length && !setup.databases.includes(view.db)) change({ db: setup.databases[0]!, ...(view.db ? { index: '' } : {}) }, true)
   }, [setup, view.db])
   const db = setup?.databases.includes(view.db) ? view.db : ''
   useEffect(() => {
-    if (!db) return
+    if (!db) { setInfo(null); return }
     let gone = false
     setInfo(null)
     setError('')
@@ -66,12 +84,12 @@ export function App() {
   const { page } = view
   const title = page === 'console' ? 'Console' : page === 'overview' ? 'Overview' : view.index && (page === 'dashboard' ? `Dashboard of ${view.index}` : view.index)
   useEffect(() => { document.title = title ? `${title} · Ryvista` : 'Ryvista' }, [title])
-  const again = useCallback(() => setVisit(n => n + 1), [])
 
   const product = info?.product === 'Ryntar' ? 'Ryntar' : info?.product && `${info.product} ${info.version}`
   return (
     <>
       <header>
+        {own && <Steps />}
         <a class="brand" href="#" onClick={e => { e.preventDefault(); change({ ...START, db: view.db }) }}><img src="/icon.svg" alt="" width="22" height="22" />Ryvista</a>
         {setup && setup.databases.length > 1
           ? <select aria-label="Database" value={db} onChange={e => change({ ...START, db: e.currentTarget.value })}>{setup.databases.map(d => <option key={d}>{d}</option>)}</select>
@@ -79,11 +97,13 @@ export function App() {
         {product && <span class="soft product">{product}</span>}
         {info?.state === 'ready' && <nav class="pages">{PAGES.filter(([p]) => p !== 'console' || setup?.console).map(([p, name]) => <button key={p} aria-current={p === page ? 'page' : undefined} onClick={() => change({ page: p })}>{name}</button>)}</nav>}
         <span class="space" />
-        {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} />}
+        {info?.state === 'ready' && <SavedMenu links={setup?.links ?? []} desktop={!!own} />}
         {info?.signed_in && <button class="quiet" onClick={() => api.logout(db).then(again)}>Sign out</button>}
+        {own && own.length > 0 && <Databases own={own} onDone={listed} />}
         <Theme />
       </header>
-      {error ? <main class="center"><div class="card message" role="alert"><h1>{db ? `No connection to ${db}` : 'Something is wrong'}</h1><p>{error}</p><button class="primary" onClick={() => (setup ? again() : location.reload())}>Try again</button></div></main>
+      {own && !setup?.databases.length ? <main class="center"><div class="card"><DatabaseForm key={own[0]?.name} {...(own[0] && { old: own[0] })} onDone={listed} /></div></main>
+        : error ? <main class="center"><div class="card message" role="alert"><h1>{db ? `No connection to ${db}` : 'Something is wrong'}</h1><p>{error}</p><button class="primary" onClick={() => (setup ? again() : location.reload())}>Try again</button></div></main>
         : !setup || !info ? <main class="center"><p class="soft">Connecting…</p></main>
         : info.state === 'sign_in' ? <main class="center"><SignIn db={db} onDone={again} /></main>
         : page === 'overview' ? <Overview key={`${db}/${visit}`} db={db} onIndex={index => change({ ...START, db, index })} onSignIn={again} />

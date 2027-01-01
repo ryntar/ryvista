@@ -139,6 +139,7 @@ Where a choice of licences includes Apache-2.0, its text is the file LICENSE.
 | tower-layer 0.3.3 | MIT | https://github.com/tower-rs/tower |
 | tower-service 0.3.3 | MIT | https://github.com/tower-rs/tower |
 | tracing 0.1.45 | MIT | https://github.com/tokio-rs/tracing |
+| tracing-attributes 0.1.32 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-core 0.1.37 | MIT | https://github.com/tokio-rs/tracing |
 | try-lock 0.2.5 | MIT | https://github.com/seanmonstar/try-lock |
 | unicode-ident 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
@@ -2741,7 +2742,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-## tracing 0.1.45, tracing-core 0.1.37
+## tracing 0.1.45, tracing-attributes 0.1.32, tracing-core 0.1.37
 
 ```
 Copyright (c) 2019 Tokio Contributors

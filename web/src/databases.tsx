@@ -1,0 +1,95 @@
+import { useEffect, useRef, useState } from 'preact/hooks'
+import { api, type Own } from './api.ts'
+
+type Done = (name: string) => void
+
+/** The address, a name for it, and a certificate when it has its own. */
+export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Done; onCancel?: () => void }) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const run = async (what: Promise<unknown>, name: string) => {
+    setBusy(true)
+    setError('')
+    try { await what; onDone(name) } catch (e) { setError((e as Error).message); setBusy(false) }
+  }
+  const send = (e: SubmitEvent) => {
+    e.preventDefault()
+    const form = new FormData(e.currentTarget as HTMLFormElement)
+    const text = (name: string) => String(form.get(name) ?? '').trim()
+    const url = text('url').includes('://') ? text('url') : `http://${text('url')}`
+    const name = text('name') || url.replace(/^.*:\/\//, '').replace(/\/+$/, '')
+    void run(api.putDatabase({ ...(old && { old: old.name }), name, url, ca_cert: text('ca_cert') }), name)
+  }
+  return (
+    <form class="sign-in" onSubmit={send}>
+      <h1>{old ? `Change ${old.name}` : 'Add a database'}</h1>
+      {!old && <p class="soft">Elasticsearch 7.10 or later, or Ryntar. Ryvista only reads from it.</p>}
+      <label>Address <input name="url" defaultValue={old?.url ?? 'http://localhost:9200'} spellcheck={false} autocapitalize="off" autocomplete="off" required autofocus /></label>
+      <label>Name <input name="name" defaultValue={old?.name} placeholder="the address, when left empty" maxLength={100} autocomplete="off" /></label>
+      <details open={!!old?.ca_cert}><summary>Its certificate is your own</summary>
+        <label>File of the certificate authority (PEM) <input name="ca_cert" defaultValue={old?.ca_cert} placeholder="/path/to/ca.pem" spellcheck={false} autocomplete="off" /></label>
+      </details>
+      <p class="soft small">When the database has users, you sign in next. Ryvista does not keep your password.</p>
+      {error && <p class="error" role="alert">{error}</p>}
+      <div class="row">
+        <button class="primary" disabled={busy}>{old ? 'Save' : 'Add'}</button>
+        {onCancel && <button type="button" class="link" onClick={onCancel}>Cancel</button>}<span class="space" />
+        {old && <button type="button" class="link danger" disabled={busy} onClick={() => run(api.removeDatabase(old.name), '')}>Remove from the list</button>}
+      </div>
+    </form>
+  )
+}
+
+/** The list of the desktop program. */
+export function Databases({ own, onDone }: { own: Own[]; onDone: Done }) {
+  const [shown, setShown] = useState(false)
+  return (
+    <>
+      <button class="quiet" onClick={() => setShown(true)}>Databases</button>
+      {shown && <Dialog own={own} onClose={() => setShown(false)} onDone={name => { setShown(false); onDone(name) }} />}
+    </>
+  )
+}
+
+function Dialog({ own, onDone, onClose }: { own: Own[]; onDone: Done; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [form, setForm] = useState<{ old?: Own } | null>(null)
+  useEffect(() => dialog.current!.showModal(), [])
+  return (
+    <dialog ref={dialog} onClose={onClose} onClick={e => { if (e.target === dialog.current) dialog.current!.close() }}>
+      <div class="databases">
+        {form ? <DatabaseForm {...form} onDone={onDone} onCancel={() => setForm(null)} /> : <>
+          <h1>Databases</h1>
+          <ul>{own.map(d => (
+            <li key={d.name}>
+              <button class="pick" onClick={() => onDone(d.name)}><b>{d.name}</b><span class="soft">{d.url}</span></button>
+              <button class="quiet" aria-label={`Change ${d.name}`} onClick={() => setForm({ old: d })}>Change</button>
+            </li>))}</ul>
+          <div class="row"><button class="primary" onClick={() => setForm({})}>Add a database</button><button class="link" onClick={() => dialog.current!.close()}>Close</button></div>
+        </>}
+      </div>
+    </dialog>
+  )
+}
+
+const KEY = 'ryvista.last'
+/** Where the window was when it was closed: it has no address one could open again. */
+export const last = () => { try { return localStorage.getItem(KEY) ?? '' } catch { return '' } }
+export const keepLast = () => { try { localStorage.setItem(KEY, location.hash) } catch { /* not kept then */ } }
+
+/** What a browser has around the page. */
+export function Steps() {
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      const main = e.ctrlKey || e.metaKey
+      if ((main && e.key === '[') || (e.altKey && e.key === 'ArrowLeft')) history.back()
+      else if ((main && e.key === ']') || (e.altKey && e.key === 'ArrowRight')) history.forward()
+      else if ((main && e.key === 'r') || e.key === 'F5') location.reload()
+      else return
+      e.preventDefault()
+    }
+    addEventListener('keydown', key)
+    return () => removeEventListener('keydown', key)
+  }, [])
+  return <span class="steps"><button class="quiet" aria-label="Back" title="Back" onClick={() => history.back()}>‹</button><button class="quiet" aria-label="Forward" title="Forward" onClick={() => history.forward()}>›</button></span>
+}

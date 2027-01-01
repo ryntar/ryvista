@@ -1,6 +1,14 @@
+[workspace]
+members = ["desktop"]
+# (the window brings hundreds of libraries: only who asks for it builds it)
+default-members = ["."]
+
+[workspace.package]
+version = "0.1.0"
+
 [package]
 name = "ryvista"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"

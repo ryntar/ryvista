@@ -4,7 +4,7 @@ Written 2027-01-01, before anything was built. Steps 1 to 5 are done. Of step 6 
 is open: the measurements, also those of Kibana, are in the README, and the checks on GitHub pass on the three systems.
 
 Added the same day, before the release: saved searches and dashboards, CSV and JSON files, the documents before and after one,
-dashboards, suggestions in the query, a console that only reads, and the overview of the database.
+dashboards, suggestions in the query, a console that only reads, the overview of the database, and the desktop window.
 
 **Promise.** See the logs in your Elasticsearch in a minute: one file, 64 MB of memory, nothing you can break.
 
@@ -28,9 +28,11 @@ not allow them under Apache 2.0.
 Maps, machine learning, security analytics, APM, alerts, reports, user management, index management, Lens-like chart
 building, plugins. Whoever needs them should run Kibana, which also works with Ryntar.
 
-Next, right after the first release: **a desktop window** with Tauri for macOS, Windows and Linux. It shows the same page
-and uses the same server code, and adds an icon, a list of saved databases and installers. The version for the browser
-stays: a team serves it from one place, and links to what was found work there.
+**The desktop window** (`desktop/`, with Tauri) for macOS, Windows and Linux shows the same page from the same server code inside
+the program, and adds an icon, a list of databases and installers. The page is served on a port of this computer that
+stays the same (saved views are kept under it) and is given to nobody but the window, which has a key. The version for the
+browser stays: a team serves it from one place, and links to what was found work there. Left for later: passwords in
+the keychain of the system, more than one window, signed installers.
 
 Later, if people use the first version: questions in plain words with the user's own AI key, Redis keys of Ryntar.
 

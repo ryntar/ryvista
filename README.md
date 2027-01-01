@@ -31,7 +31,7 @@ memory, and it can only read.
 * **Overview** of the indices, their size, and the health of the database.
 * **Share** what you see: a search or a whole dashboard is in the address of the page. Give it a name to find it again
   in your browser, or put it in the config file for everyone.
-* Light and dark, on a computer and on a phone.
+* Light and dark, on a computer and on a phone, in the browser or in a window of its own.
 
 It works with Elasticsearch 7.10 and later, 8 and 9, and with Ryntar. It has been tried with Elasticsearch
 7.17.29, 8.10.0 and 9.5.7, and with Ryntar 1.5.2.
@@ -68,6 +68,23 @@ browser. To give some to everyone, copy their addresses into the config file:
 name = "Errors of the last day"
 view = "https://logs.example.com/#db=logs&index=logs-*&q=level%3Aerror&time=1d"
 ```
+
+## In a window of its own
+
+The desktop program for macOS, Windows and Linux shows the same page in a window and keeps a list of your databases, so there is
+nothing to start and no address to remember. It is about 7 MB, because it uses the browser the system has anyway
+(WebKit, WebView2, WebKitGTK). Files go to your folder Downloads.
+
+```bash
+cd desktop && npx @tauri-apps/cli@2.13.1 build
+```
+
+This makes a `.dmg`, an installer for Windows, or a `.deb` and an AppImage: the one for the system you run it on. On Linux it needs
+`libwebkit2gtk-4.1-dev`, `librsvg2-dev` and `patchelf`. The installers are not signed with a paid certificate: macOS asks you to allow
+the program once in System Settings, Privacy & Security, and Windows shows a warning with "More info", "Run anyway".
+
+The list has names, addresses and the paths of certificates, never a password: you sign in after each start. The page inside is
+served on this computer only, and only to the window: other programs and other users of the computer are refused.
 
 ## Signing in
 

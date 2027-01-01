@@ -1,0 +1,27 @@
+[package]
+name = "ryvista-desktop"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Ryvista in a window of its own"
+repository = "https://github.com/ryntar/ryvista"
+publish = false
+
+[[bin]]
+name = "ryvista-desktop"
+path = "src/main.rs"
+
+[features]
+# For scripts/desktop.py only: the window goes through check.js by itself.
+check = []
+
+[dependencies]
+ryvista = { path = ".." }
+tauri = { version = "2.11", default-features = false, features = ["wry", "x11", "common-controls-v6"] }
+tauri-plugin-single-instance = "2.4"
+tauri-plugin-window-state = "2.4"
+tokio = { version = "1", features = ["net"] }
+
+[build-dependencies]
+tauri-build = { version = "2.6", default-features = false , features = [] }

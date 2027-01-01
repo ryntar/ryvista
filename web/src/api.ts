@@ -6,7 +6,9 @@ import type { Saved } from './saved.ts'
 import type { View } from './view.ts'
 
 export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; product?: string; version?: string }
-export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[] }
+export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; own: Own[] | null }
+/** A database of the list people keep in the desktop program. Elsewhere there is no such list. */
+export type Own = { name: string; url: string; ca_cert?: string }
 export type Indices = {
   indices?: { name: string; data_stream?: string }[]
   aliases?: { name: string }[]
@@ -82,6 +84,8 @@ export const api = {
   setup: () => call<Setup>('state'),
   info: (db: string) => call<Info>(at(db, 'info')),
   login: (body: { db: string; user?: string; password?: string; api_key?: string }) => call('login', body),
+  putDatabase: (d: { old?: string; name: string; url: string; ca_cert: string }) => call('databases', d),
+  removeDatabase: (name: string) => call('databases/remove', { name }),
   logout: (db: string) => call('logout', { db }),
   indices: (db: string) => call<Indices>(at(db, 'indices')),
   fields: (db: string, index: string, s?: AbortSignal) => call<Parameters<typeof import('./fields.ts').readFields>[0]>(at(db, 'fields'), { index }, s),
