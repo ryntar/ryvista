@@ -3,6 +3,8 @@ import { decodeRange, encodeRange, type Range } from './time.ts'
 
 export type Filter =
   | { op: 'is' | 'is_not'; field: string; value: string | number | boolean }
+  | { op: 'one_of'; field: string; values: (string | number | boolean)[] }
+  | { op: 'between'; field: string; from: number | null; to: number | null }
   | { op: 'exists' | 'missing'; field: string }
 
 export type Page = 'search' | 'dashboard' | 'console' | 'overview'
@@ -24,10 +26,12 @@ export type View = {
   live: boolean
   /** Of the dashboard. */
   panels: Panel[]
+  /** The fields that can be chosen from above its panels. What is chosen is a filter as any other. */
+  controls: string[]
 }
 
 export const START: View = {
-  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], oldestFirst: false, live: false, panels: [],
+  page: 'search', db: '', index: '', query: '', filters: [], range: { last: 24 * 3_600_000 }, timeField: '', columns: [], oldestFirst: false, live: false, panels: [], controls: [],
 }
 
 /** It stands behind a #, and so never reaches a server or its log. */
@@ -38,13 +42,14 @@ export function encodeView(v: View): string {
   set('db', v.db)
   set('index', v.index)
   set('q', v.query)
-  for (const f of v.filters) p.append('f', JSON.stringify('value' in f ? [f.op, f.field, f.value] : [f.op, f.field]))
+  for (const f of v.filters) p.append('f', JSON.stringify(parts(f)))
   set('time', encodeRange(v.range))
   set('by', v.timeField)
   for (const c of v.columns) p.append('c', c)
   set('order', v.oldestFirst ? 'oldest' : '')
   set('live', v.live ? '1' : '')
   for (const x of v.panels) p.append('p', encodePanel(x))
+  for (const c of v.controls) p.append('o', c)
   return `#${p}`
 }
 
@@ -62,25 +67,49 @@ export function decodeView(hash: string): View {
     oldestFirst: p.get('order') === 'oldest',
     live: p.get('live') === '1',
     panels: p.getAll('p').map(decodePanel).filter(x => x !== null).slice(0, PANELS),
+    controls: [...new Set(p.getAll('o').filter(Boolean))].slice(0, CONTROLS),
   }
 }
 
+/** The most fields to choose from above a dashboard. */
+export const CONTROLS = 8
+
+const plain = (v: unknown): v is string | number | boolean => ['string', 'number', 'boolean'].includes(typeof v)
+
 function filter(text: string): Filter | null {
   try {
-    const [op, field, value] = JSON.parse(text) as unknown[]
+    const [op, field, value, to] = JSON.parse(text) as unknown[]
     if (typeof field !== 'string') return null
     if (op === 'exists' || op === 'missing') return { op, field }
-    if ((op === 'is' || op === 'is_not') && ['string', 'number', 'boolean'].includes(typeof value)) {
-      return { op, field, value: value as string }
-    }
+    if ((op === 'is' || op === 'is_not') && plain(value)) return { op, field, value }
+    if (op === 'one_of' && Array.isArray(value) && value.length && value.every(plain)) return { op, field, values: value }
+    const end = (x: unknown) => x === null || typeof x === 'number'
+    if (op === 'between' && end(value) && end(to) && value !== to) return { op, field, from: value as number | null, to: to as number | null }
   } catch { /* a link that was cut off */ }
   return null
+}
+
+function parts(f: Filter): unknown[] {
+  const rest = 'value' in f ? [f.value] : 'values' in f ? [f.values] : 'from' in f ? [f.from, f.to] : []
+  return [f.op, f.field, ...rest]
 }
 
 const key = (f: Filter) => JSON.stringify(f)
 
 /** Adds a filter; its opposite goes, and the same one is not added twice. */
 export function withFilter(filters: Filter[], f: Filter): Filter[] {
-  const opposite = { is: 'is_not', is_not: 'is', exists: 'missing', missing: 'exists' }[f.op]
+  const opposite = { is: 'is_not', is_not: 'is', exists: 'missing', missing: 'exists', one_of: '', between: '' }[f.op]
   return [...filters.filter(x => key(x) !== key(f) && key(x) !== key({ ...f, op: opposite } as Filter)), f]
+}
+
+/** A filter in words: what comes before the name of the field, and after it. */
+export function words(f: Filter): [string, string] {
+  switch (f.op) {
+    case 'is': return ['', `: ${f.value}`]
+    case 'is_not': return ['not ', `: ${f.value}`]
+    case 'one_of': return ['', `: ${f.values.join(' or ')}`]
+    case 'between': return ['', f.from === null ? ` up to ${f.to}` : f.to === null ? ` from ${f.from}` : `: ${f.from} to ${f.to}`]
+    case 'exists': return ['with ', '']
+    case 'missing': return ['without ', '']
+  }
 }

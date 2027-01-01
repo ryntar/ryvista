@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'preact/hooks'
 import { api, scope } from './api.ts'
-import { show, type Field } from './fields.ts'
+import type { Field } from './fields.ts'
 import { IndexList, Popover, TimePicker } from './pickers.tsx'
 import { beginning, fieldsLike, quoted, wantedAt, type Wanted } from './suggest.ts'
-import type { View } from './view.ts'
+import { words, type Filter, type View } from './view.ts'
 
 export type Patch = Partial<View> | ((v: View) => Partial<View>)
 export type Change = (p: Patch, replace?: boolean) => void
@@ -13,6 +13,8 @@ type Props = {
   /** The same search once more. */
   onAgain: () => void
   live?: { on: boolean; title: string; toggle: () => void }
+  /** Filters that are shown elsewhere. */
+  hidden?: (f: Filter) => boolean
 }
 
 /** What is looked at, for the search and for a dashboard: index, query, time and filters. */
@@ -20,6 +22,7 @@ export function AskBar(p: Props) {
   const { view, change } = p
   const [text, setText] = useState(view.query)
   useEffect(() => setText(view.query), [view.query])
+  const shown = view.filters.filter(f => !p.hidden?.(f))
   const search = (query: string) => {
     if (query.trim() === view.query) p.onAgain()
     else change({ query: query.trim() })
@@ -35,12 +38,12 @@ export function AskBar(p: Props) {
         <button class="primary">{p.busy ? 'Searching…' : 'Search'}</button>
         {p.live && <button type="button" class={`live-button ${p.live.on ? 'on' : ''}`} aria-pressed={p.live.on} title={p.live.title} onClick={p.live.toggle}><span class="dot" />Live</button>}
       </form>
-      {view.filters.length > 0 && <ul class="chips">{view.filters.map((f, i) => (
+      {shown.length > 0 && <ul class="chips">{shown.map(f => (
         <li key={JSON.stringify(f)} class={f.op === 'is_not' || f.op === 'missing' ? 'not' : ''}>
-          <span>{f.op === 'is_not' ? 'not ' : f.op === 'missing' ? 'without ' : f.op === 'exists' ? 'with ' : ''}<b>{f.field}</b>{'value' in f && `: ${show(f.value)}`}</span>
-          <button class="quiet" aria-label="Remove this filter" onClick={() => change(v => ({ filters: v.filters.filter((_, j) => j !== i) }))}>×</button>
+          <span>{words(f)[0]}<b>{f.field}</b>{words(f)[1]}</span>
+          <button class="quiet" aria-label="Remove this filter" onClick={() => change(v => ({ filters: v.filters.filter(x => x !== f) }))}>×</button>
         </li>))}
-        <li class="plain"><button class="link" onClick={() => change({ filters: [] })}>Remove all</button></li></ul>}
+        <li class="plain"><button class="link" onClick={() => change(v => ({ filters: v.filters.filter(x => !shown.includes(x)) }))}>Remove all</button></li></ul>}
     </>
   )
 }

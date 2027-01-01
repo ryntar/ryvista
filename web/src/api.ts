@@ -22,11 +22,21 @@ export type Top = Counts<{ values: { buckets?: { key: string | number; key_as_st
 
 type Value = { value?: number | null; values?: { value: number | null }[] }
 export type Point = { key: number; doc_count: number; m?: Value }
-export type Part = { key: string | number; key_as_string?: string; doc_count: number; m?: Value; time?: { buckets?: Point[] } }
+type Numbers = { doc_count: number; m?: Value; m1?: Value; m2?: Value; m3?: Value; m4?: Value; m5?: Value }
+export type Cell = Numbers & { key?: string | number; key_as_string?: string }
+export type Part = Numbers & { key: string | number; key_as_string?: string; time?: { buckets?: Point[] }; and?: { buckets?: Cell[] } }
+/** What a panel asks for. */
+export type Ask = {
+  scope: Scope; metric: unknown; more?: unknown[]; over?: { interval_ms: number; time_zone: string }; split?: { field: string; size: number }
+  and?: { field: string; size: number } | { field: string; values: (string | number | boolean)[] }
+}
 export type Charted = Counts<{ m?: Value; time?: { buckets?: Point[] }; split?: { buckets?: Part[]; sum_other_doc_count?: number } }>
-/** The number of a panel: null when there was nothing to measure. */
-export const numberOf = (b: { doc_count: number; m?: Value }, count: boolean): number | null =>
-  count ? b.doc_count : b.m?.values ? (b.m.values[0]?.value ?? null) : (b.m?.value ?? null)
+/** The number of a panel: null when there was nothing to measure. The first is `m`, the ones after it `m1`, `m2` … */
+export function numberOf(b: Numbers, count: boolean, nth = 0): number | null {
+  if (count) return b.doc_count
+  const m = b[(nth ? `m${nth}` : 'm') as 'm']
+  return m?.values ? (m.values[0]?.value ?? null) : (m?.value ?? null)
+}
 
 export type IndexRow = { index: string; health?: string; status?: string; pri?: string; rep?: string; 'docs.count'?: string | null; 'store.size'?: string | null }
 export type Health = { cluster_name: string; status: string; number_of_nodes: number; active_shards: number; unassigned_shards: number }
@@ -100,9 +110,8 @@ export const api = {
     call<Found>(at(db, 'search'), body, s),
   histogram: (db: string, scope: Scope, interval_ms: number, s?: AbortSignal) =>
     call<Bars>(at(db, 'histogram'), { scope, interval_ms, time_zone: ZONE }, s),
-  values: (db: string, scope: Scope, field: string, s?: AbortSignal) => call<Top>(at(db, 'values'), { scope, field }, s),
-  chart: (db: string, body: { scope: Scope; metric: unknown; over?: { interval_ms: number; time_zone: string }; split?: { field: string; size: number } }, s?: AbortSignal) =>
-    call<Charted>(at(db, 'chart'), body, s),
+  values: (db: string, scope: Scope, field: string, s?: AbortSignal, size = 10) => call<Top>(at(db, 'values'), { scope, field, size }, s),
+  chart: (db: string, body: Ask, s?: AbortSignal) => call<Charted>(at(db, 'chart'), body, s),
   overview: <T>(db: string, part: 'health' | 'indices' | 'nodes', s?: AbortSignal) => call<T>(at(db, `overview/${part}`), undefined, s),
   async console(db: string, method: string, path: string, body: unknown, signal: AbortSignal) {
     const r = await fetch(`/api/${at(db, 'console')}`, {

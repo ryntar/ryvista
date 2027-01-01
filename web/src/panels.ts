@@ -1,7 +1,12 @@
 import type { Field } from './fields.ts'
 
 export type Op = 'count' | 'avg' | 'sum' | 'min' | 'max' | 'unique' | 'p50' | 'p95' | 'p99'
-export type Kind = 'number' | 'line' | 'bars' | 'top'
+export type Kind = 'number' | 'line' | 'bars' | 'top' | 'pie' | 'heat' | 'table' | 'text'
+/** What is counted or measured, and in which field. */
+export type Measure = { op: Op; field: string }
+/** The time a panel is compared with: as long right before it, a day or a week before. */
+export type Before = '' | 'same' | 'day' | 'week'
+export type Rows = 5 | 10 | 25 | 50
 
 export type Panel = {
   kind: Kind
@@ -16,9 +21,22 @@ export type Panel = {
   query: string
   /** Quarters of the page. */
   width: 1 | 2 | 4
+  /** A second field: the columns of a heat map (none: the time), or a second one that a table counts by. */
+  and: string
+  /** Further numbers of a table. */
+  more: Measure[]
+  rows: Rows
+  /** Empty: the index of the dashboard. */
+  index: string
+  before: Before
+  /** What a text panel says. */
+  text: string
 }
 
-export const KINDS: [Kind, string][] = [['number', 'Number'], ['line', 'Lines over time'], ['bars', 'Bars over time'], ['top', 'Most frequent values']]
+export const EMPTY: Panel = { kind: 'number', title: '', op: 'count', field: '', by: '', query: '', width: 1, and: '', more: [], rows: 10, index: '', before: '', text: '' }
+
+export const KINDS: [Kind, string][] = [['number', 'Number'], ['line', 'Lines over time'], ['bars', 'Bars over time'], ['top', 'Most frequent values'],
+  ['pie', 'Parts of the whole'], ['heat', 'Heat map'], ['table', 'Table'], ['text', 'Text']]
 export const OPS: [Op, string][] = [
   ['count', 'Number of documents'], ['avg', 'Average'], ['sum', 'Sum'], ['min', 'Smallest'], ['max', 'Largest'], ['unique', 'Different values'],
   ['p50', 'Median'], ['p95', '95th percentile'], ['p99', '99th percentile'],
@@ -27,7 +45,14 @@ export const OPS: [Op, string][] = [
 export const PANELS = 24
 /** The lines or parts of bars in one chart: as many as there are colours that can be told apart. */
 export const SERIES = 5
-export const TOP = 10
+/** The rows and, for a second field, the columns of a heat map. */
+export const HEAT = 12
+/** The values of the second field in a table, for each of the first. */
+export const WITHIN = 5
+/** Further numbers in a table. */
+export const MORE = 5
+export const BEFORE: [Before, string][] = [['', 'nothing'], ['same', 'the same time right before'], ['day', 'a day before'], ['week', 'a week before']]
+const ROWS: Rows[] = [5, 10, 25, 50]
 
 /** Parts of a bar are put on each other: that is only right for numbers that can be added. */
 export const stacks = (p: Panel) => p.op === 'count' || p.op === 'sum'
@@ -37,38 +62,64 @@ const hide = (s: string) => s.replaceAll('-', '--').replaceAll('*', '-s')
 const unhide = (s: string) => s.replace(/-([-s])/g, (_, c) => (c === 's' ? '*' : '-'))
 
 export function encodePanel(p: Panel): string {
-  return [p.kind, p.op, p.field, p.by, String(p.width), p.query, p.title].map(hide).join('*').replace(/\*+$/, '')
+  const more = p.more.map(m => `${m.op}:${m.field}`).join('|')
+  return [p.kind, p.op, p.field, p.by, String(p.width), p.query, p.title, p.and, more, p.rows === EMPTY.rows ? '' : String(p.rows), p.index, p.before, p.text]
+    .map(hide).join('*').replace(/\*+$/, '')
 }
 
 export function decodePanel(text: string): Panel | null {
-  const [kind, op, field = '', by = '', size, query = '', title = ''] = text.split('*').map(unhide)
+  const [kind, op, field = '', by = '', size, query = '', title = '', and = '', more = '', rows = '', index = '', before = '', words = ''] = text.split('*').map(unhide)
   const width = Number(size)
   // (a link may have been cut off)
   if (!KINDS.some(([k]) => k === kind) || !OPS.some(([o]) => o === op) || (width !== 1 && width !== 2 && width !== 4)) return null
-  return tidy({ kind, op, field, by, width, query, title } as Panel)
+  return tidy({
+    kind: kind as Kind, op: op as Op, field, by, width, query, title, and, index, text: words,
+    more: more.split('|').map(measure).filter(m => m !== null).slice(0, MORE),
+    rows: ROWS.find(r => r === Number(rows)) ?? EMPTY.rows, before: BEFORE.find(([b]) => b === before)?.[0] ?? '',
+  })
 }
+
+function measure(text: string): Measure | null {
+  const at = text.indexOf(':')
+  const op = OPS.find(([o]) => o === text.slice(0, at))?.[0]
+  return op && at > 0 ? { op, field: op === 'count' ? '' : text.slice(at + 1) } : null
+}
+
+export const overTime = (p: Panel) => p.kind === 'line' || p.kind === 'bars'
 
 /** Leaves out what does not go together. */
 export function tidy(p: Panel): Panel {
-  const field = p.op === 'count' ? '' : p.field
+  if (p.kind === 'text') return { ...EMPTY, kind: 'text', title: p.title, width: p.width, text: p.text }
+  const op = p.kind === 'pie' && !stacks(p) ? 'count' : p.op
+  const field = op === 'count' ? '' : p.field
   const by = p.kind === 'number' || (p.kind === 'bars' && !stacks(p)) ? '' : p.by
-  return { ...p, field, by }
+  const table = p.kind === 'table'
+  return {
+    ...p, op, field, by, text: '',
+    and: (table || p.kind === 'heat') && p.and !== by ? p.and : '',
+    more: table ? p.more.filter(m => m.op === 'count' || m.field) : [],
+    rows: table || p.kind === 'top' ? p.rows : EMPTY.rows,
+    before: p.kind === 'number' || (overTime(p) && !by) ? p.before : '',
+  }
 }
 
 /** What is still missing, or nothing. */
 export function missing(p: Panel): string {
+  if (p.kind === 'text') return p.text.trim() ? '' : 'Write the text'
   if (p.op !== 'count' && !p.field) return 'Choose the field to measure'
-  if (p.kind === 'top' && !p.by) return 'Choose the field whose values are shown'
+  if (['top', 'pie', 'heat', 'table'].includes(p.kind) && !p.by) return 'Choose the field whose values are shown'
   return ''
 }
 
 export function nameOf(p: Panel): string {
   if (p.title) return p.title
-  const what = p.op === 'count' ? 'Documents' : `${OPS.find(([o]) => o === p.op)![1]} of ${p.field}`
-  return `${what}${p.by ? ` by ${p.by}` : ''}${p.query ? `: ${p.query}` : ''}`
+  if (p.kind === 'text') return ''
+  return `${measureName(p)}${p.by ? ` by ${p.by}` : ''}${p.and ? ` and ${p.and}` : ''}${p.query ? `: ${p.query}` : ''}${p.index ? ` (${p.index})` : ''}`
 }
 
-export function metricOf(p: Panel) {
+export const measureName = (m: Measure) => (m.op === 'count' ? 'Documents' : `${OPS.find(([o]) => o === m.op)![1]} of ${m.field}`)
+
+export function metricOf(p: Measure) {
   if (p.op === 'count') return { op: 'count' }
   const percent = { p50: 50, p95: 95, p99: 99 }[p.op as string]
   return percent ? { op: 'percentile', field: p.field, percent } : { op: p.op, field: p.field }
@@ -90,14 +141,14 @@ export function suggest(fields: Field[], time: boolean): Panel[] {
   const level = find(/^(log\.)?(level|severity|loglevel)$/i, /(^|\.)(status|response|status_code)$/i)
   const source = find(/^service(\.name)?$/i, /^(host|agent|app|application)(\.name)?$/i, /^kubernetes\..*name$/i) || find(/.*/)
   const ms = fields.find(f => isNumber(f) && /(took|duration|latency|elapsed|time|_ms$|bytes|size)/i.test(f.name))?.name ?? ''
-  const p = (x: Partial<Panel>): Panel => ({ kind: 'number', title: '', op: 'count', field: '', by: '', query: '', width: 1, ...x })
+  const p = (x: Partial<Panel>): Panel => ({ ...EMPTY, ...x })
   const out = [p({})]
   if (source) out.push(p({ op: 'unique', field: source }))
   if (ms) out.push(p({ op: 'p50', field: ms }), p({ op: 'p95', field: ms }))
   if (time) out.push(p({ kind: 'bars', by: level, width: 4 }))
   if (source) out.push(p({ kind: 'top', by: source, width: 2 }))
   if (ms && time) out.push(p({ kind: 'line', op: 'p95', field: ms, by: source, width: 2 }))
-  else if (level) out.push(p({ kind: 'top', by: level, width: 2 }))
+  else if (level) out.push(p({ kind: 'pie', by: level, width: 2 }))
   return out
 }
 
@@ -135,4 +186,15 @@ export function colours(kept: Map<string, number>, names: string[]): Map<string,
     kept.set(name, free)
   }
   return kept
+}
+
+/** How much a number has changed: "12% more", "3.4 times as many". Nothing when there is nothing to compare with. */
+export function changed(now: number | null, before: number | null): string {
+  if (now === null || before === null) return ''
+  if (now === before) return 'the same'
+  if (before <= 0 || now < 0) return ''
+  const ratio = now / before
+  if (ratio >= 10) return `${short(ratio)} times as much`
+  const percent = Math.abs(ratio - 1) * 100
+  return `${percent < 1 ? 'under 1' : Math.round(percent)}% ${now > before ? 'more' : 'less'}`
 }

@@ -4,7 +4,7 @@ import { cell } from './csv.ts'
 import { flatten, readFields, timeField, usualColumns, show, valuesOf, type Field } from './fields.ts'
 import { parse, write } from './json.ts'
 import { Follower, merge, type Hit } from './live.ts'
-import { colours, decodePanel, missing, short, ticks, tidy, type Panel } from './panels.ts'
+import { changed, colours, decodePanel, EMPTY, missing, short, ticks, tidy, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
 import { fieldsLike, quoted, wantedAt } from './suggest.ts'
 import { bounds, decodeRange, encodeRange, fill, step, stepName } from './time.ts'
@@ -125,12 +125,15 @@ test('new rows find their place, to the nanosecond', () => {
 
 test('panels stand in the address, and broken ones are left out', () => {
   const panels: Panel[] = [
-    { kind: 'bars', title: 'Ошибки & "more"', op: 'count', field: '', by: 'level', query: 'a:"b c" -x* *-s', width: 4 },
-    { kind: 'number', title: '', op: 'p95', field: 'took_ms', by: '', query: '', width: 1 },
+    { ...EMPTY, kind: 'bars', title: 'Ошибки & "more"', op: 'count', field: '', by: 'level', query: 'a:"b c" -x* *-s', width: 4 },
+    { ...EMPTY, kind: 'number', title: '', op: 'p95', field: 'took_ms', by: '', query: '', width: 1 },
+    { ...EMPTY, kind: 'table', op: 'avg', field: 'took', by: 'host', and: 'level', more: [{ op: 'count', field: '' }, { op: 'p95', field: 'took_ms' }], rows: 25, index: 'a-*,b', width: 2 },
+    { ...EMPTY, kind: 'heat', by: 'host', and: 'a*b', width: 4 }, { ...EMPTY, before: 'week' }, { ...EMPTY, kind: 'text', text: '# A *b*\n- c-d', width: 2 },
   ]
-  const v: View = { ...START, db: 'x', page: 'dashboard', panels }
+  const filters: View['filters'] = [{ op: 'one_of', field: 'h', values: ['a', 1, true] }, { op: 'between', field: 'n', from: null, to: 2.5 }]
+  const v: View = { ...START, db: 'x', page: 'dashboard', panels, filters, controls: ['h', 'n'] }
   assert.deepEqual(decodeView(encodeView(v)), v)
-  for (const bad of ['', '*', 'pie*count***1', 'line*count***3', 'line*count', 'line*median***1']) assert.equal(decodePanel(bad), null)
+  for (const bad of ['', '*', 'cake*count***1', 'line*count***3', 'line*count', 'line*median***1']) assert.equal(decodePanel(bad), null)
   assert.equal(tidy({ ...panels[0]!, op: 'avg', field: 'ms' }).by, '')
   assert.equal(missing({ ...panels[0]!, kind: 'top', by: '' }), 'Choose the field whose values are shown')
 })
@@ -194,4 +197,9 @@ test('a value keeps its colour', () => {
   assert.deepEqual(of('error', 'info'), [2, 0])
   assert.deepEqual(of('warn', 'a', 'b'), [1, 3, 4])
   assert.deepEqual(of('c', 'warn'), [0, 1])
+})
+
+test('a change is said in words', () => {
+  assert.deepEqual([changed(112, 100), changed(50, 100), changed(100, 100), changed(3000, 100), changed(1001, 1000)], ['12% more', '50% less', 'the same', '30 times as much', 'under 1% more'])
+  assert.deepEqual([changed(5, 0), changed(null, 5), changed(5, null), changed(0, 4)], ['', '', '', '100% less'])
 })

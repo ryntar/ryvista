@@ -51,10 +51,30 @@ impl Time {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Filter {
-    Is { field: String, value: Value },
-    IsNot { field: String, value: Value },
-    Exists { field: String },
-    Missing { field: String },
+    Is {
+        field: String,
+        value: Value,
+    },
+    IsNot {
+        field: String,
+        value: Value,
+    },
+    OneOf {
+        field: String,
+        values: Vec<Value>,
+    },
+    /// From `from` up to and with `to`.
+    Between {
+        field: String,
+        from: Option<Value>,
+        to: Option<Value>,
+    },
+    Exists {
+        field: String,
+    },
+    Missing {
+        field: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +108,8 @@ pub struct Histogram {
 pub struct Values {
     pub scope: Scope,
     field: String,
+    #[serde(default = "ten")]
+    size: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +128,10 @@ struct Name {
 
 fn hundred() -> usize {
     100
+}
+
+fn ten() -> usize {
+    10
 }
 
 /// An index, several of them or a pattern, as a part of a path.
@@ -153,6 +179,20 @@ impl Scope {
                 // (a match_phrase suits every type: a keyword or a number is compared as a whole)
                 Filter::Is { field, value } => must.push(json!({"match_phrase": one(field, value.clone())})),
                 Filter::IsNot { field, value } => not.push(json!({"match_phrase": one(field, value.clone())})),
+                Filter::OneOf { field, values } => {
+                    let any: Vec<Value> = values
+                        .iter()
+                        .map(|v| json!({"match_phrase": one(field, v.clone())}))
+                        .collect();
+                    must.push(json!({"bool": {"should": any, "minimum_should_match": 1}}));
+                }
+                Filter::Between { field, from, to } => {
+                    let ends = [("gte", from), ("lte", to)];
+                    let ends = ends
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.to_string(), v.as_ref()?.clone())));
+                    must.push(json!({"range": one(field, Value::Object(ends.collect()))}));
+                }
                 Filter::Exists { field } => must.push(json!({"exists": {"field": field}})),
                 Filter::Missing { field } => not.push(json!({"exists": {"field": field}})),
             }
@@ -231,19 +271,27 @@ impl Values {
             "query": self.scope.query(),
             "track_total_hits": true,
             "timeout": TIMEOUT,
-            "aggs": {"values": {"terms": {"field": self.field, "size": 10}}, "with": {"filter": {"exists": {"field": self.field}}}},
+            "aggs": {"values": {"terms": {"field": self.field, "size": self.size.clamp(1, 100)}}, "with": {"filter": {"exists": {"field": self.field}}}},
         })
     }
 }
 
-/// One panel of a dashboard: a number, over time or for the most frequent values of a field, or both.
+/// The most numbers one panel shows beside each other.
+const MEASURES: usize = 6;
+
+/// One panel of a dashboard: numbers, over time or for the most frequent values of a field, or both.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chart {
     pub scope: Scope,
     metric: Metric,
+    /// Further numbers. What comes first is decided by `metric` alone.
+    #[serde(default)]
+    more: Vec<Metric>,
     over: Option<Over>,
     split: Option<Split>,
+    /// The values of a second field, for each value of the first.
+    and: Option<And>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,12 +320,26 @@ struct Split {
     size: usize,
 }
 
-impl Chart {
-    /// The numbers are `m` (absent when documents are counted), within `split` and `time`.
-    pub fn body(&self) -> Result<Value, String> {
-        let simple = |op: &str, field: &str| Some((one(op, json!({"field": field})), "m".to_string()));
-        let metric = match &self.metric {
-            Metric::Count {} => None,
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum And {
+    Most {
+        field: String,
+        size: usize,
+    },
+    /// The same values everywhere, in this order.
+    These {
+        field: String,
+        values: Vec<Value>,
+    },
+}
+
+impl Metric {
+    /// What is asked, and what of it puts values in order. Nothing when documents are counted: they are in any case.
+    fn agg(&self, name: &str) -> Result<Option<(Value, String)>, String> {
+        let simple = |op: &str, field: &str| Ok(Some((one(op, json!({"field": field})), name.to_string())));
+        match self {
+            Metric::Count {} => Ok(None),
             Metric::Avg { field } => simple("avg", field),
             Metric::Sum { field } => simple("sum", field),
             Metric::Min { field } => simple("min", field),
@@ -288,26 +350,62 @@ impl Chart {
                     return Err("A percentile is between 0 and 100".into());
                 }
                 let agg = json!({"percentiles": {"field": field, "percents": [percent], "keyed": false}});
-                Some((agg, format!("m[{percent:?}]")))
+                Ok(Some((agg, format!("{name}[{percent:?}]"))))
             }
-        };
-        let mut aggs = Map::new();
-        if let Some((agg, _)) = &metric {
-            aggs.insert("m".into(), agg.clone());
         }
+    }
+}
+
+impl Chart {
+    /// The numbers are `m`, `m1`, `m2` … (absent when documents are counted), within `split` and then `time` or `and`.
+    pub fn body(&self) -> Result<Value, String> {
+        if self.more.len() >= MEASURES {
+            return Err(format!("A panel shows at most {MEASURES} numbers"));
+        }
+        let first = self.metric.agg("m")?;
+        let order = first.as_ref().map_or("_count", |(_, by)| by);
+        let order = json!([one(order, "desc".into()), {"_key": "asc"}]);
+        let terms = |field: &str, size: usize| json!({"field": field, "size": size.clamp(1, 50), "order": order});
+        let mut numbers = Map::new();
+        if let Some((agg, _)) = &first {
+            numbers.insert("m".into(), agg.clone());
+        }
+        for (i, m) in self.more.iter().enumerate() {
+            let name = format!("m{}", i + 1);
+            if let Some((agg, _)) = m.agg(&name)? {
+                numbers.insert(name, agg);
+            }
+        }
+        let mut aggs = numbers.clone();
         if let Some(over) = &self.over {
             let bars = self.scope.bars(over.interval_ms, &over.time_zone)?;
             aggs = Map::from_iter([("time".into(), json!({"date_histogram": bars, "aggs": aggs}))]);
             // (the values are put in order by the number of the whole time)
-            if let (Some((agg, _)), Some(_)) = (&metric, &self.split) {
+            if let (Some((agg, _)), Some(_)) = (&first, &self.split) {
                 aggs.insert("m".into(), agg.clone());
             }
         }
+        if let Some(and) = &self.and {
+            if self.split.is_none() || self.over.is_some() {
+                return Err("A second field needs a first one, and no time".into());
+            }
+            let within = match and {
+                And::Most { field, size } => json!({"terms": terms(field, *size), "aggs": numbers}),
+                And::These { field, values } if values.len() <= 50 => {
+                    let each: Vec<Value> = values.iter().map(|v| json!({"term": one(field, v.clone())})).collect();
+                    json!({"filters": {"filters": each}, "aggs": numbers})
+                }
+                And::These { .. } => return Err("A panel has at most 50 columns".into()),
+            };
+            aggs.insert("and".into(), within);
+        }
         if let Some(split) = &self.split {
-            let order = metric.as_ref().map_or("_count", |(_, by)| by);
-            let order = json!([one(order, "desc".into()), {"_key": "asc"}]);
-            let terms = json!({"field": split.field, "size": split.size.clamp(1, 50), "order": order});
-            aggs = Map::from_iter([("split".into(), json!({"terms": terms, "aggs": aggs}))]);
+            let split = json!({"terms": terms(&split.field, split.size), "aggs": aggs});
+            aggs = Map::from_iter([("split".into(), split)]);
+            // (what all the values together are parts of)
+            if let (Metric::Sum { .. }, Some((agg, _))) = (&self.metric, &first) {
+                aggs.insert("m".into(), agg.clone());
+            }
         }
         let mut body = json!({
             "size": 0, "query": self.scope.query(), "track_total_hits": true, "timeout": TIMEOUT,
@@ -381,6 +479,29 @@ mod tests {
         ] {
             assert!(body(json!({"scope": scope, "metric": bad})).is_err(), "{bad}");
         }
+        // a table of two fields and three numbers; the same columns in every row
+        let ms = json!({"op": "avg", "field": "ms"});
+        let b = body(
+            json!({"scope": scope, "metric": {"op": "sum", "field": "ms"}, "more": [{"op": "count"}, ms],
+                            "split": {"field": "host", "size": 5}, "and": {"field": "level", "size": 3}}),
+        )
+        .unwrap();
+        let within = &b["aggs"]["split"]["aggs"]["and"];
+        assert_eq!(within["terms"]["order"][0], json!({"m": "desc"}));
+        assert!(within["aggs"]["m"].is_object() && within["aggs"]["m2"].is_object() && within["aggs"]["m1"].is_null());
+        assert!(b["aggs"]["m"]["sum"].is_object());
+        let b = body(
+            json!({"scope": scope, "metric": {"op": "count"}, "split": {"field": "host", "size": 5},
+                            "and": {"field": "level", "values": ["a", 1]}}),
+        )
+        .unwrap();
+        assert_eq!(
+            b["aggs"]["split"]["aggs"]["and"]["filters"]["filters"],
+            json!([{"term": {"level": "a"}}, {"term": {"level": 1}}])
+        );
+        let and = json!({"field": "level", "size": 3});
+        assert!(body(json!({"scope": scope, "metric": {"op": "count"}, "and": and})).is_err());
+        assert!(body(json!({"scope": scope, "metric": ms, "more": [ms, ms, ms, ms, ms, ms]})).is_err());
         let many = json!({"scope": scope, "metric": {"op": "count"}, "over": {"interval_ms": 1, "time_zone": "UTC"}});
         assert!(body(many).is_err());
     }
@@ -410,7 +531,8 @@ mod tests {
         let s = scope(json!({
             "index": "a", "query": "status:500", "time": {"field": "@timestamp", "from": 1, "to": 2},
             "filters": [{"op": "is", "field": "host", "value": "a b"}, {"op": "is_not", "field": "n", "value": 3},
-                        {"op": "exists", "field": "x"}, {"op": "missing", "field": "y"}]
+                        {"op": "exists", "field": "x"}, {"op": "missing", "field": "y"},
+                        {"op": "one_of", "field": "h", "values": ["a", "b"]}, {"op": "between", "field": "n", "from": 2}]
         }));
         let q = s.query();
         assert_eq!(
@@ -420,6 +542,11 @@ mod tests {
         assert_eq!(q["bool"]["filter"][1]["query_string"]["query"], "status:500");
         assert_eq!(q["bool"]["filter"][2], json!({"match_phrase": {"host": "a b"}}));
         assert_eq!(q["bool"]["filter"][3], json!({"exists": {"field": "x"}}));
+        assert_eq!(
+            q["bool"]["filter"][4]["bool"]["should"][1],
+            json!({"match_phrase": {"h": "b"}})
+        );
+        assert_eq!(q["bool"]["filter"][5], json!({"range": {"n": {"gte": 2}}}));
         assert_eq!(
             q["bool"]["must_not"],
             json!([{"match_phrase": {"n": 3}}, {"exists": {"field": "y"}}])
