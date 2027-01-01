@@ -14,7 +14,7 @@ import { decodeComputed, encodeComputed, taken, used, withComputed } from './com
 import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, isMoment, opOf, short, ticks, tidy, WORDS, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
 import { fieldsLike, fits, quoted, wantedAt } from './suggest.ts'
-import { bounds, decodeRange, encodeRange, endOf, fill, step, stepName, timeTicks } from './time.ts'
+import { bounds, decodeRange, encodeRange, endOf, fill, names, step, stepName, timeTicks } from './time.ts'
 import { decodeView, encodeView, START, withFilter, words, type View } from './view.ts'
 
 test('a link gives the same view', () => {
@@ -92,6 +92,34 @@ test('bars go on when the clocks are changed', () => {
       const bars = fill(given, from, from + 40 * ms, ms)
       assert.equal(bars.reduce((s, b) => s + b.n, 0), 4, `${zone} ${ms}`)
       assert.ok(bars.length >= 36 && bars.length <= 45 && bars.every((b, i) => !i || b.at > bars[i - 1]!.at), `${zone} ${ms} ${bars.length}`)
+    }
+  })
+})
+
+test('bars are named at round hours, and over many days by the day', () => {
+  const hour = 3_600_000
+  const at = (text: string) => Date.parse(text)
+  const named = (from: string, to: string, ms: number, every: number) => [...names(fill(new Map(), at(from), at(to), ms).map(b => b.at), ms, every).values()]
+  inZone('UTC', () => {
+    // (14 days by 6 hours with every fifth bar named gave "19 Dec, 06:00, 12:00, 18:00, 24 Dec")
+    assert.deepEqual(named('2026-12-19T05:00Z', '2026-12-26T05:00Z', 6 * hour, 5), ['19 Dec', '21 Dec', '23 Dec', '25 Dec'])
+    assert.deepEqual(named('2026-12-19T00:00Z', '2026-12-22T00:00Z', 6 * hour, 4), ['19 Dec', '20 Dec', '21 Dec'])
+    assert.deepEqual(named('2027-01-01T04:10Z', '2027-01-02T04:10Z', hour / 2, 5), ['06:00', '09:00', '12:00', '15:00', '18:00', '21:00', '2 Jan', '03:00'])
+    assert.deepEqual(named('2026-12-19T00:00Z', '2026-12-24T00:00Z', 24 * hour, 2), ['19 Dec', '21 Dec', '23 Dec'])
+    assert.deepEqual(named('2026-12-19T12:00Z', '2026-12-19T18:00Z', 3 * hour, 9), ['12:00'])
+    assert.deepEqual(named('2026-12-19T12:00:00Z', '2026-12-19T12:00:02Z', 100, 5), ['12:00:00', '12:00:00', '12:00:01', '12:00:01'])
+    assert.deepEqual([...names([], hour, 3)], [])
+  })
+  // never closer than they have room, and every midnight is there or nothing but midnights; also when the clocks change
+  for (const zone of ['UTC', 'Europe/Berlin', 'America/New_York', 'Asia/Kathmandu', 'Australia/Lord_Howe']) inZone(zone, () => {
+    for (const from of ['2026-03-06T07:00Z', '2026-03-27T07:00Z', '2026-10-23T07:00Z', '2026-10-30T07:00Z']) for (const ms of [hour / 2, hour, 3 * hour, 6 * hour, 12 * hour]) for (const every of [1, 3, 5, 8]) {
+      const times = fill(new Map(), at(from), at(from) + 60 * ms, ms).map(b => b.at)
+      const out = [...names(times, ms, every)]
+      const days = out.filter(([, name]) => name.includes(' ')).length
+      const midnights = times.filter((t, i) => i && new Date(t).getDate() !== new Date(times[i - 1]!).getDate()).length
+      const note = `${zone} ${from} ${ms / hour} ${every}: ${out.join(' ')}`
+      assert.ok(out.length > 0 && (days === out.length || days >= midnights), note)
+      assert.ok(out.every(([i], k) => !k || i - out[k - 1]![0] >= every - 2), note)
     }
   })
 })

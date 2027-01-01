@@ -108,13 +108,34 @@ export function moment(ms: number, unit = 1, now = Date.now()): string {
   return unit >= SECOND ? seconds : `${seconds}.${String(d.getMilliseconds()).padStart(3, '0')}`
 }
 
-/** For an axis: the day only where it begins. */
-export function tick(ms: number, unit: number): string {
+/** The day only where it begins. */
+function tick(ms: number, unit: number): string {
   const d = new Date(ms)
   if (unit >= 300 * DAY) return String(d.getFullYear())
   if (unit >= DAY || (d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0 && unit >= SECOND)) return `${d.getDate()} ${MONTHS[d.getMonth()]}`
   const text = `${two(d.getHours())}:${two(d.getMinutes())}`
   return unit >= MINUTE ? text : `${text}:${two(d.getSeconds())}`
+}
+
+/**
+ * What is written below bars of `unit`, by the number of the bar, with at least `every` bars from one to the next.
+ * Bars shorter than a day are named at round hours, so that midnight, where the day is written, is always among them; over many days only at midnight.
+ */
+export function names(times: number[], unit: number, every: number): Map<number, string> {
+  const out = new Map<number, string>()
+  if (unit >= DAY) {
+    times.forEach((t, i) => { if (i % every === 0) out.set(i, tick(t, unit)) })
+    return out
+  }
+  const least = every * unit
+  const apart = STEPS.find(s => s >= least && s < DAY && s % unit === 0) ?? Math.ceil(least / DAY) * DAY
+  const part = (t: number) => Math.floor((t - behind(t)) / apart)
+  times.forEach((t, i) => {
+    if (i ? part(t) !== part(times[i - 1]!) : (t - behind(t)) % apart === 0) out.set(i, tick(t, apart >= DAY ? DAY : unit))
+  })
+  // (too few bars for a round one)
+  if (!out.size && times.length) out.set(0, tick(times[0]!, unit))
+  return out
 }
 
 /** Marks for an axis of moments: whole minutes, hours or days, from before the first moment to after the last. */

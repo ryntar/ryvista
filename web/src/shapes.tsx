@@ -1,7 +1,7 @@
 import type { Cell, Part } from './api.ts'
 import { numberOf } from './api.ts'
 import { measureName, short, type Measure, type Panel } from './panels.ts'
-import { moment, tick } from './time.ts'
+import { moment, names } from './time.ts'
 
 export type Key = string | number
 export const textOf = (b: { key?: Key | bigint; key_as_string?: string }) => String(b.key_as_string ?? b.key ?? '')
@@ -48,7 +48,8 @@ const strength = (n: number, low: number, high: number) => (high > low ? (n - lo
 
 export function Heat(p: {
   name: string; rows: { name: string; onPick: () => void; cells: (number | null)[] }[]
-  columns: { name: string; title: string; onPick: () => void }[]
+  /** One without a name has nothing written below it. */
+  columns: { name: string | null; title: string; onPick: () => void }[]
   /** Every cell with its number: there is room for that only with few columns. */
   numbers: boolean; text: (n: number | null) => string
   /** They can be added: then 0 is the same as nothing there. Of an average it is a number as any other. */
@@ -57,7 +58,8 @@ export function Heat(p: {
   const all = p.rows.flatMap(r => r.cells).filter(n => n !== null)
   if (!all.length) return <p class="soft small">Nothing found</p>
   const [low, high] = [Math.min(0, ...all), Math.max(...all)]
-  const every = p.numbers ? 1 : Math.ceil(p.columns.length / 8)
+  const below = p.columns.flatMap((c, i) => (c.name === null ? [] : [{ ...c, i, name: c.name }]))
+  const first = below[0]?.i ?? p.columns.length
   return (
     <div class="heat-box">
       <table class={`heat ${p.numbers ? '' : 'thin'}`}>
@@ -70,8 +72,8 @@ export function Heat(p: {
             })}
           </tr>))}
         </tbody>
-        <tfoot><tr><th />{p.columns.map((c, i) => (i % every === 0
-          ? <th key={i} scope="col" colSpan={Math.min(every, p.columns.length - i)}><button class="quiet" title={c.title} onClick={c.onPick}>{named(c.name)}</button></th> : null))}</tr></tfoot>
+        <tfoot><tr><th />{first > 0 && <td class="none" colSpan={first} />}{below.map((c, k) => (
+          <th key={c.i} scope="col" colSpan={(below[k + 1]?.i ?? p.columns.length) - c.i}><button class="quiet" title={c.title} onClick={c.onPick}>{named(c.name)}</button></th>))}</tr></tfoot>
       </table>
       <p class="scale soft small"><span>{p.text(low)}</span><span class="ramp" /><span>{p.text(high)}</span><span>{p.name}</span></p>
     </div>
@@ -96,6 +98,10 @@ export function Rows(p: { panel: Panel; parts: Part[]; text: (n: number | null, 
   )
 }
 
-export const timeColumns = (times: number[], step: number, onPick: (t: number, i: number) => void) =>
-  times.map((t, i) => ({ name: tick(t, step), title: moment(t, step), onPick: () => onPick(t, i) }))
+export const timeColumns = (times: number[], step: number, onPick: (t: number, i: number) => void) => {
+  const every = Math.ceil(times.length / 8)
+  const name = names(times, step, every)
+  // (near the end there is no room for one)
+  return times.map((t, i) => ({ name: times.length - i < every && name.size > 1 ? null : name.get(i) ?? null, title: moment(t, step), onPick: () => onPick(t, i) }))
+}
 export const plainNumber = (n: number | null) => (n === null ? '–' : short(n))

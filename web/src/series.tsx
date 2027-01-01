@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { short, ticks } from './panels.ts'
-import { endOf, moment, tick, timeTicks } from './time.ts'
+import { endOf, moment, names, timeTicks } from './time.ts'
 
 /** `null`: there was nothing to measure at that time. The colour -1: the time that is compared with, always a line. */
 export type Series = { name: string; colour: number; values: (number | null)[] }
@@ -43,7 +43,7 @@ export function SeriesChart({ times, step, series, stacked, date, onRange }: Pro
   const y = (v: number) => 6 + (HEIGHT - 6) * (1 - (v - low) / (high - low || 1))
   const x = (i: number) => LEFT + i * slot
   const index = (e: PointerEvent) => Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.current!.getBoundingClientRect().left - LEFT) / slot)))
-  const every = Math.max(1, Math.ceil(84 / Math.max(slot, 0.01)))
+  const named = names(times, step, Math.max(1, Math.ceil(84 / Math.max(slot, 0.01))))
   const wide = Math.max(1, Math.min(24, slot - 2))
 
   return (
@@ -67,7 +67,7 @@ export function SeriesChart({ times, step, series, stacked, date, onRange }: Pro
           <path class={`line ${s.colour < 0 ? 'past-line' : `l${s.colour}`}`} d={line(s.values, i => x(i) + slot / 2, y)} />
           {s.values.map((v, i) => v !== null && (i === over || (s.values[i - 1] ?? null) === null && (s.values[i + 1] ?? null) === null) && <circle key={i} class={`dot ${s.colour < 0 ? 'past-dot' : `s${s.colour}`}`} cx={x(i) + slot / 2} cy={y(v)} r={i === over ? 4 : 2.5} />)}
         </g>)}
-        {times.map((t, i) => i % every === 0 && x(i) + 40 < width && <text key={t} x={x(i)} y={HEIGHT + 15}>{tick(t, step)}</text>)}
+        {[...named].map(([i, name]) => x(i) + 40 < width && <text key={times[i]} x={x(i)} y={HEIGHT + 15}>{name}</text>)}
       </svg>
       {over !== null && times[over] !== undefined && (
         <div class={`tip at-side ${x(over) > width / 2 ? 'left' : ''}`} style={x(over) > width / 2 ? { right: `${width - x(over) + 8}px` } : { left: `${x(over) + slot + 8}px` }}>

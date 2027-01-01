@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { endOf, moment, stepName, tick } from './time.ts'
+import { endOf, moment, names, stepName } from './time.ts'
 
 type Bar = { at: number; n: number }
 const HEIGHT = 96
@@ -35,7 +35,7 @@ export function Chart(p: { bars: Bar[]; step: number; from: number; to: number; 
     const [i, j] = a < b ? [a, b] : [b, a]
     p.onRange(Math.max(p.from, times[i]!), Math.min(p.to, endOf(times, j, step)))
   }
-  const every = Math.max(1, Math.ceil(84 / Math.max(slot, 0.01)))
+  const named = names(times, step, Math.max(1, Math.ceil(84 / Math.max(slot, 0.01))))
   const shown = over === null ? null : bars[over]
   const label = (i: number) => `${moment(times[i]!, step)} – ${moment(endOf(times, i, step), step)}`
 
@@ -64,7 +64,7 @@ export function Chart(p: { bars: Bar[]; step: number; from: number; to: number; 
             {over !== null && !drag && <rect class="over" x={over * slot} y="0" width={slot} height={HEIGHT} />}
             {drag && <rect class="drag" x={Math.min(...drag) * slot} y="0" width={(Math.abs(drag[1] - drag[0]) + 1) * slot} height={HEIGHT} />}
             {bars.map((b, i) => b.n > 0 && <path key={b.at} class="bar" d={column(x(i), HEIGHT - y(b.n), wide, y(b.n))} />)}
-            {bars.map((b, i) => i % every === 0 && i * slot + 40 < width && <text key={b.at} x={i * slot} y={HEIGHT + 14}>{tick(b.at, step)}</text>)}
+            {[...named].map(([i, name]) => i * slot + 40 < width && <text key={times[i]} x={i * slot} y={HEIGHT + 14}>{name}</text>)}
           </svg>
           <span class="most">{number.format(most)}</span>
           {shown && over !== null && (
