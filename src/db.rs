@@ -1,5 +1,5 @@
 //! The connection to a database.
-use std::{fs, sync::Arc, time::Duration};
+use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, Bytes},
@@ -11,7 +11,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::config::Database;
+use crate::{config::Database, ssh};
 
 /// The longest answer passed on to a page.
 pub const ANSWER: usize = 32 << 20;
@@ -22,13 +22,56 @@ const AT_ONCE: usize = 64;
 
 pub struct Db {
     pub name: String,
-    url: String,
-    http: reqwest::Client,
+    way: Way,
     /// The user of the config file: everyone reads as this one.
     pub fixed: Option<HeaderValue>,
     turns: Arc<Semaphore>,
     /// Things in it may be changed, and not only read.
     pub manage: bool,
+}
+
+enum Way {
+    Straight(Arc<Client>),
+    /// The client is a new one for each tunnel, which has another port each time.
+    Through(Box<(Settings, ssh::Way<Client>)>),
+}
+
+struct Client {
+    http: reqwest::Client,
+    url: String,
+}
+
+struct Settings {
+    url: reqwest::Url,
+    certs: Option<Vec<reqwest::Certificate>>,
+}
+
+impl Settings {
+    /// The address and the certificate stay those of the database, also when the connection is made to a tunnel.
+    fn client(&self, tunnel: Option<SocketAddr>) -> Result<Client, String> {
+        let mut http = reqwest::Client::builder()
+            // (a redirect or a proxy would take the password to another address)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4)
+            .tcp_nodelay(true);
+        if let Some(certs) = &self.certs {
+            http = http.tls_certs_only(certs.clone());
+        }
+        let mut url = self.url.clone();
+        if let Some(at) = tunnel {
+            match url.domain().map(String::from) {
+                Some(name) => http = http.resolve(&name, at),
+                None => url.set_ip_host(at.ip()).expect("it has a host"),
+            }
+            url.set_port(Some(at.port())).expect("it has a host");
+        }
+        let url = url.as_str().trim_end_matches('/').to_string();
+        let http = http.build().map_err(|e| why(&e))?;
+        Ok(Client { http, url })
+    }
 }
 
 #[derive(Debug)]
@@ -92,36 +135,57 @@ impl Db {
 
     fn open(d: &Database, turns: Arc<Semaphore>) -> Result<Self, String> {
         let read = |p: &std::path::Path| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-        let mut http = reqwest::Client::builder()
-            // (a redirect or a proxy would take the password to another address)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(4)
-            .tcp_nodelay(true);
+        let mut certs = None;
         if let Some(path) = &d.ca_cert {
             let pem = read(path)?;
-            let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|e| why(&e))?;
-            if certs.is_empty() {
+            let found = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|e| why(&e))?;
+            if found.is_empty() {
                 return Err(format!("{} has no certificate in it", path.display()));
             }
-            http = http.tls_certs_only(certs);
+            certs = Some(found);
         }
         let fixed = match (&d.user, &d.password_file, &d.api_key_file) {
             (Some(user), Some(path), _) => Some(basic(user, read(path)?.trim_end_matches(['\r', '\n']))?),
             (_, _, Some(path)) => Some(api_key(&read(path)?)?),
             _ => None,
         };
-        let http = http.build().map_err(|e| why(&e))?;
+        let url = reqwest::Url::parse(&d.url).map_err(|e| e.to_string())?;
+        let (host, port) = (url.host_str().map(String::from), url.port_or_known_default());
+        let settings = Settings { url, certs };
+        // (made here too: what is wrong with the settings is said at once)
+        let straight = settings.client(None)?;
+        let way = match (&d.ssh, host, port) {
+            (Some(server), Some(host), Some(port)) => {
+                let way = ssh::Way::new(server.clone(), format!("{host}:{port}"));
+                Way::Through((settings, way).into())
+            }
+            _ => Way::Straight(straight.into()),
+        };
         Ok(Self {
             name: d.name.clone(),
-            url: d.url.clone(),
-            http,
+            way,
             fixed,
             turns,
             manage: d.manage,
         })
+    }
+
+    async fn client(&self) -> Result<Arc<Client>, Error> {
+        match &self.way {
+            Way::Straight(c) => Ok(c.clone()),
+            Way::Through(t) => {
+                let (settings, way) = &**t;
+                let failed = |e| Error::new(StatusCode::BAD_GATEWAY, format!("{} cannot be reached: {e}", self.name));
+                way.open(|at| settings.client(Some(at))).await.map_err(failed)
+            }
+        }
+    }
+
+    /// Ends what runs for this database beside this program.
+    pub fn close(&self) {
+        if let Way::Through(t) = &self.way {
+            t.1.close();
+        }
     }
 
     async fn request(
@@ -132,10 +196,11 @@ impl Db {
         body: Option<Vec<u8>>,
     ) -> Result<(reqwest::Response, OwnedSemaphorePermit), Error> {
         let turn = self.turns.clone().acquire_owned().await.expect("never closed");
+        let client = self.client().await?;
         // (the header tells an administrator of the database whose searches these are)
-        let mut r = self
+        let mut r = client
             .http
-            .request(method, format!("{}{path}", self.url))
+            .request(method, format!("{}{path}", client.url))
             .header("x-opaque-id", "ryvista");
         if let Some(auth) = self.fixed.as_ref().or(auth) {
             r = r.header(header::AUTHORIZATION, auth);
@@ -143,18 +208,25 @@ impl Db {
         if let Some(body) = body {
             r = r.header(header::CONTENT_TYPE, "application/json").body(body);
         }
-        let answer = r.send().await.map_err(|e| {
-            let text = if e.is_timeout() {
-                "it took too long".into()
-            } else {
-                why(&e)
-            };
-            Error::new(
-                StatusCode::BAD_GATEWAY,
-                format!("{} does not answer: {text}", self.name),
-            )
-        })?;
-        Ok((answer, turn))
+        let e = match r.send().await {
+            Ok(answer) => return Ok((answer, turn)),
+            Err(e) => e,
+        };
+        let mut text = if e.is_timeout() {
+            "it took too long".into()
+        } else {
+            why(&e)
+        };
+        if let Way::Through(t) = &self.way
+            && !e.is_timeout()
+            && let Some(said) = t.1.said().await
+        {
+            text = said;
+        }
+        Err(Error::new(
+            StatusCode::BAD_GATEWAY,
+            format!("{} does not answer: {text}", self.name),
+        ))
     }
 
     async fn send(

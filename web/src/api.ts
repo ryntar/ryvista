@@ -10,7 +10,7 @@ import type { Filter, View } from './view.ts'
 export type Info = { state: 'ready' | 'sign_in'; signed_in?: boolean; manage?: boolean; product?: string; version?: string }
 export type Setup = { version: string; databases: string[]; rows: number; ids: number; console: boolean; links: Saved[]; alerts: boolean; follows: boolean; own: Own[] | null }
 /** A database of the list people keep in the desktop program. Elsewhere there is no such list. */
-export type Own = { name: string; url: string; ca_cert?: string; manage?: boolean }
+export type Own = { name: string; url: string; ssh?: string; ca_cert?: string; manage?: boolean }
 export type Indices = {
   indices?: { name: string; data_stream?: string }[]
   aliases?: { name: string }[]
@@ -161,7 +161,7 @@ export const api = {
   setup: () => call<Setup>('state'),
   info: (db: string) => call<Info>(at(db, 'info')),
   login: (body: { db: string; user?: string; password?: string; api_key?: string }) => call('login', body),
-  putDatabase: (d: { old?: string; name: string; url: string; ca_cert: string; manage: boolean }) => call('databases', d),
+  putDatabase: (d: Own & { old?: string }) => call('databases', d),
   removeDatabase: (name: string) => call('databases/remove', { name }),
   /** The desktop program puts a file into the folder for downloads, and says where. */
   async file(name: string, data: Blob) {

@@ -1,7 +1,7 @@
 //! What the program is told: flags and the config file.
 use std::{collections::HashSet, fs, net::SocketAddr, path::PathBuf};
 
-use crate::{alerts::Alert, follow::Follow, query::Metric, send::Target};
+use crate::{alerts::Alert, follow::Follow, query::Metric, send::Target, ssh};
 use serde::{Deserialize, Serialize};
 
 pub const USAGE: &str = "\
@@ -17,6 +17,7 @@ Options:
   --listen ADDRESS    where the page is served [127.0.0.1:5602]
   --url URL           the address people open when there is a proxy in front
   --ca-cert FILE      trust this certificate authority (PEM) for the databases given here
+  --ssh SERVER        reach the databases given here through this server, as ssh does: user@server
   --open-to-all       serve databases that need no password to everyone who reaches the address
   --manage            let people change indices, backups and users of the database, as far as their account may
   --no-console        leave out the page where people write requests themselves
@@ -223,6 +224,9 @@ pub struct Link {
 pub struct Database {
     pub name: String,
     pub url: String,
+    /// It is reached through this server, and the address is as the server sees it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<PathBuf>,
     /// Everyone who opens the page reads with this user. Without it people sign in themselves.
@@ -261,7 +265,7 @@ pub enum Args {
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = args.into_iter();
     let (mut file, mut listen, mut url, mut ca) = (File::default(), None, None, None);
-    let mut manage = false;
+    let (mut manage, mut ssh) = (false, None);
     let (mut open_to_all, mut browser, mut console, mut given) = (false, true, true, Vec::new());
     while let Some(arg) = args.next() {
         let (flag, mut inline) = match arg.split_once('=') {
@@ -285,6 +289,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--listen" => listen = Some(value()?),
             "--url" => url = Some(value()?),
             "--ca-cert" => ca = Some(PathBuf::from(value()?)),
+            "--ssh" => ssh = Some(value()?),
             "--open-to-all" => open_to_all = true,
             "--manage" => manage = true,
             "--no-console" => console = false,
@@ -315,6 +320,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         databases.push(Database {
             name,
             url: address,
+            ssh: ssh.clone(),
             ca_cert: ca.clone(),
             user,
             password_file,
@@ -432,6 +438,9 @@ pub(crate) fn check(d: &mut Database) -> Result<(), String> {
     }
     if d.user.is_some() != d.password_file.is_some() || (d.user.is_some() && d.api_key_file.is_some()) {
         return Err(format!("{name}: set user with password_file, or api_key_file alone"));
+    }
+    if let Some(s) = &mut d.ssh {
+        *s = ssh::server(s).map_err(|e| format!("{name}: {e}"))?;
     }
     d.url = url.as_str().trim_end_matches('/').to_string();
     Ok(())
@@ -568,6 +577,7 @@ mod tests {
             (&["--nonsense"], "unknown option"),
             (&["--url", "https://a/b"], "without a path"),
             (&["--listen", "here"], "no address"),
+            (&["--ssh=-oProxyCommand=x", "http://a"], "no server for ssh"),
         ] {
             let e = run(args).unwrap_err();
             assert!(e.contains(part), "{args:?}: {e}");

@@ -16,6 +16,7 @@ mod places;
 pub mod query;
 pub mod send;
 pub mod server;
+pub mod ssh;
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -112,6 +113,7 @@ pub async fn serve(
         // (searches that are still running are not waited for any longer)
         _ = async { stopping.notified().await; tokio::time::sleep(Duration::from_secs(3)).await } => Ok(()),
     };
+    kept.close();
     if let Err(e) = kept.follows.save() {
         eprintln!("ryvista: {e}");
     }

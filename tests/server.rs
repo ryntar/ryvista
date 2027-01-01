@@ -1133,3 +1133,106 @@ async fn files_of_a_server_are_its_own() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
     }
 }
+
+/// Stands in for ssh: passes connections on, or says what ssh says when it cannot.
+#[cfg(unix)]
+const SSH: &str = r#"#!/usr/bin/env python3
+import socket, sys, threading
+a = sys.argv[1:]
+open(sys.argv[0] + ".log", "a").write(" ".join(a) + chr(10))
+if a[-1] == "locked":
+    sys.exit("me@locked: Permission denied (publickey).")
+host, port, to, to_port = a[a.index("-L") + 1].split(":")
+def copy(x, y):
+    try:
+        while data := x.recv(65536):
+            y.sendall(data)
+    except OSError:
+        pass
+    y.close()
+l = socket.create_server((host, int(port)))
+while True:
+    c, _ = l.accept()
+    d = socket.create_connection((to, int(to_port)))
+    threading.Thread(target=copy, args=(c, d), daemon=True).start()
+    threading.Thread(target=copy, args=(d, c), daemon=True).start()
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_database_behind_a_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let router = Router::new().fallback(database).with_state(Database::default());
+    tokio::spawn(async move { axum::serve(upstream, router).await });
+    let folder = std::env::temp_dir().join(format!("ryvista-ssh-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let ssh = folder.join("ssh");
+    std::fs::write(&ssh, SSH).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // (a port that was free a moment ago)
+    let own = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let config = folder.join("c.toml");
+    let entry = |name: &str, server: &str| {
+        format!("[[database]]\nname = '{name}'\nurl = 'http://127.0.0.1:{port}'\nssh = '{server}'\n")
+    };
+    let text = format!(
+        "listen = '{own}'\n{}{}",
+        entry("far", "me@web:2222"),
+        entry("shut", "locked")
+    );
+    std::fs::write(&config, text).unwrap();
+    let path = format!("{}:{}", folder.display(), std::env::var("PATH").unwrap());
+    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_ryvista"))
+        .args(["--no-browser", "--config"])
+        .arg(&config)
+        .env("PATH", path)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let c = Client::builder().no_proxy().build().unwrap();
+    let info = async |db: &str| -> (StatusCode, Value) {
+        for _ in 0..100 {
+            if let Ok(r) = c.get(format!("http://{own}/api/db/{db}/info")).send().await {
+                return (r.status(), r.json().await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the program does not answer");
+    };
+    let started = || {
+        let log = std::fs::read_to_string(folder.join("ssh.log")).unwrap();
+        log.lines().map(String::from).collect::<Vec<_>>()
+    };
+    // one tunnel for everyone who comes at once
+    let (a, b, d) = tokio::join!(info("far"), info("far"), info("far"));
+    assert!([a, b, d].iter().all(|x| x.0 == StatusCode::OK));
+    let log = started();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].ends_with("-- ssh://me@web:2222") && log[0].contains("BatchMode=yes"));
+    assert!(log[0].contains(&format!(":127.0.0.1:{port} ")), "{log:?}");
+    let (status, v) = info("shut").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let why = v["error"].as_str().unwrap();
+    assert!(
+        why.contains("Permission denied (publickey)") && why.contains("terminal"),
+        "{why}"
+    );
+    // a tunnel that broke is opened again
+    let ours = |signal: &str| {
+        let what = format!("{} -N", ssh.display());
+        let out = std::process::Command::new("pkill").args([signal, "-f", &what]).status();
+        out.unwrap().success()
+    };
+    assert!(ours("-KILL"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(info("far").await.0, StatusCode::OK);
+    assert!(ours("-0"));
+    // and none is left, however the program ends
+    program.kill().unwrap();
+    program.wait().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!ours("-0"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}

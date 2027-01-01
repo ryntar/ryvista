@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use crate::{
     alerts::{self, Alerts},
     computed::Computed,
-    config::{Database, Link},
+    config::{self, Database, Link},
     console,
     db::{self, Db, Error},
     follow::{self, Follows},
@@ -316,6 +316,13 @@ impl App {
         }
     }
 
+    /// The end of the program: no process is left behind.
+    pub fn close(&self) {
+        for db in self.databases.read().unwrap().iter() {
+            db.close();
+        }
+    }
+
     pub fn db(&self, name: &str) -> Result<Arc<Db>, Error> {
         let found = self.databases.read().unwrap().iter().find(|d| d.name == name).cloned();
         found.ok_or_else(|| Error::new(StatusCode::NOT_FOUND, format!("There is no database {name:?} here")))
@@ -480,6 +487,8 @@ struct Put {
     name: String,
     url: String,
     #[serde(default)]
+    ssh: String,
+    #[serde(default)]
     ca_cert: String,
     #[serde(default)]
     manage: bool,
@@ -487,15 +496,17 @@ struct Put {
 
 async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Value>, Error> {
     let own = own(&app)?;
-    let d = Database {
+    let mut d = Database {
         name: p.name.trim().into(),
         url: p.url.trim().into(),
+        ssh: Some(p.ssh.trim()).filter(|s| !s.is_empty()).map(Into::into),
         ca_cert: Some(p.ca_cert.trim()).filter(|c| !c.is_empty()).map(Into::into),
         user: None,
         password_file: None,
         api_key_file: None,
         manage: p.manage,
     };
+    config::check(&mut d)?;
     // (says what is wrong with the certificate before anything is kept)
     Db::new(&d, app.turns.clone())?;
     own.put(p.old.as_deref(), d)?;

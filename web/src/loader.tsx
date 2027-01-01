@@ -182,7 +182,7 @@ export function LoadButton({ db, allowed, own, onKibana, onAllowed, onDone, plai
     return () => { removeEventListener('dragover', move); removeEventListener('dragleave', leave); removeEventListener('drop', drop) }
   }, [])
   const allow = async () => {
-    try { await api.putDatabase({ old: own!.name, name: own!.name, url: own!.url, ca_cert: own!.ca_cert ?? '', manage: true }); setFile(asking); setAsking(null); onAllowed() } catch (e) { setError((e as Error).message) }
+    try { await api.putDatabase({ ...own!, old: own!.name, manage: true }); setFile(asking); setAsking(null); onAllowed() } catch (e) { setError((e as Error).message) }
   }
   return (
     <>

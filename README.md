@@ -45,6 +45,7 @@ megabytes of memory, no internet and no server needed. It only reads, unless you
 * **Console** for requests of your own, as `GET logs-*/_search`. Only requests that read pass.
 * **Overview** of the indices, their size, and the health of the database.
 * **Manage** indices, data streams, how long data stays, backups, users and roles, where you switch it on.
+* **Through SSH** to a database that only its own server can reach.
 * **Share** what you see: a search or a whole dashboard is in the address of the page. Give it a name to find it again
   in your browser, or put it in the config file for everyone.
 * Light and dark, on a computer and on a phone, in the browser or in a window of its own.
@@ -207,6 +208,23 @@ account may see. Ryvista has no users of its own. It keeps a sign-in only in mem
 your database.
 
 A role that may read is enough: `read` and `view_index_metadata` on the indices.
+
+## Through a server, by SSH
+
+A database that can only be reached from its server needs no open port. In the form of the database open "It is reached through a
+server, by SSH" and write `user@server`, `user@server:2222` or a name from your `~/.ssh/config`. The address of the database is then
+as that server sees it, often `http://localhost:9200`.
+
+Ryvista starts the `ssh` of your system, with your keys, your settings and the servers you know, and keeps none of them. When the
+connection breaks, the next request opens a new one. When Ryvista ends, the tunnel ends too.
+
+* Nobody is asked for anything: the key has to be in the agent of ssh or without a passphrase, and you have to have been on the server
+  once, so that its own key is known. Otherwise Ryvista says what ssh said.
+* Like every tunnel of ssh it has a port on your computer, which other programs and users of this computer can find while it is open.
+* With an address of numbers and `https`, the certificate has to be for `127.0.0.1` too. With a name it is checked as always.
+
+In the config file it is `ssh = "user@server"` in the entry of a database, and on the command line
+`ryvista --ssh user@server http://localhost:9200`. The Docker image has no `ssh` in it.
 
 ## On a server
 

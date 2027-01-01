@@ -112,7 +112,7 @@ function FollowForm(p: { db: string; own: Own[] | null; databases: string[]; onA
     setBusy(true)
     setError('')
     try {
-      if (!allowed && mine) { await api.putDatabase({ old: mine.name, name: mine.name, url: mine.url, ca_cert: mine.ca_cert ?? '', manage: true }); p.onAllowed() }
+      if (!allowed && mine) { await api.putDatabase({ ...mine, old: mine.name, manage: true }); p.onAllowed() }
       await api.putFollow(kept({ on: true, db, path: path.trim(), index: to.trim(), from_start: start }, keep))
       p.onDone()
     } catch (e) { setError((e as Error).message); setBusy(false) }

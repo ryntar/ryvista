@@ -39,11 +39,11 @@ fn main() {
         .setup(|app| open(app))
         .build(tauri::generate_context!())
         .expect("the window opens")
-        .run(|_app, _event| {
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => app.state::<Arc<server::App>>().close(),
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = _event {
-                show(_app);
-            }
+            tauri::RunEvent::Reopen { .. } => show(app),
+            _ => {}
         });
 }
 

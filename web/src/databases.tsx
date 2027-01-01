@@ -17,8 +17,10 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
     const form = new FormData(e.currentTarget as HTMLFormElement)
     const text = (name: string) => String(form.get(name) ?? '').trim()
     const url = text('url').includes('://') ? text('url') : `http://${text('url')}`
-    const name = text('name') || url.replace(/^.*:\/\//, '').replace(/\/+$/, '')
-    void run(api.putDatabase({ ...(old && { old: old.name }), name, url, ca_cert: text('ca_cert'), manage: form.get('manage') === 'on' }), name)
+    const ssh = text('ssh')
+    // (behind most servers it is localhost:9200)
+    const name = text('name') || ssh.replace(/^(ssh:\/\/)?([^@]*@)?/, '') || url.replace(/^.*:\/\//, '').replace(/\/+$/, '')
+    void run(api.putDatabase({ ...(old && { old: old.name }), name, url, ssh, ca_cert: text('ca_cert'), manage: form.get('manage') === 'on' }), name)
   }
   return (
     <form class="sign-in" onSubmit={send}>
@@ -26,6 +28,10 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
       {!old && <p class="soft">Elasticsearch 7.10 or later, or Ryntar.</p>}
       <label>Address <input name="url" defaultValue={old?.url ?? 'http://localhost:9200'} spellcheck={false} autocapitalize="off" autocomplete="off" required autofocus /></label>
       <label>Name <input name="name" defaultValue={old?.name} placeholder="the address, when left empty" maxLength={100} autocomplete="off" /></label>
+      <details open={!!old?.ssh}><summary>It is reached through a server, by SSH</summary>
+        <label>Server <input name="ssh" defaultValue={old?.ssh} placeholder="user@server" spellcheck={false} autocapitalize="off" autocomplete="off" /></label>
+        <p class="soft small">The address above is then as that server sees it, often http://localhost:9200. Ryvista starts the ssh of this computer with your keys and settings. If you have never been on that server, open it once in a terminal.</p>
+      </details>
       <details open={!!old?.ca_cert}><summary>Its certificate is your own</summary>
         <label>File of the certificate authority (PEM) <input name="ca_cert" defaultValue={old?.ca_cert} placeholder="/path/to/ca.pem" spellcheck={false} autocomplete="off" /></label>
       </details>
@@ -63,7 +69,7 @@ function Dialog({ own, onDone, onClose }: { own: Own[]; onDone: Done; onClose: (
           <h1>Databases</h1>
           <ul>{own.map(d => (
             <li key={d.name}>
-              <button class="pick" onClick={() => onDone(d.name)}><b>{d.name}</b><span class="soft">{d.url}</span></button>
+              <button class="pick" onClick={() => onDone(d.name)}><b>{d.name}</b><span class="soft">{d.url}{d.ssh && ` through ${d.ssh.replace('ssh://', '')}`}</span></button>
               <button class="quiet" aria-label={`Change ${d.name}`} onClick={() => setForm({ old: d })}>Change</button>
             </li>))}</ul>
           <div class="row"><button class="primary" onClick={() => setForm({})}>Add a database</button><button class="link" onClick={() => dialog.current!.close()}>Close</button></div>
