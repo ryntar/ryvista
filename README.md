@@ -1,7 +1,7 @@
 # Ryvista
 
 A light view into Elasticsearch and [Ryntar](https://github.com/ryntar/ryntar): search your logs and documents, see them
-over time, put them on dashboards and maps, and be told when something is wrong, without running Kibana. One file of 4.5 MB, a few
+over time, put them on dashboards and maps, and be told when something is wrong, without running Kibana. One file of less than 5 MB, a few
 megabytes of memory, no internet and no server needed. It only reads, unless you allow it to change things.
 
 <picture>
@@ -18,21 +18,28 @@ megabytes of memory, no internet and no server needed. It only reads, unless you
 
 ## What it does
 
-* **Search** an index, a pattern, an alias or a data stream with the query language of Elasticsearch:
-  `timeout`, `level:error AND status:>=500`, `"card expired"`. Names of fields and their values are suggested as you type.
+* **Search** an index, a pattern, an alias or a data stream, in the language of Kibana, `level: error and status >= 500`, or in the
+  one of Elasticsearch, `level:error AND status:>=500`. Names of fields and their values are suggested as you type.
 * **Filter** by a click on a value. Every field shows its most frequent values, and of numbers the range, the average and how they
   are spread.
 * **Sort** by any field, and put documents beside each other to see where they differ.
 * **See** the number of documents over time. Drag over the chart to look closer.
 * **Follow** new documents as they are written.
+* **Similar messages together**: each kind of message once, with how many there are, so a thousand lines become ten. Show only one
+  kind, or hide it.
+* **Fields of your own**, worked out from the others with a formula: `took_ms / 1000`, `between(message, "user ", " ")`. Search,
+  sort and draw them like the others; nothing in the database changes.
 * **Look around** a document: what was written right before and after it, whatever you searched for.
 * **Dashboards** of numbers, lines, bars, parts of the whole, heat maps, tables, maps, top values and text: counts, averages, sums,
-  percentiles, different values, also beside the time before. Fields to choose from stand above them, and a panel can look at
+  percentiles, different values and formulas, as `count(level: error) / count() * 100`, also beside the time before. Fields to choose from stand above them, and a panel can look at
   another index. Ryvista suggests the first panels from the fields of your index.
 * **Maps** of where documents are. The outlines of the countries are in the program; there are no streets.
 * **ES|QL**: questions in the language of the database, as a table and a chart.
-* **Alerts**: a message on your computer, in Telegram, by mail or to a web address when a number passes a limit.
+* **Alerts**: a message on your computer, in Telegram, by mail or to a web address when a number passes a limit,
+  for everything together or for each service, host or other value, and then it says which one.
 * **Save** what was found as CSV or JSON, up to 100,000 documents a file.
+* **Load a file**, CSV, JSON or a log, also packed with gzip: drop it on the page and it becomes an index. This needs the switch for
+  changing things, below.
 * **Console** for requests of your own, as `GET logs-*/_search`. Only requests that read pass.
 * **Overview** of the indices, their size, and the health of the database.
 * **Manage** indices, data streams, how long data stays, backups, users and roles, where you switch it on.
@@ -80,7 +87,8 @@ view = "https://logs.example.com/#db=logs&index=logs-*&q=level%3Aerror&time=1d"
 
 Search for what should not happen, press "Alert", and choose the limit: the form shows what the number was before, and how often it
 would have rung. Ryvista asks the database itself, every 10 seconds to once a day, and tells you once when the limit is passed and once
-when it is over. After three checks that failed it tells you that nobody is watching.
+when it is over. With `by` it watches each value of a field, up to 100 of them, and tells you of each that passes the limit or comes
+back; with `less_than` also one that had documents in the last day and has none now, like a service that went silent. After three checks that failed it tells you that nobody is watching.
 
 In the desktop program you set alerts up in the window. They are checked while it is open; on a Mac it stays open when you close its
 window, until you quit it. After a start an alert waits until you have signed in, if the database has users. Alerts and the
@@ -98,7 +106,9 @@ more_than = 100                    # or less_than
 last = "5m"
 every = "1m"                       # this is the default
 send = ["team"]
+# by = "service"                  # each service for itself, and the message says which one
 # measure = "p95", field = "took_ms" (count, avg, sum, min, max, unique, p50, p99); time_field = "@timestamp"
+# measure = "count(level: error) / count() * 100"
 
 [[send]]
 name = "team"
