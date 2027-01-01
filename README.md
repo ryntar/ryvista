@@ -20,8 +20,8 @@ over time and follow new ones, without running Kibana. One file of 3.5 MB, a few
 * **Share** what you see: everything is in the address of the page.
 * Light and dark, on a computer and on a phone.
 
-It works with Elasticsearch 7.10 and later, 8 and 9, and with Ryntar. So far it has been tried with Elasticsearch 9.5.7 and
-Ryntar 1.5.2.
+It works with Elasticsearch 7.10 and later, 8 and 9, and with Ryntar. It has been tried with Elasticsearch
+7.17.29, 8.10.0 and 9.5.7, and with Ryntar 1.5.2.
 
 ## What it does not do
 
@@ -103,6 +103,20 @@ On a Mac mini (M-series, 16 GB), 2027-01-01, with 100,000 log documents:
 
 Memory is what `docker stats` shows, in a container with a limit of 64 MB; the browser is not counted. Measure it
 yourself: `scripts/seed.py` fills a test database and `scripts/load.py` is the 20 people.
+
+The same work through Kibana 9.5.7 on the same machine, with the same Elasticsearch 9.5.7: 20 people open searches without a
+pause (the fields, the chart, the newest 500 documents, the top values of a field), the two in turns, twice 12 seconds each.
+
+| | Ryvista | Kibana |
+|---|---|---|
+| Memory, nobody there | 1 MB | 1.3 GB |
+| Memory, 20 people | 5 MB | 1.4 GB |
+| Opening a search, median | 183 and 199 ms | 354 and 374 ms |
+| Image, as `docker images` shows it | 6 MB | 2.5 GB |
+
+Kibana had a limit of 2 GB and its default settings, without sign-in. It does far more than Ryvista, and this is the price of it;
+with less memory allowed it may use less. Other programs were running on the machine, so look at the ratio more than at
+the milliseconds. `scripts/compare.py` is the test.
 
 ## License
 
