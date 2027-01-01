@@ -58,16 +58,27 @@ struct Used<'a> {
     from: From,
     /// What stands for it in a document without it.
     or: Option<String>,
+    /// What stands for it may be missing too.
+    open: bool,
     /// A document without it has no value.
     needed: bool,
+}
+
+/// Whether a field has no value, or what stands for it has none.
+fn empty(at: usize, from: From) -> String {
+    match from {
+        From::Number => format!("Double.isNaN(f{at})"),
+        _ => format!("f{at} == null"),
+    }
 }
 
 struct Writer<'a> {
     of: &'a Computed,
     /// What is used of the fields, in the order they come.
     fields: Vec<Used<'a>>,
-    /// How deep in the second part of `default`: a field that is only there may be missing.
-    spare: usize,
+    /// The fields that are used in the second part of a `default`, one list for each we are in. Without them nothing stands
+    /// for the first one.
+    spare: Vec<Vec<usize>>,
     helpers: BTreeMap<&'static str, &'static str>,
 }
 
@@ -144,7 +155,7 @@ impl<'a> Writer<'a> {
         self.helpers.insert(name, code);
     }
 
-    fn field(&mut self, name: &str, or: Option<String>) -> Code {
+    fn field(&mut self, name: &str, or: Option<String>, open: bool) -> Code {
         let Some((name, from)) = self.of.from.iter().find(|(n, _)| n == name) else {
             return Err(format!("There is no field {name}. A text stands in \"quotes\""));
         };
@@ -153,18 +164,21 @@ impl<'a> Writer<'a> {
             From::Word | From::Text => Kind::Word,
             From::Date => Kind::Date,
         };
-        let needed = or.is_none() && self.spare == 0;
         let at = self.fields.iter().position(|f| f.name == name && f.or == or);
         let at = at.unwrap_or_else(|| {
             self.fields.push(Used {
                 name,
                 from: *from,
                 or,
-                needed,
+                open,
+                needed: false,
             });
             self.fields.len() - 1
         });
-        self.fields[at].needed |= needed;
+        match self.spare.last_mut() {
+            Some(used) => used.push(at),
+            None => self.fields[at].needed = true,
+        }
         Ok((format!("f{at}"), kind))
     }
 
@@ -279,18 +293,26 @@ impl<'a> Writer<'a> {
             return Err(r.stuck("a field, a number or a function"));
         };
         if quoted || !r.eat("(") {
-            return self.field(name, None);
+            return self.field(name, None, true);
         }
         if name == "default" {
             let Some(field) = r.name() else {
                 return Err("default needs a field: default(user, \"nobody\")".into());
             };
             r.need(",")?;
-            self.spare += 1;
-            let (or, kind) = self.compare(r)?;
-            self.spare -= 1;
+            self.spare.push(Vec::new());
+            let (mut or, kind) = self.compare(r)?;
+            let mut used = self.spare.pop().unwrap_or_default();
+            used.retain(|i| self.fields[*i].open);
+            used.sort_unstable();
+            used.dedup();
             r.need(")")?;
-            let (code, is) = self.field(field, Some(or))?;
+            if !used.is_empty() {
+                let without: Vec<_> = used.iter().map(|i| empty(*i, self.fields[*i].from)).collect();
+                let none = if kind == Kind::Number { "Double.NaN" } else { "null" };
+                or = format!("({} ? {none} : {or})", without.join(" || "));
+            }
+            let (code, is) = self.field(field, Some(or), !used.is_empty())?;
             if is != kind || is == Kind::Date {
                 return Err(format!(
                     "{field} is {}, and what stands for it has to be one too",
@@ -321,10 +343,7 @@ impl<'a> Writer<'a> {
         let number = |code: String| Ok((code, Number));
         let word = |code: String| Ok((code, Word));
         let zone = text(if self.of.zone.is_empty() { "UTC" } else { &self.of.zone })?;
-        let date = |what: &str| {
-            let x = &args[0].0;
-            format!("({x} == null ? Double.NaN : (double) {x}.withZoneSameInstant(ZoneId.of({zone})).{what})")
-        };
+        let date = |what: &str| format!("((double) {}.withZoneSameInstant(ZoneId.of({zone})).{what})", args[0].0);
         match (name, &kinds[..]) {
             ("round", [Number]) => {
                 self.helper("round");
@@ -413,9 +432,9 @@ impl<'a> Writer<'a> {
             ("hour", [Date]) => number(date("getHour()")),
             ("minute", [Date]) => number(date("getMinute()")),
             ("seconds", [Date, Date]) => number(format!(
-                "({0} == null || {1} == null ? Double.NaN : (double) ({1}.toInstant().toEpochMilli() - {0}.toInstant().toEpochMilli()) / 1000.0)",
-                a(0),
-                a(1)
+                "((double) ({}.toInstant().toEpochMilli() - {}.toInstant().toEpochMilli()) / 1000.0)",
+                a(1),
+                a(0)
             )),
             _ if FUNCTIONS.split(", ").any(|f| f == name) => {
                 let got: Vec<_> = kinds.iter().map(|k| k.called()).collect();
@@ -463,7 +482,7 @@ impl Computed {
         let mut w = Writer {
             of: self,
             fields: Vec::new(),
-            spare: 0,
+            spare: Vec::new(),
             helpers: BTreeMap::new(),
         };
         let mut r = Read::new(&self.formula)?;
@@ -526,7 +545,11 @@ fn read(i: usize, f: &Used) -> Result<String, String> {
         (None, From::Number) => "Double.NaN".into(),
         _ => "null".into(),
     };
-    let without = if f.needed { " else return;" } else { "" };
+    let without = match or {
+        _ if !f.needed || !f.open => String::new(),
+        None => " else return;".into(),
+        Some(_) => format!(" if ({}) return;", empty(i, from)),
+    };
     Ok(format!(
         "{before}{kind} f{i} = {start}; if ({there}) {{ {take} }}{without} "
     ))
@@ -593,7 +616,12 @@ mod tests {
         assert!(of("default(ms, 0) + 1").unwrap().1.contains("double f0 = 0.0;"));
         assert!(!of("default(ms, 0) + 1").unwrap().1.contains("else return"));
         // what stands for a field may be missing too, and only there
-        assert!(!of("default(host, a.b)").unwrap().1.contains("else return"));
+        let (_, s) = of("default(host, a.b)").unwrap();
+        assert!(
+            s.contains("(f0 == null ? null : f0)") && s.contains(" if (f1 == null) return;"),
+            "{s}"
+        );
+        assert!(!s.contains("else return"), "{s}");
         let (_, s) = of("join(default(host, a.b), a.b)").unwrap();
         assert_eq!(s.matches("else return").count(), 1, "{s}");
     }
