@@ -35,32 +35,35 @@ fn random() -> String {
 
 pub fn app(c: &config::Config) -> Result<App, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let turns = db::turns();
     let databases: Vec<_> = (c.databases.iter())
-        .map(|d| Db::new(d, turns.clone()).map(Arc::new))
+        .map(|d| Db::new(d).map(Arc::new))
         .collect::<Result<_, _>>()?;
-    let local = c.listen.ip().is_loopback();
     let public = c.url.as_deref().and_then(|u| reqwest::Url::parse(u).ok());
+    let host = public.as_ref().and_then(|u| u.host_str());
+    // (an address of its own means that other people open it, through a proxy on this computer)
+    let here = c.listen.ip().is_loopback();
+    let local = here && host.is_none_or(|h| LOCAL.contains(&h));
     if !local && !c.open_to_all {
         // (a user of the config file, like a database without users, lets everyone in)
         if let Some(d) = databases.iter().find(|d| d.fixed.is_some()) {
             return Err(format!(
                 "{}: everyone who reaches {} could read it as the user of the config file. \
                  If that is what you want, add --open-to-all",
-                d.name, c.listen
+                d.name,
+                c.url.clone().unwrap_or(c.listen.to_string())
             ));
         }
     }
-    let hosts = local.then(|| {
+    let hosts = (here || c.open_to_all).then(|| {
         let mut hosts: Vec<String> = LOCAL.map(String::from).into();
-        hosts.extend(public.as_ref().and_then(|u| u.host_str()).map(String::from));
+        hosts.extend(host.map(String::from));
         hosts
     });
-    let secure = public.is_some_and(|u| u.scheme() == "https");
+    let secure = public.as_ref().is_some_and(|u| u.scheme() == "https");
     Ok(App {
         databases: databases.into(),
-        turns,
         own: None,
+        local,
         hosts,
         secure,
         open: local || c.open_to_all,
@@ -79,8 +82,8 @@ pub fn desktop(own: Own, alerts: Alerts, follows: Follows) -> App {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let app = App {
         databases: Default::default(),
-        turns: db::turns(),
         own: Some(own),
+        local: true,
         hosts: Some(LOCAL.map(String::from).into()),
         secure: false,
         open: true,

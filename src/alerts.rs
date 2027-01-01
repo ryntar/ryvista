@@ -70,18 +70,18 @@ pub struct Alert {
 }
 
 impl Alert {
-    fn chart(&self, now: i64) -> Chart {
+    fn chart(&self, now: i64) -> Result<Chart, String> {
         let time = (self.time_field.as_str(), self.nanos, now - self.last_ms, now);
-        Chart::number(
+        Ok(Chart::number(
             Scope::of(
                 &self.index,
                 &self.query,
                 self.filters.clone(),
                 self.computed.clone(),
                 time,
-            ),
+            )?,
             self.metric.clone(),
-        )
+        ))
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -107,7 +107,7 @@ impl Alert {
 
     /// The path and the body of what is asked.
     fn request(&self) -> Result<(String, Value), String> {
-        let chart = self.chart(now());
+        let chart = self.chart(now())?;
         let body = match &self.by {
             Some(by) => query::groups(&chart.scope, &self.metric, by, self.above)?,
             None => chart.scope.dressed(chart.body()?)?,
@@ -519,7 +519,7 @@ async fn value(app: &App, a: &Alert) -> Result<Found, String> {
         StatusCode::UNAUTHORIZED => format!("{} needs a user in the config file", a.db),
         _ => e.message,
     };
-    let db = app.db(&a.db).map_err(text)?;
+    let db = app.at_work(&a.db).map_err(text)?;
     // (elsewhere there are many people, and none of them has lent a login for this)
     let auth = app.own.as_ref().and_then(|_| app.sessions.any(&a.db));
     let (path, body) = a.request()?;

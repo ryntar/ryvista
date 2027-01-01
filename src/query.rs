@@ -1,6 +1,6 @@
 //! Turns what the page asks for into requests to the database. Only these bodies and paths are ever sent: there is no way
 //! to pass a request of one's own through.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -19,10 +19,18 @@ const BARS: i64 = 1_000;
 /// How long the database may work on one search.
 pub const TIMEOUT: &str = "20s";
 pub const KEEP: &str = "2m";
+/// The longest text someone writes to ask for documents, and the most stars in it.
+const TEXT: usize = 10_000;
+const STARS: usize = 100;
+/// Conditions beside it, and values in them.
+const FILTERS: usize = 1_000;
+/// The longest value of one: no index keeps a longer one.
+const VALUE: usize = 32_766;
 
-/// What is being looked at: the same for the table, the chart and the values of a field.
+/// What is being looked at: the same for the table, the chart and the values of a field. There is none that asks for more than
+/// a database can answer: each is checked when it is made.
 #[derive(Debug, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Scope {
     pub index: String,
     #[serde(default)]
@@ -32,6 +40,13 @@ pub struct Scope {
     time: Option<Time>,
     #[serde(default)]
     computed: Vec<Computed>,
+}
+
+impl<'de> Deserialize<'de> for Scope {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // (the one that is derived)
+        Self::deserialize(d)?.checked().map_err(serde::de::Error::custom)
+    }
 }
 
 /// From `from` up to, but without, `to`, in milliseconds since 1970.
@@ -257,7 +272,7 @@ impl Scope {
         filters: Vec<Filter>,
         computed: Vec<Computed>,
         (field, nanos, from, to): (&str, bool, i64, i64),
-    ) -> Self {
+    ) -> Result<Self, String> {
         let time = Some(Time {
             field: field.into(),
             from,
@@ -271,6 +286,42 @@ impl Scope {
             time,
             computed,
         }
+        .checked()
+    }
+
+    fn checked(mut self) -> Result<Self, String> {
+        let (text, stars) = kql::starred(&self.query, true);
+        if text.len() > TEXT || stars > STARS {
+            return Err(format!(
+                "This question is too long: it can have {TEXT} letters and {STARS} stars"
+            ));
+        }
+        self.query = text;
+        let mut count = 0;
+        for f in &self.filters {
+            let values: Vec<&Value> = match f {
+                Filter::Is { value, .. } | Filter::IsNot { value, .. } => vec![value],
+                Filter::OneOf { values, .. } => values.iter().collect(),
+                Filter::Between { from, to, .. } => from.iter().chain(to).collect(),
+                Filter::Like { pattern, .. } | Filter::Unlike { pattern, .. } => {
+                    if pattern.len() > TEXT {
+                        return Err("This message is too long to be looked for".into());
+                    }
+                    vec![]
+                }
+                Filter::Within { .. } | Filter::Exists { .. } | Filter::Missing { .. } => vec![],
+            };
+            count += values.len().max(1);
+            for v in values {
+                if v.is_object() || v.is_array() || v.as_str().is_some_and(|t| t.len() > VALUE) {
+                    return Err("A filter is for one value of a field, and this is none".into());
+                }
+            }
+        }
+        if count > FILTERS {
+            return Err(format!("These are too many filters: there can be {FILTERS}"));
+        }
+        Ok(self)
     }
 
     fn query(&self) -> Value {
@@ -326,6 +377,8 @@ impl Scope {
 
 /// What someone has written, in either of the two languages.
 pub fn asked(text: &str, made: &[Computed]) -> Value {
+    let text = kql::starred(text, true).0;
+    let text = text.as_str();
     kql::read(text, made).unwrap_or_else(|| {
         json!({"query_string": {
             "query": text, "default_operator": "AND", "lenient": true, "analyze_wildcard": true
@@ -355,7 +408,8 @@ fn like(field: &str, pattern: &str, words: bool) -> Value {
     if !words {
         // (only the first line is in the pattern, and its words with one space between them)
         let text = pattern.replace('\\', "\\\\").replace('?', "\\?").replace(' ', " *");
-        return json!({"wildcard": one(field, json!({"value": format!("*{text}*")}))});
+        let text = kql::starred(&format!("*{text}*"), false).0;
+        return json!({"wildcard": one(field, json!({"value": text}))});
     }
     // what stays the same: the words beside each other. One that changes in a part is left out
     let all: Vec<&str> = pattern.split(' ').collect();
@@ -427,9 +481,8 @@ impl Search {
         let sort = match &self.sort {
             Some(by) => {
                 let mut value = json!({"order": order, "missing": "_last", "unmapped_type": by.kind});
-                if by.kind == "date" {
-                    value["format"] = DATE.into();
-                }
+                // (a date comes back as a number: where a document has none, its text would be nothing, and the next page
+                // could not begin there)
                 if by.nanos {
                     value["numeric_type"] = "date_nanos".into();
                 }
@@ -528,6 +581,9 @@ impl Esql {
     pub fn body(&self) -> Result<Value, String> {
         if self.query.trim().is_empty() {
             return Err("Write a question first, for example: FROM logs-* | LIMIT 10".into());
+        }
+        if self.query.len() > TEXT {
+            return Err(format!("This question is too long: it can have {TEXT} letters"));
         }
         let mut body = json!({"query": self.query});
         if let Some(t) = &self.time {
@@ -972,6 +1028,19 @@ impl Docs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing that is null may be among the values a page ends with: the next one begins there.
+    #[test]
+    fn sorted_by_a_date() {
+        let by =
+            json!({"scope": {"index": "a", "time": {"field": "t", "from": 0}}, "sort": {"field": "d", "type": "date"}});
+        let sort = &serde_json::from_value::<Search>(by).unwrap().body("x")["sort"];
+        assert!(
+            sort[0]["d"]["missing"] == "_last" && sort[0]["d"]["format"].is_null(),
+            "{sort}"
+        );
+        assert_eq!(sort[1]["t"]["format"], DATE);
+    }
 
     #[test]
     fn panels() {

@@ -315,6 +315,210 @@ async fn other_pages_in_the_browser_are_refused() {
     assert_eq!(r.status(), 200);
 }
 
+/// A proxy on the same computer brings people of other computers, whether Ryvista was told about it or not.
+#[tokio::test]
+async fn behind_a_proxy_nobody_is_at_this_computer() {
+    let db = Database::default();
+    let (url, c) = start(&db, &["--manage", "--url", "https://logs.example.com"])
+        .await
+        .unwrap();
+    let delete = json!({"do": "delete_index", "index": "a"});
+    let post = async |url: &str, path: &str, name: &str, value: &str, body: &Value| {
+        let r = c.post(format!("{url}/api/db/db/{path}")).header("x-ryvista", "1");
+        r.header(name, value).json(body).send().await.unwrap().status()
+    };
+    for host in ["logs.example.com", "localhost"] {
+        assert_eq!(post(&url, "manage", "host", host, &delete).await, 401, "{host}");
+        assert_eq!(post(&url, "fields", "host", host, &json!({"index": "a"})).await, 401);
+    }
+    let r = c.get(format!("{url}/api/db/db/info")).send().await.unwrap();
+    assert!(r.status() == 403 && r.text().await.unwrap().contains("--open-to-all"));
+    // everyone may read, and nobody changes anything
+    let args = ["--manage", "--open-to-all", "--url", "https://logs.example.com"];
+    let (open, _) = start(&db, &args).await.unwrap();
+    assert_eq!(post(&open, "fields", "x-a", "b", &json!({"index": "a"})).await, 200);
+    assert_eq!(post(&open, "manage", "x-a", "b", &delete).await, 403);
+    // (another site whose name leads here, and the names that no site can have)
+    for (host, status) in [
+        ("evil.example", 403),
+        ("ryvista:5602", 200),
+        ("10.0.0.7:5602", 200),
+        ("[fe80::1]", 200),
+    ] {
+        assert_eq!(
+            post(&open, "fields", "host", host, &json!({"index": "a"})).await,
+            status,
+            "{host}"
+        );
+    }
+    // without --url
+    let (url, _) = start(&db, &["--manage"]).await.unwrap();
+    let port = url.rsplit_once(':').unwrap().1;
+    for (name, value) in [
+        ("x-forwarded-for", "1.2.3.4"),
+        ("forwarded", "for=1.2.3.4"),
+        ("via", "1.1 proxy"),
+        ("x-real-ip", "1.2.3.4"),
+        ("origin", "https://logs.example.com"),
+        ("origin", "null"),
+    ] {
+        assert_eq!(post(&url, "manage", name, value, &delete).await, 403, "{name}");
+    }
+    let old = tokio::task::spawn_blocking({
+        let (port, body) = (port.to_string(), delete.to_string());
+        move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            let head =
+                "POST /api/db/db/manage HTTP/1.0\r\nhost: localhost\r\nx-ryvista: 1\r\ncontent-type: application/json";
+            write!(s, "{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).unwrap();
+            answer
+        }
+    });
+    assert!(old.await.unwrap().contains(" 403 "));
+    assert!(!db.asked.lock().unwrap().iter().any(|(p, _)| p == "DELETE /a"));
+    for origin in [
+        format!("http://127.0.0.1:{port}"),
+        "http://localhost:5602".into(),
+        "http://[::1]:1".into(),
+    ] {
+        assert_eq!(
+            post(&url, "fields", "origin", &origin, &json!({"index": "a"})).await,
+            200,
+            "{origin}"
+        );
+    }
+    assert_eq!(post(&url, "manage", "x-a", "b", &delete).await, 200);
+}
+
+/// Every address that takes something is found in the source, so that a new one is tried too.
+#[tokio::test]
+async fn nothing_is_read_from_those_who_may_not_ask() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let source = include_str!("../src/server.rs");
+    let posts: Vec<String> = source
+        .split(".route(\"")
+        .skip(1)
+        .filter(|r| r.split(".route").next().unwrap().contains("post("))
+        .map(|r| {
+            r.split('"')
+                .next()
+                .unwrap()
+                .replace("{db}", "db")
+                .replace("{name}", "x")
+        })
+        .collect();
+    assert!(posts.len() > 28, "{posts:?}");
+    let db = Database {
+        users: true,
+        ..Default::default()
+    };
+    let (url, c) = start(&db, &["--manage", "--url", "https://logs.example.com"])
+        .await
+        .unwrap();
+    let address = url.strip_prefix("http://").unwrap();
+    let with = json!({"db": "db", "user": "reader", "password": "secret", "more": "x".repeat(20_000)});
+    for path in posts {
+        if matches!(path.as_str(), "/login" | "/logout") {
+            let (status, _) = ask(&c, &format!("{url}/api{path}"), "", with.clone()).await;
+            assert_eq!(status, 413, "{path}");
+            continue;
+        }
+        // the answer comes before anything of the body was sent
+        let mut s = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head =
+            format!("POST /api{path} HTTP/1.1\r\nhost: localhost\r\nx-ryvista: 1\r\ncontent-type: application/json");
+        s.write_all(format!("{head}\r\ncontent-length: 400000\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut start = [0; 12];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut start))
+            .await
+            .unwrap_or_else(|_| panic!("{path} waits for the body"))
+            .unwrap();
+        let status = String::from_utf8_lossy(&start).to_string();
+        // (the database is the one that says who may read here: nobody has signed in, and it is asked nothing)
+        assert!(status.ends_with("401") || status.ends_with("404"), "{path}: {status}");
+    }
+    assert!(db.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn what_is_too_much_does_not_reach_the_database() {
+    let db = Database::default();
+    let (url, c) = start(&db, &["--manage"]).await.unwrap();
+    let filter = json!({"op": "is", "field": "a", "value": 1});
+    let scope = |more: Value| {
+        let mut all = json!({"index": "a"});
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("values", json!({"scope": all, "field": "a"}))
+    };
+    for (path, body) in [
+        scope(json!({"query": "a ".repeat(6_000)})),
+        scope(json!({"query": "a* ".repeat(101)})),
+        scope(json!({"filters": vec![filter.clone(); 1_001]})),
+        scope(json!({"filters": [{"op": "one_of", "field": "a", "values": vec![1; 1_001]}]})),
+        scope(json!({"filters": [{"op": "is", "field": "a", "value": {"a": 1}}]})),
+        scope(json!({"filters": [{"op": "like", "field": "a", "pattern": "x".repeat(10_001), "words": false}]})),
+        (
+            "esql",
+            json!({"query": format!("FROM a | EVAL b = {}1", "1 + ".repeat(3_000))}),
+        ),
+        (
+            "console",
+            json!({"method": "POST", "path": "a/_search", "body": vec![json!({}); 20_001]}),
+        ),
+    ] {
+        let (status, answer) = ask(&c, &format!("{url}/api/db/db/{path}"), "", body).await;
+        let text = answer["error"].as_str().unwrap_or_default();
+        assert!(
+            status.is_client_error() && !text.is_empty() && !text.contains("column"),
+            "{status} {text}"
+        );
+    }
+    assert!(db.asked.lock().unwrap().is_empty());
+    // any number of stars beside each other is one
+    let (path, body) = scope(json!({"query": format!("a and {}", "*".repeat(20_000)), "filters": vec![filter; 1_000]}));
+    assert_eq!(ask(&c, &format!("{url}/api/db/db/{path}"), "", body).await.0, 200);
+    let asked = db.asked.lock().unwrap()[0].1.clone();
+    assert!(asked.contains("\"*\"") && !asked.contains("**"));
+}
+
+/// A database that does not answer stops neither another one nor the alerts, and one account not the others.
+#[tokio::test]
+async fn nobody_takes_all_the_turns() {
+    let (given_up, _told) = mpsc::unbounded_channel();
+    let db = Database {
+        given_up: Some(given_up),
+        ..Default::default()
+    };
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = format!("other=http://{}", l.local_addr().unwrap());
+    let router = Router::new().fallback(database).with_state(Database::default());
+    tokio::spawn(async move { axum::serve(l, router).await });
+    let (url, c) = start(&db, &[&other]).await.unwrap();
+    let slow = || {
+        let r = c.post(format!("{url}/api/db/db/values")).header("x-ryvista", "1");
+        tokio::spawn(r.json(&json!({"scope": {"index": "slow"}, "field": "a"})).send())
+    };
+    let all: Vec<_> = (0..80).map(|_| slow()).collect();
+    let asked = || db.asked.lock().unwrap().iter().filter(|a| a.0.contains("slow")).count();
+    for _ in 0..200 {
+        if asked() == 64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(asked(), 64);
+    let address = format!("{url}/api/db/other/fields");
+    let fields = ask(&c, &address, "", json!({"index": "a"}));
+    let (status, _) = tokio::time::timeout(Duration::from_secs(5), fields).await.unwrap();
+    assert_eq!(status, 200);
+    all.iter().for_each(|t| t.abort());
+}
+
 #[tokio::test]
 async fn signing_in_and_out() {
     let db = Database {
@@ -1081,6 +1285,34 @@ async fn log_files_are_followed() {
     let post = async |path: &str, body: &Value| ask(&c, &format!("{url}/{path}"), &cookie, body.clone()).await;
     assert_eq!(post("follow/again", &named).await.0, StatusCode::OK);
     until(4).await;
+    // nothing is deleted because a number was changed: someone has to say so
+    let deleted = || {
+        db.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.0.contains("_delete_by_query"))
+    };
+    let keep = |days: Option<u32>, sure: bool| {
+        let mut f = follow.clone();
+        f["keep_days"] = json!(days);
+        f["delete_older"] = json!(sure);
+        f
+    };
+    let (status_, said) = post("follow", &keep(Some(30), false)).await;
+    assert!(
+        status_ == 400 && said["error"].as_str().unwrap().contains("kept longer"),
+        "{said}"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!deleted());
+    assert_eq!(post("follow", &keep(Some(30), true)).await.0, StatusCode::OK);
+    until(4).await;
+    assert!(deleted());
+    assert_eq!(post("follow", &keep(Some(7), false)).await.0, StatusCode::BAD_REQUEST);
+    for days in [Some(30), Some(90), None] {
+        assert_eq!(post("follow", &keep(days, false)).await.0, StatusCode::OK, "{days:?}");
+    }
     assert_eq!(post("follow/remove", &named).await.0, StatusCode::OK);
     add("{\"n\": 4}\n");
     tokio::time::sleep(Duration::from_millis(1500)).await;

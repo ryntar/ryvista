@@ -1,5 +1,11 @@
 //! The connection to a database.
-use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use axum::{
     body::{Body, Bytes},
@@ -7,9 +13,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use futures_util::{Stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::timeout,
+};
 
 use crate::{config::Database, ssh};
 
@@ -17,15 +26,26 @@ use crate::{config::Database, ssh};
 pub const ANSWER: usize = 32 << 20;
 /// The longest answer read here: errors, the version, the name of a point in time.
 const SMALL: usize = 256 << 10;
-/// Requests to all databases at the same time; more wait for their turn.
+/// Requests of people to one database at the same time; more wait for their turn.
 const AT_ONCE: usize = 64;
+/// And of one account: nobody takes all the places.
+const OF_ONE: usize = 16;
+/// Requests of this program itself, for alerts and log files. They never wait for people.
+const AT_WORK: usize = 8;
+/// So long one waits for a turn: longer than a search may take.
+const WAIT: Duration = Duration::from_secs(30);
+/// A page that takes nothing of an answer for so long does not get the rest.
+const STALLED: Duration = Duration::from_secs(20);
 
+#[derive(Clone)]
 pub struct Db {
     pub name: String,
-    way: Way,
+    way: Arc<Way>,
     /// The user of the config file: everyone reads as this one.
     pub fixed: Option<HeaderValue>,
-    turns: Arc<Semaphore>,
+    turns: Arc<Turns>,
+    /// Asked by this program itself, and not by people.
+    working: bool,
     /// Things in it may be changed, and not only read.
     pub manage: bool,
 }
@@ -71,6 +91,54 @@ impl Settings {
         let url = url.as_str().trim_end_matches('/').to_string();
         let http = http.build().map_err(|e| why(&e))?;
         Ok(Client { http, url })
+    }
+}
+
+struct Turns {
+    people: Arc<Semaphore>,
+    work: Arc<Semaphore>,
+    /// Of each account that is asking something now.
+    each: Mutex<HashMap<HeaderValue, Weak<Semaphore>>>,
+}
+
+/// A place among the requests of a database, until the answer is passed on.
+type Turn = (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit);
+
+impl Turns {
+    fn new() -> Self {
+        Self {
+            people: Arc::new(Semaphore::new(AT_ONCE)),
+            work: Arc::new(Semaphore::new(AT_WORK)),
+            each: Mutex::default(),
+        }
+    }
+
+    /// The places of one account.
+    fn of(&self, auth: &HeaderValue) -> Arc<Semaphore> {
+        let mut each = self.each.lock().unwrap();
+        if let Some(one) = each.get(auth).and_then(Weak::upgrade) {
+            return one;
+        }
+        each.retain(|_, one| one.strong_count() > 0);
+        let one = Arc::new(Semaphore::new(OF_ONE));
+        each.insert(auth.clone(), Arc::downgrade(&one));
+        one
+    }
+
+    /// None when it took too long.
+    async fn next(&self, auth: Option<&HeaderValue>, working: bool) -> Option<Turn> {
+        let take = async |s: Arc<Semaphore>| s.acquire_owned().await.expect("never closed");
+        let both = async {
+            if working {
+                return (None, take(self.work.clone()).await);
+            }
+            let mine = match auth {
+                Some(auth) => Some(take(self.of(auth)).await),
+                None => None,
+            };
+            (mine, take(self.people.clone()).await)
+        };
+        timeout(WAIT, both).await.ok()
     }
 }
 
@@ -124,16 +192,12 @@ fn secret(text: String) -> Result<HeaderValue, String> {
     Ok(v)
 }
 
-pub fn turns() -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(AT_ONCE))
-}
-
 impl Db {
-    pub fn new(d: &Database, turns: Arc<Semaphore>) -> Result<Self, String> {
-        Self::open(d, turns).map_err(|e| format!("{}: {e}", d.name))
+    pub fn new(d: &Database) -> Result<Self, String> {
+        Self::open(d).map_err(|e| format!("{}: {e}", d.name))
     }
 
-    fn open(d: &Database, turns: Arc<Semaphore>) -> Result<Self, String> {
+    fn open(d: &Database) -> Result<Self, String> {
         let read = |p: &std::path::Path| fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
         let mut certs = None;
         if let Some(path) = &d.ca_cert {
@@ -163,15 +227,24 @@ impl Db {
         };
         Ok(Self {
             name: d.name.clone(),
-            way,
+            way: way.into(),
             fixed,
-            turns,
+            turns: Turns::new().into(),
+            working: false,
             manage: d.manage,
         })
     }
 
+    /// The same database, asked by this program itself.
+    pub fn at_work(&self) -> Self {
+        Self {
+            working: true,
+            ..self.clone()
+        }
+    }
+
     async fn client(&self) -> Result<Arc<Client>, Error> {
-        match &self.way {
+        match &*self.way {
             Way::Straight(c) => Ok(c.clone()),
             Way::Through(t) => {
                 let (settings, way) = &**t;
@@ -183,7 +256,7 @@ impl Db {
 
     /// Ends what runs for this database beside this program.
     pub fn close(&self) {
-        if let Way::Through(t) = &self.way {
+        if let Way::Through(t) = &*self.way {
             t.1.close();
         }
     }
@@ -194,8 +267,11 @@ impl Db {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<(reqwest::Response, OwnedSemaphorePermit), Error> {
-        let turn = self.turns.clone().acquire_owned().await.expect("never closed");
+    ) -> Result<(reqwest::Response, Turn), Error> {
+        let Some(turn) = self.turns.next(auth, self.working).await else {
+            let text = format!("{} has too much to do right now. Try it again in a moment", self.name);
+            return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, text));
+        };
         let client = self.client().await?;
         // (the header tells an administrator of the database whose searches these are)
         let mut r = client
@@ -217,7 +293,7 @@ impl Db {
         } else {
             why(&e)
         };
-        if let Way::Through(t) = &self.way
+        if let Way::Through(t) = &*self.way
             && !e.is_timeout()
             && let Some(said) = t.1.said().await
         {
@@ -235,7 +311,7 @@ impl Db {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<(reqwest::Response, OwnedSemaphorePermit), Error> {
+    ) -> Result<(reqwest::Response, Turn), Error> {
         let (answer, turn) = self.request(auth, method, path, body).await?;
         let status = answer.status();
         if status.is_success() {
@@ -308,8 +384,7 @@ impl Db {
         body: Option<Value>,
     ) -> Result<Response, Error> {
         let (answer, turn) = self.send(auth, method, path, body.map(text)).await?;
-        let body = Body::from_stream(bounded(answer.bytes_stream(), turn));
-        Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+        Ok(([(header::CONTENT_TYPE, "application/json")], passed(answer, turn)).into_response())
     }
 
     /// Like `pass`, and errors of the database are passed on too. The status of its answer is in `x-status`.
@@ -332,7 +407,7 @@ impl Db {
             ),
             (HeaderName::from_static("x-status"), status.as_u16().into()),
         ];
-        Ok((head, Body::from_stream(bounded(answer.bytes_stream(), turn))).into_response())
+        Ok((head, passed(answer, turn)).into_response())
     }
 }
 
@@ -340,19 +415,44 @@ fn text(body: Value) -> Vec<u8> {
     body.to_string().into_bytes()
 }
 
-fn bounded<E: std::error::Error + Send + Sync + 'static>(
-    stream: impl Stream<Item = Result<Bytes, E>> + Send,
-    turn: OwnedSemaphorePermit,
-) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    let mut left = ANSWER;
-    stream.map(move |piece| {
-        let _ = &turn;
-        let piece = piece.map_err(std::io::Error::other)?;
-        left = left
-            .checked_sub(piece.len())
-            .ok_or_else(|| std::io::Error::other("the answer is too long"))?;
-        Ok(piece)
-    })
+/// The answer piece by piece. A task of its own takes it from the database, so that a page which stops reading cannot keep
+/// the place of others for ever.
+fn passed(answer: reqwest::Response, turn: Turn) -> Body {
+    let (to, from) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let _turn = turn;
+        let mut left = ANSWER;
+        let mut pieces = answer.bytes_stream();
+        // (the next piece is asked for when the one before was taken: nothing piles up here)
+        while let Ok(Ok(place)) = timeout(STALLED, to.reserve()).await {
+            let piece = tokio::select! {
+                // (the page is gone: the connection to the database is closed, and it stops the search)
+                () = to.closed() => return,
+                piece = pieces.next() => piece,
+            };
+            let piece = piece.map(|p| {
+                let p = p.map_err(std::io::Error::other)?;
+                let rest = left.checked_sub(p.len());
+                left = rest.ok_or_else(|| std::io::Error::other("the answer is too long"))?;
+                Ok(p)
+            });
+            let last = !matches!(piece, Some(Ok(_)));
+            place.send(piece);
+            if last {
+                return;
+            }
+        }
+    });
+    // (None says that it was everything. Without it the answer was given up, and must not look like a whole one)
+    let given_up = || Some(Err(std::io::Error::other("the page took too long to read this")));
+    Body::from_stream(stream::unfold(Some(from), move |from| async move {
+        let mut from = from?;
+        match from.recv().await.unwrap_or_else(given_up) {
+            None => None,
+            Some(Ok(piece)) => Some((Ok::<Bytes, _>(piece), Some(from))),
+            Some(Err(e)) => Some((Err(e), None)),
+        }
+    }))
 }
 
 async fn small(answer: reqwest::Response) -> Result<Vec<u8>, Error> {
@@ -436,5 +536,53 @@ mod tests {
         assert_eq!(api_key("id:key\n").unwrap(), "ApiKey aWQ6a2V5");
         assert_eq!(api_key("aWQ6a2V5").unwrap(), "ApiKey aWQ6a2V5");
         assert!(api_key("a\nb").is_err());
+    }
+
+    #[tokio::test]
+    async fn turns_of_one_account() {
+        let t = Turns::new();
+        let (ann, ben) = (HeaderValue::from_static("ann"), HeaderValue::from_static("ben"));
+        let mut all = Vec::new();
+        for _ in 0..OF_ONE {
+            all.push(t.next(Some(&ann), false).await.unwrap());
+        }
+        let soon = Duration::from_millis(50);
+        assert!(timeout(soon, t.next(Some(&ann), false)).await.is_err());
+        assert!(timeout(soon, t.next(Some(&ben), false)).await.is_ok());
+        for _ in 0..AT_ONCE - OF_ONE {
+            all.push(t.next(None, false).await.unwrap());
+        }
+        assert!(timeout(soon, t.next(Some(&ben), false)).await.is_err());
+        // (alerts and log files go on, also with the login of someone)
+        assert!(timeout(soon, t.next(Some(&ann), true)).await.is_ok());
+        drop(all);
+        assert!(timeout(soon, t.next(Some(&ann), false)).await.is_ok());
+        t.of(&ben);
+        assert_eq!(t.each.lock().unwrap().len(), 1);
+    }
+
+    /// What was not read to its end never looks like a whole answer, and its place is free again.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_reads_no_further() {
+        let turns = Turns::new();
+        for stalled in [false, true] {
+            let pieces = (0..50).map(|_| Ok::<_, std::io::Error>(Bytes::from_static(b"0123456789")));
+            let answer = axum::http::Response::new(reqwest::Body::wrap_stream(stream::iter(pieces)));
+            let turn = turns.next(None, false).await.unwrap();
+            let mut all = passed(answer.into(), turn).into_data_stream();
+            let mut got = all.next().await.unwrap().unwrap().len();
+            if stalled {
+                tokio::time::sleep(STALLED * 2).await;
+            }
+            let end = loop {
+                match all.next().await {
+                    Some(Ok(p)) => got += p.len(),
+                    other => break other,
+                }
+            };
+            assert_eq!((end.is_some(), got < 500), (stalled, stalled), "{got}");
+            tokio::task::yield_now().await;
+            assert_eq!(turns.people.available_permits(), AT_ONCE);
+        }
     }
 }

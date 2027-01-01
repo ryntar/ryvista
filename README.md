@@ -245,6 +245,10 @@ name = "shop"
 url = "http://10.0.0.6:9200"
 ```
 
+With a proxy on the same computer, `listen = "127.0.0.1:5602"` is enough, and **`url` is needed there too**: it is how Ryvista knows
+that other people come. Without it Ryvista is for the one who sits at this computer, may ask for no sign-in, and refuses requests
+that came through a proxy. It knows them by the headers that proxies add; one that adds none cannot be recognised, so always set `url`.
+
 A database entry can have `user` with `password_file`, or `api_key_file`. Then everyone who opens the page reads with that
 account.
 
@@ -261,8 +265,11 @@ Ryvista refuses to show a database that needs no sign-in to everyone who reaches
   all of them only read, except those of the page "Manage" where you switched it on.
 * The console is the one place where people write requests themselves. It has a list of what may be asked, all of it
   reading; everything else is refused before it reaches the database. What people may see is still up to their account there.
-* Every search has limits: 20 seconds in the database, 500 documents and 32 MB an answer, 64 requests at a time. A request
-  of the console has the same time and size, and can ask the database for more work than the other pages do.
+* Every search has limits: 20 seconds in the database, 500 documents and 32 MB an answer, 10,000 letters and 100 stars in a
+  query. A request of the console has the same time and size, and can ask the database for more work than the other pages do.
+* Each database gets at most 64 requests at a time, and 16 of one account; the others wait for their turn. Who takes nothing of an
+  answer for 20 seconds loses it, and the place is free again.
+* Documents of a followed log file are deleted only after the time you chose, and a shorter time only after you saw how many go.
 * When you close the page, its search is cancelled in the database too.
 * The page loads nothing from the internet, and other websites in your browser cannot use Ryvista.
 

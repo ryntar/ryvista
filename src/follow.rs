@@ -312,7 +312,7 @@ async fn pass(
     if !reading && !(f.keep_days.is_some() && due(cleaned, CLEAN)) {
         return Ok(());
     }
-    let db = app.db(&f.db).map_err(text)?;
+    let db = app.at_work(&f.db).map_err(text)?;
     if app.own.is_some() && !db.manage {
         return Err(format!(
             "Changes are switched off for {}. Switch them on under \"Databases\"",
@@ -584,8 +584,26 @@ impl Named {
     }
 }
 
+#[derive(Deserialize)]
+pub struct Put {
+    #[serde(flatten)]
+    follow: Follow,
+    /// Someone was asked, and wants to lose what is older.
+    #[serde(default)]
+    delete_older: bool,
+}
+
+impl Follow {
+    /// Whether documents that `old` keeps would be deleted by this one.
+    fn keeps_less(&self, old: &Self) -> bool {
+        let days = |f: &Self| f.keep_days.unwrap_or(u32::MAX);
+        days(self) < days(old)
+    }
+}
+
 /// Adds one, or puts it in the place of the one with the same files and the same index.
-pub async fn put(State(app): Shared, Body(mut f): Body<Follow>) -> Reply {
+pub async fn put(State(app): Shared, Body(p): Body<Put>) -> Reply {
+    let (mut f, sure) = (p.follow, p.delete_older);
     // (first of all: nobody learns from a server what files it has)
     app.follows.changeable()?;
     f.path = f.path.trim().into();
@@ -597,6 +615,14 @@ pub async fn put(State(app): Shared, Body(mut f): Body<Follow>) -> Reply {
     }
     app.follows.change(|all| {
         match all.iter_mut().find(|x| x.key() == f.key()) {
+            // (in the one place where it is changed: no way of the page deletes documents by the way)
+            Some(x) if !sure && f.keeps_less(x) => {
+                return Err(
+                    "These files are followed already, and their documents are kept longer. \
+                            Change that in the list, where you see what would be deleted"
+                        .into(),
+                );
+            }
             Some(x) => *x = f,
             None => all.push(f),
         }

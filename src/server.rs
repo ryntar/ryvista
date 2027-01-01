@@ -8,8 +8,9 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -17,7 +18,6 @@ use axum::{
 use futures_util::StreamExt;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
 
 use crate::{
     alerts::{self, Alerts},
@@ -40,14 +40,18 @@ const IDLE: Duration = Duration::from_secs(12 * 3600);
 const SESSIONS: usize = 10_000;
 /// The longest request of a page: the names of 500 documents.
 const REQUEST: usize = 512 << 10;
+/// The longest one of someone who has not signed in.
+const LOGIN: usize = 16 << 10;
+/// Objects and lists in one request. In memory each takes up to a hundred times the room it has in the text.
+const PARTS: usize = 20_000;
 
 pub struct App {
     pub databases: RwLock<Vec<Arc<Db>>>,
-    /// Requests to all databases wait for their turn here.
-    pub turns: Arc<Semaphore>,
     /// In the desktop program: the list people change themselves.
     pub own: Option<Own>,
-    /// The hosts the page may be opened under, when it is for this computer only.
+    /// Only people at this computer reach the page: nobody has to say who they are.
+    pub local: bool,
+    /// The hosts the page may be opened under, where a foreign page could otherwise read what nobody has to sign in for.
     pub hosts: Option<Vec<String>>,
     /// The page is reached by HTTPS.
     pub secure: bool,
@@ -137,15 +141,13 @@ impl Sessions {
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let api = Router::new()
-        .route("/state", get(state))
-        .route("/login", post(login))
-        .route("/logout", post(logout))
+    // what people keep in the window of the desktop program. Anyone else is refused before the request is read
+    let kept = Router::new()
         .route("/databases", post(put_database))
         .route("/databases/remove", post(remove_database))
-        .route("/alerts", get(alerts::list).post(alerts::put))
+        .route("/alerts", post(alerts::put))
         .route("/alerts/remove", post(alerts::remove))
-        .route("/follow", get(follow::list).post(follow::put))
+        .route("/follow", post(follow::put))
         .route("/follow/remove", post(follow::remove))
         .route("/follow/again", post(follow::again))
         .route("/follow/look", post(follow::look))
@@ -153,7 +155,19 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/targets/remove", post(alerts::remove_target))
         .route("/targets/try", post(alerts::try_target))
         .route("/file/{name}", post(save_file).layer(DefaultBodyLimit::disable()))
+        .route_layer(middleware::from_fn_with_state(app.clone(), window));
+    let door = Router::new()
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .layer(DefaultBodyLimit::max(LOGIN));
+    let api = Router::new()
+        .route("/state", get(state))
+        .route("/alerts", get(alerts::list))
+        .route("/follow", get(follow::list))
+        .merge(kept)
+        .merge(door)
         .route("/db/{db}/info", get(info))
+        // (each of these takes a `Reader` or an `Editor` first, which refuse before the request is read)
         .route("/db/{db}/indices", get(indices))
         .route("/db/{db}/fields", post(fields))
         .route("/db/{db}/search", post(search))
@@ -230,9 +244,7 @@ fn asset(headers: &HeaderMap, kind: &'static str, data: &'static [u8]) -> Respon
 async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let h = request.headers();
     let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    if let Some(hosts) = &app.hosts
-        && !hosts.iter().any(|a| a.eq_ignore_ascii_case(without_port(host)))
-    {
+    if !app.known(without_port(host)) {
         // (a foreign name that leads to this computer: DNS rebinding)
         return Error::new(
             StatusCode::FORBIDDEN,
@@ -249,6 +261,11 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         if cookie(h, WINDOW) != Some(&own.key) {
             return Error::new(StatusCode::FORBIDDEN, "Only the window of Ryvista can open this").into_response();
         }
+    }
+    if app.local && app.own.is_none() && passed_on(&app, &request) {
+        let text = "Ryvista is set up for this computer only, and this request came through a proxy. \
+                    To serve other people start it with --url and the address they open";
+        return Error::new(StatusCode::FORBIDDEN, text).into_response();
     }
     if request.method() == Method::POST && !h.contains_key("x-ryvista") {
         return Error::new(StatusCode::FORBIDDEN, "This request did not come from the page").into_response();
@@ -271,6 +288,37 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     response
 }
 
+/// Whether a proxy has sent this, or a page with another address: then people of other computers stand behind it. Not every
+/// proxy says so. Most do in a header, nginx speaks HTTP/1.0 as long as nobody tells it otherwise, and what a browser sends from a
+/// page has the address of that page in it.
+fn passed_on(app: &App, request: &Request) -> bool {
+    const SAID: [&str; 7] = [
+        "forwarded",
+        "via",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-server",
+        "x-real-ip",
+    ];
+    let h = request.headers();
+    let foreign = |origin: &HeaderValue| {
+        let host = origin.to_str().ok().and_then(|o| o.split_once("://"));
+        !host.is_some_and(|(_, host)| app.known(without_port(host)))
+    };
+    request.version() == Version::HTTP_10
+        || SAID.iter().any(|name| h.contains_key(*name))
+        || h.get(header::ORIGIN).is_some_and(foreign)
+}
+
+/// For what only the window of the desktop program has.
+async fn window(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    if app.own.is_none() {
+        return Error::new(StatusCode::NOT_FOUND, "This is set where Ryvista is started").into_response();
+    }
+    next.run(request).await
+}
+
 fn without_port(host: &str) -> &str {
     match host.rsplit_once(':') {
         Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
@@ -281,17 +329,85 @@ fn without_port(host: &str) -> &str {
 type Answer = Result<Response, Error>;
 type Shared = State<Arc<App>>;
 
+/// A database, and the login of the one who asks. Without the right to read it there is none, and the rest of the request is
+/// not even read.
+pub struct Reader {
+    db: Arc<Db>,
+    auth: Option<HeaderValue>,
+}
+
+/// As `Reader`, for the page that changes things.
+pub struct Editor(Reader);
+
+/// The name of the database in the address.
+async fn named(parts: &mut Parts, app: &Arc<App>) -> Result<String, Error> {
+    let all = Path::<HashMap<String, String>>::from_request_parts(parts, app).await;
+    let name = all.ok().and_then(|Path(mut all)| all.remove("db"));
+    name.ok_or_else(|| Error::new(StatusCode::BAD_REQUEST, "This address names no database"))
+}
+
+impl FromRequestParts<Arc<App>> for Reader {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Error> {
+        let (db, auth) = app.with(&named(parts, app).await?, &parts.headers)?;
+        Ok(Self { db, auth })
+    }
+}
+
+impl FromRequestParts<Arc<App>> for Editor {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Error> {
+        let r = Reader::from_request_parts(parts, app).await?;
+        if !app.changes(&r.db, r.auth.is_some()) {
+            let text = "Changes are switched off for this database";
+            return Err(Error::new(StatusCode::FORBIDDEN, text));
+        }
+        Ok(Self(r))
+    }
+}
+
 /// The body of a request, with errors in our own form.
 pub struct Body<T>(pub T);
 
-impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+impl<T: DeserializeOwned> FromRequest<Arc<App>> for Body<T> {
     type Rejection = Error;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Error> {
-        let Json(v) = Json::from_request(request, state)
-            .await
-            .map_err(|e| Error::new(e.status(), e.body_text()))?;
-        Ok(Self(v))
+    async fn from_request(request: Request, app: &Arc<App>) -> Result<Self, Error> {
+        let bytes = bytes(request, app).await?;
+        few(&bytes)?;
+        read(&bytes).map(Self)
+    }
+}
+
+async fn bytes(request: Request, app: &Arc<App>) -> Result<Bytes, Error> {
+    let kind = request.headers().get(header::CONTENT_TYPE);
+    if !kind.is_some_and(|k| k.as_bytes().starts_with(b"application/json")) {
+        let text = "Requests are sent as application/json";
+        return Err(Error::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, text));
+    }
+    let bytes = Bytes::from_request(request, app).await;
+    bytes.map_err(|e| Error::new(e.status(), e.body_text()))
+}
+
+fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        let text = e.to_string();
+        // (people read these, and have not seen the lines and columns)
+        let text = text.rsplit_once(" at line ").map_or(text.as_str(), |(t, _)| t);
+        Error::new(StatusCode::UNPROCESSABLE_ENTITY, text)
+    })
+}
+
+/// Refuses what would take far more memory than its text.
+fn few(bytes: &[u8]) -> Result<(), Error> {
+    match bytes.iter().filter(|b| matches!(b, b'{' | b'[')).count() {
+        n if n > PARTS => Err(Error::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "This request has too many parts",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -310,9 +426,7 @@ impl App {
     pub fn reopen(&self) {
         if let Some(own) = &self.own {
             let all = own.databases().into_iter();
-            *self.databases.write().unwrap() = all
-                .filter_map(|d| Db::new(&d, self.turns.clone()).ok().map(Arc::new))
-                .collect();
+            *self.databases.write().unwrap() = all.filter_map(|d| Db::new(&d).ok().map(Arc::new)).collect();
         }
     }
 
@@ -341,20 +455,23 @@ impl App {
         Ok((db, auth))
     }
 
+    /// The database for the work of this program itself: alerts and log files.
+    pub fn at_work(&self, name: &str) -> Result<Db, Error> {
+        self.db(name).map(|db| db.at_work())
+    }
+
+    /// Whether the page may be opened under this name.
+    fn known(&self, host: &str) -> bool {
+        let Some(hosts) = &self.hosts else { return true };
+        // (no page of another site can have a number as its address, or a name without a point, and lead here)
+        let plain = || host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() || !host.contains('.');
+        hosts.iter().any(|a| a.eq_ignore_ascii_case(host)) || !self.local && plain()
+    }
+
     /// Where many people reach the page, only those who signed in themselves change things. Nobody does with the user of the
     /// config file, or in a database that asks nobody who they are.
     fn changes(&self, db: &Db, signed_in: bool) -> bool {
-        db.manage && (signed_in || self.hosts.is_some())
-    }
-
-    /// As `with`, for the page that changes things.
-    fn changing(&self, name: &str, headers: &HeaderMap) -> Result<(Arc<Db>, Option<HeaderValue>), Error> {
-        let (db, auth) = self.with(name, headers)?;
-        if !self.changes(&db, auth.is_some()) {
-            let text = "Changes are switched off for this database";
-            return Err(Error::new(StatusCode::FORBIDDEN, text));
-        }
-        Ok((db, auth))
+        db.manage && (signed_in || self.local)
     }
 
     fn cookie(&self, id: &str, age: u64) -> HeaderValue {
@@ -508,7 +625,7 @@ async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Val
     };
     config::check(&mut d)?;
     // (says what is wrong with the certificate before anything is kept)
-    Db::new(&d, app.turns.clone())?;
+    Db::new(&d)?;
     own.put(p.old.as_deref(), d)?;
     // (the password was for the address as it was)
     for name in [Some(p.name.trim()), p.old.as_deref()].into_iter().flatten() {
@@ -548,8 +665,7 @@ async fn save_file(State(app): Shared, Path(name): Path<String>, request: Reques
     Ok(Json(json!({"path": path})))
 }
 
-async fn indices(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn indices(Reader { db, auth }: Reader) -> Answer {
     db.pass(auth.as_ref(), Method::GET, "/_resolve/index/*", None).await
 }
 
@@ -558,8 +674,7 @@ struct Index {
     index: String,
 }
 
-async fn fields(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Index>) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn fields(Reader { db, auth }: Reader, Body(r): Body<Index>) -> Answer {
     let path = format!("/{}/_field_caps?fields=*", query::index_path(&r.index)?);
     db.pass(auth.as_ref(), Method::GET, &path, None).await
 }
@@ -568,8 +683,7 @@ async fn fields(State(app): Shared, Path(name): Path<String>, headers: HeaderMap
 const HITS: &str =
     "error,timed_out,_shards.failed,_shards.failures.reason.reason,hits.hits._index,hits.hits._id,hits.hits.sort";
 
-async fn search(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Search>) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn search(Reader { db, auth }: Reader, Body(r): Body<Search>) -> Answer {
     let index = query::index_path(&r.scope.index)?;
     let opened;
     let pit = match &r.cursor {
@@ -586,35 +700,26 @@ async fn search(State(app): Shared, Path(name): Path<String>, headers: HeaderMap
     db.pass(auth.as_ref(), Method::POST, &path, Some(body)).await
 }
 
-async fn histogram(
-    State(app): Shared,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    Body(r): Body<Histogram>,
-) -> Answer {
+async fn histogram(Reader { db, auth }: Reader, Body(r): Body<Histogram>) -> Answer {
     let path = query::counts(&r.scope)?;
-    let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body()?)?))
         .await
 }
 
-async fn values(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Values>) -> Answer {
+async fn values(Reader { db, auth }: Reader, Body(r): Body<Values>) -> Answer {
     let path = query::counts(&r.scope)?;
-    let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body())?))
         .await
 }
 
-async fn spread(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Spread>) -> Answer {
+async fn spread(Reader { db, auth }: Reader, Body(r): Body<Spread>) -> Answer {
     let path = query::counts(&r.scope)?;
-    let (db, auth) = app.with(&name, &headers)?;
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body()?)?))
         .await
 }
 
-async fn places(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Places>) -> Answer {
+async fn places(Reader { db, auth }: Reader, Body(r): Body<Places>) -> Answer {
     let path = query::counts(&r.scope)?;
-    let (db, auth) = app.with(&name, &headers)?;
     let body = Some(r.scope.dressed(r.body()?)?);
     match r.last()? {
         None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
@@ -625,9 +730,8 @@ async fn places(State(app): Shared, Path(name): Path<String>, headers: HeaderMap
     }
 }
 
-async fn chart(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Chart>) -> Answer {
+async fn chart(Reader { db, auth }: Reader, Body(r): Body<Chart>) -> Answer {
     let path = query::counts(&r.scope)?;
-    let (db, auth) = app.with(&name, &headers)?;
     let body = Some(r.scope.dressed(r.body()?)?);
     match r.last()? {
         None => db.pass(auth.as_ref(), Method::POST, &path, body).await,
@@ -639,8 +743,7 @@ async fn chart(State(app): Shared, Path(name): Path<String>, headers: HeaderMap,
 }
 
 /// The health of the database, its indices or its nodes.
-async fn overview(State(app): Shared, Path((name, part)): Path<(String, String)>, headers: HeaderMap) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn overview(Reader { db, auth }: Reader, Path((_, part)): Path<(String, String)>) -> Answer {
     let path = match part.as_str() {
         "health" => "/_cluster/health",
         "indices" => "/_cat/indices?format=json&bytes=b&h=index,health,status,pri,rep,docs.count,store.size",
@@ -658,61 +761,49 @@ struct Ask {
 }
 
 /// The one way to change something in a database.
-async fn manage(
-    State(app): Shared,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    Body(action): Body<Action>,
-) -> Result<Json<Value>, Error> {
-    let (db, auth) = app.changing(&name, &headers)?;
+async fn manage(Editor(Reader { db, auth }): Editor, Body(action): Body<Action>) -> Result<Json<Value>, Error> {
     action.run(&db, auth.as_ref()).await.map(Json)
 }
 
-async fn load(
-    State(app): Shared,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    Body(piece): Body<Piece>,
-) -> Result<Json<Value>, Error> {
-    let (db, auth) = app.changing(&name, &headers)?;
+async fn load(State(app): Shared, Editor(Reader { db, auth }): Editor, request: Request) -> Result<Json<Value>, Error> {
+    // (documents are not taken apart here, so there may be as many as fit)
+    let piece: Piece = read(&bytes(request, &app).await?)?;
     piece.run(&db, auth.as_ref()).await.map(Json)
 }
 
-async fn managed(state: Shared, Path((name, what)): Path<(String, String)>, headers: HeaderMap) -> Answer {
-    managed_of(state, Path((name, what, String::new())), headers).await
+async fn managed(Editor(r): Editor, Path((_, what)): Path<(String, String)>) -> Answer {
+    r.list(&what, "").await
 }
 
-async fn managed_of(
-    State(app): Shared,
-    Path((name, what, of)): Path<(String, String, String)>,
-    headers: HeaderMap,
-) -> Answer {
-    let (db, auth) = app.changing(&name, &headers)?;
-    db.pass(auth.as_ref(), Method::GET, &manage::list(&what, &of)?, None)
-        .await
+async fn managed_of(Editor(r): Editor, Path((_, what, of)): Path<(String, String, String)>) -> Answer {
+    r.list(&what, &of).await
 }
 
-async fn esql(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Esql>) -> Answer {
+impl Reader {
+    async fn list(&self, what: &str, of: &str) -> Answer {
+        let path = manage::list(what, of)?;
+        self.db.pass(self.auth.as_ref(), Method::GET, &path, None).await
+    }
+}
+
+async fn esql(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<Esql>) -> Answer {
     if !app.console {
         return Err(Error::new(StatusCode::FORBIDDEN, "ES|QL is switched off here"));
     }
-    let (db, auth) = app.with(&name, &headers)?;
     let path = "/_query?filter_path=error,columns,values,is_partial,took";
     db.pass(auth.as_ref(), Method::POST, path, Some(r.body()?)).await
 }
 
 /// A request people wrote themselves. What the database answers is shown as it is, also when it is an error.
-async fn ask(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Ask>) -> Answer {
+async fn ask(State(app): Shared, Reader { db, auth }: Reader, Body(r): Body<Ask>) -> Answer {
     if !app.console {
         return Err(Error::new(StatusCode::FORBIDDEN, "The console is switched off here"));
     }
     let (method, path) = console::check(&r.method, &r.path, r.body.as_ref())?;
-    let (db, auth) = app.with(&name, &headers)?;
     db.show(auth.as_ref(), method, &path, r.body).await
 }
 
-async fn ids(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Scope>) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn ids(Reader { db, auth }: Reader, Body(r): Body<Scope>) -> Answer {
     let path = format!("/{}/_search?filter_path={HITS}", query::index_path(&r.index)?);
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.dressed(query::ids(&r)?)?))
         .await
@@ -726,13 +817,7 @@ struct Trying {
 }
 
 /// What a computed field would be in some documents, before it is taken.
-async fn computed(
-    State(app): Shared,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    Body(r): Body<Trying>,
-) -> Result<Json<Value>, Error> {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn computed(Reader { db, auth }: Reader, Body(r): Body<Trying>) -> Result<Json<Value>, Error> {
     let (kind, _) = r.computed.script()?;
     let path = format!(
         "/{}/_search?filter_path=hits.hits.fields",
@@ -754,16 +839,14 @@ async fn computed(
     Ok(Json(json!({"type": kind, "values": values.collect::<Vec<_>>()})))
 }
 
-async fn drawn(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Drawn>) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn drawn(Reader { db, auth }: Reader, Body(r): Body<Drawn>) -> Answer {
     let index = query::index_path(&r.scope.index)?;
     let path = format!("/{index}/_search?filter_path=timed_out,_shards.failed,hits.total,hits.hits.fields");
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.scope.dressed(r.body())?))
         .await
 }
 
-async fn docs(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Docs>) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn docs(Reader { db, auth }: Reader, Body(r): Body<Docs>) -> Answer {
     let index = query::index_path(&r.index)?;
     let path = format!("/{index}/_search?filter_path={HITS},hits.hits._source,hits.hits.fields");
     db.pass(auth.as_ref(), Method::POST, &path, Some(r.body()?)).await
@@ -775,8 +858,7 @@ struct Close {
 }
 
 /// Gives back the point in time of a search the page has left. Without it the database does so after two minutes.
-async fn close(State(app): Shared, Path(name): Path<String>, headers: HeaderMap, Body(r): Body<Close>) -> Answer {
-    let (db, auth) = app.with(&name, &headers)?;
+async fn close(Reader { db, auth }: Reader, Body(r): Body<Close>) -> Answer {
     db.pass(auth.as_ref(), Method::DELETE, "/_pit", Some(json!({"id": r.pit})))
         .await
 }

@@ -37,7 +37,7 @@ export function LogFiles({ list, db, own, databases, onChange, onAllowed, change
         {list.changeable && <button class="primary" onClick={() => setAdding(true)}>Follow a log file</button>}</div>
       : <>
         <ul class="alert-list">{list.follows.map(f => <One key={[f.follow.db, f.follow.index, f.follow.path].join('\n')} {...f} changeable={list.changeable}
-          onPut={follow => run(api.putFollow(follow))} onRemove={() => run(api.removeFollow(f.follow))} onAgain={() => run(api.followAgain(f.follow))}
+          onPut={(follow, deleteOlder) => run(api.putFollow(follow, deleteOlder))} onRemove={() => run(api.removeFollow(f.follow))} onAgain={() => run(api.followAgain(f.follow))}
           onOpen={() => change({ ...START, db: f.follow.db, index: f.follow.index, live: true, range: { last: 3_600_000 } })} />)}</ul>
         {list.changeable && <p class="row"><button class="second" onClick={() => setAdding(true)}>Follow another file</button></p>}</>}
       {list.changeable && <p class="soft small">Files are read while Ryvista is open{mac ? '. On this Mac it stays open when you close its window: quit it with ⌘Q' : ', also when its window is minimized'}. What is written while it is closed is read at the next start.</p>}
@@ -46,8 +46,9 @@ export function LogFiles({ list, db, own, databases, onChange, onAllowed, change
   )
 }
 
-function One({ follow: f, status: s, files, count: n, left, written, failed, changeable, onPut, onRemove, onAgain, onOpen }: Followed & { changeable: boolean; onPut: (f: Follow) => void; onRemove: () => void; onAgain: () => void; onOpen: () => void }) {
+function One({ follow: f, status: s, files, count: n, left, written, failed, changeable, onPut, onRemove, onAgain, onOpen }: Followed & { changeable: boolean; onPut: (f: Follow, deleteOlder?: boolean) => void; onRemove: () => void; onAgain: () => void; onOpen: () => void }) {
   const [open, setOpen] = useState(false)
+  const [shorter, setShorter] = useState<number | undefined>()
   const size = files.reduce((all, x) => all + x.size, 0)
   // (the last line waits for a moment: it may not be finished)
   const behind = left > 64 * 1024
@@ -70,11 +71,29 @@ function One({ follow: f, status: s, files, count: n, left, written, failed, cha
       <p class="row small"><button class="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Less' : 'More'}</button><span class="space" />
         {open && changeable && <><button class="link" title="For an index that was deleted. What is there already stays as it is" onClick={onAgain}>Read from the beginning again</button><button class="link danger" onClick={onRemove}>Follow no longer</button></>}</p>
       {open && <>
-        {changeable && <label class="row small keep">Keep documents <Keep value={f.keep_days} onValue={keep => onPut(kept(f, keep))} /></label>}
+        {changeable && <label class="row small keep">Keep documents <Keep value={shorter ?? f.keep_days} onValue={keep => { if (keep && keep < (f.keep_days ?? Infinity)) setShorter(keep); else { setShorter(undefined); if (keep !== f.keep_days) onPut(kept(f, keep)) } }} /></label>}
+        {changeable && shorter && <Shorter follow={f} days={shorter} onYes={() => { onPut(kept(f, shorter), true); setShorter(undefined) }} onNo={() => setShorter(undefined)} />}
         <div class="scroll rows-box"><table class="list"><thead><tr><th>File</th><th class="num">Size</th><th class="num">To be read</th><th /></tr></thead>
           <tbody>{files.map(x => <tr key={x.path}><td class="wrap">{x.path}</td><td class="num">{bytes(x.size)}</td><td class="num">{x.left ? bytes(x.left) : '–'}</td><td class="soft wrap">{x.note}</td></tr>)}</tbody></table></div>
         {n > files.length && <p class="soft small">and {count(n - files.length, 'file')} more</p>}</>}
     </li>
+  )
+}
+
+/** Says what would be lost before it is. */
+function Shorter({ follow: f, days, onYes, onNo }: { follow: Follow; days: number; onYes: () => void; onNo: () => void }) {
+  const [old, setOld] = useState<number | null>(null)
+  useEffect(() => {
+    const stop = new AbortController()
+    setOld(null)
+    api.olderThan(f, days, stop.signal).then(setOld, () => {})
+    return () => stop.abort()
+  }, [f.db, f.index, f.path, days])
+  return (
+    <div role="alert">
+      <p>{old === null ? 'Documents' : count(old, 'document')} of these files in <b>{f.index}</b>{old === 1 ? ' is' : ' are'} older than {count(days, 'day')}{old === null && ', if there are any'}. {old === 0 ? 'Nothing is deleted now, and later each one when it is that old.' : 'They are deleted for good, and later each one when it is that old.'}</p>
+      <p class="row"><button class={old === 0 ? 'primary' : 'primary bad'} onClick={onYes}>{old === 0 ? `Keep for ${count(days, 'day')}` : 'Delete them'}</button><button class="link" onClick={onNo}>Leave it as it is</button></p>
+    </div>
   )
 }
 

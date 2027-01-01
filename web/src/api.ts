@@ -174,7 +174,13 @@ export const api = {
   putAlert: (old: string | undefined, alert: Alert) => call('alerts', { old, new: alert }),
   removeAlert: (name: string) => call('alerts/remove', { name }),
   follows: () => call<FollowList>('follow'),
-  putFollow: (f: Follow) => call('follow', f),
+  /** `deleteOlder`: documents that were kept so far may go, and someone was asked. */
+  putFollow: (f: Follow, deleteOlder = false) => call('follow', { ...f, ...(deleteOlder && { delete_older: true }) }),
+  /** How many documents of these files are older than so many days. */
+  async olderThan(f: Follow, days: number, s?: AbortSignal) {
+    const scope = { index: f.index, query: '', filters: [{ op: 'is' as const, field: 'ryvista.follow', value: f.path }], time: { field: '@timestamp', nanos: false, from: -62_135_596_800_000, to: Date.now() - days * 86_400_000 } }
+    return (await this.values(f.db, scope, 'ryvista.follow', s, 1)).hits?.total?.value ?? 0
+  },
   removeFollow: ({ db, path, index }: Follow) => call('follow/remove', { db, path, index }),
   followAgain: ({ db, path, index }: Follow) => call('follow/again', { db, path, index }),
   look: (path: string, s?: AbortSignal) => call<Looked>('follow/look', { path }, s),

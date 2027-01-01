@@ -27,6 +27,25 @@ use Token::{Begin, Close, Colon, End, Open, Than, Word};
 
 const DEEP: usize = 40;
 
+/// The text without stars that say nothing new, and how many are left: `a**` is `a*`, and each star is work for the database.
+/// What is in quotes stays as it is, where quotes have a meaning.
+pub fn starred(text: &str, quotes: bool) -> (String, usize) {
+    let (mut out, mut stars) = (String::with_capacity(text.len()), 0);
+    let (mut escaped, mut quoted, mut star) = (false, false, false);
+    for c in text.chars() {
+        let now = c == '*' && !escaped && !quoted;
+        quoted ^= quotes && c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        if now && star {
+            continue;
+        }
+        stars += usize::from(now);
+        star = now;
+        out.push(c);
+    }
+    (out, stars)
+}
+
 fn tokens(text: &str) -> Option<Vec<Token>> {
     let mut out = Vec::new();
     let mut all = text.chars().peekable();
@@ -411,6 +430,19 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stars_that_say_nothing_new() {
+        for (text, out, stars) in [
+            ("a** b* ***", "a* b* *", 3),
+            (r"a\** \\**", r"a\** \\*", 2),
+            (r#""a**" "\"**" **"#, r#""a**" "\"**" *"#, 1),
+            ("* *", "* *", 2),
+        ] {
+            assert_eq!(starred(text, true), (out.to_string(), stars), "{text}");
+        }
+        assert_eq!(starred("\"**", false).0, "\"*");
+    }
 
     #[test]
     fn what_is_not_ours_stays() {
