@@ -175,13 +175,16 @@ impl Follows {
         }
     }
 
+    /// The file of the list, where people may change it.
+    fn changeable(&self) -> Result<&PathBuf, Error> {
+        let text = "The files that are followed are set in the config file of Ryvista";
+        self.path
+            .as_ref()
+            .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, text))
+    }
+
     fn change(&self, f: impl FnOnce(&mut Vec<Follow>) -> Result<(), String>) -> Result<(), Error> {
-        let Some(path) = &self.path else {
-            return Err(Error::new(
-                StatusCode::NOT_FOUND,
-                "The files that are followed are set in the config file of Ryvista",
-            ));
-        };
+        let path = self.changeable()?;
         let mut kept = self.kept.lock().unwrap();
         let mut next = kept.clone();
         f(&mut next)?;
@@ -583,6 +586,8 @@ impl Named {
 
 /// Adds one, or puts it in the place of the one with the same files and the same index.
 pub async fn put(State(app): Shared, Body(mut f): Body<Follow>) -> Reply {
+    // (first of all: nobody learns from a server what files it has)
+    app.follows.changeable()?;
     f.path = f.path.trim().into();
     f.index = f.index.trim().into();
     let f = blocking(move || f.check().map(|_| f)).await?;

@@ -992,7 +992,7 @@ async fn log_files_are_followed() {
     tokio::spawn(async move { axum::serve(upstream, router).await });
     let folder = std::env::temp_dir().join(format!("ryvista-follow-{}", std::process::id()));
     std::fs::create_dir_all(folder.join("logs")).unwrap();
-    let log = folder.join("logs/shop.log");
+    let log = folder.join("logs").join("shop.log");
     let add = |text: &str| {
         use std::io::Write;
         let mut f = std::fs::File::options().create(true).append(true).open(&log).unwrap();
@@ -1122,6 +1122,10 @@ async fn files_of_a_server_are_its_own() {
         (
             "",
             json!({"on": true, "db": "db", "path": "/a.log", "index": "a", "from_start": true}),
+        ),
+        (
+            "",
+            json!({"on": true, "db": "db", "path": "no path", "index": "a", "from_start": true}),
         ),
     ] {
         let to = format!("{url}/api/follow/{path}");
