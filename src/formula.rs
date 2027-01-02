@@ -20,7 +20,7 @@ pub struct Read<'a> {
 
 impl<'a> Read<'a> {
     pub fn new(text: &'a str) -> Result<Self, String> {
-        if text.len() > LONG {
+        if crate::query::longer(text, LONG) {
             return Err(format!("A formula has at most {LONG} letters"));
         }
         Ok(Self { rest: text, deep: 0 })
@@ -80,8 +80,16 @@ impl<'a> Read<'a> {
             .rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
             .unwrap_or(self.rest.len());
-        let n = self.rest[..digits].parse().ok()?;
-        self.rest = &self.rest[digits..];
+        // (1e6 and 2.5e-3 too)
+        let signed = self.rest[digits..].strip_prefix(['e', 'E']);
+        let power = signed.map_or(0, |e| {
+            let sign = usize::from(e.starts_with(['+', '-']));
+            let n = e[sign..].bytes().take_while(u8::is_ascii_digit).count();
+            if n == 0 { 0 } else { 1 + sign + n }
+        });
+        let (number, rest) = self.rest.split_at(digits + power);
+        let n = number.parse::<f64>().ok().filter(|n| n.is_finite())?;
+        self.rest = rest;
         Some(n)
     }
 
@@ -355,9 +363,10 @@ fn query(text: &str) -> String {
     let text = text.trim();
     for kind in ["kql", "lucene"] {
         let quoted = text.strip_prefix(kind).and_then(|t| t.trim_start().strip_prefix('='));
-        let quoted = quoted.and_then(|t| t.trim().strip_prefix('\'')?.strip_suffix('\''));
-        if let Some(q) = quoted {
-            return q.replace("\\'", "'");
+        for (quote, escaped) in [("'", "\\'"), ("\"", "\\\"")] {
+            if let Some(q) = quoted.and_then(|t| t.trim().strip_prefix(quote)?.strip_suffix(quote)) {
+                return q.replace(escaped, quote);
+            }
         }
     }
     text.to_string()
@@ -389,6 +398,15 @@ mod tests {
             json!({"m~0": {"value": 6.0}, "m~1": {"doc_count": 9, "v": {"values": [{"key": 95.0, "value": 2.0}]}}});
         assert_eq!(value("sum(bytes)/percentile(ms, 95, host: a)", at, 0.0), Some(3.0));
         assert_eq!(value("avg(x) + 1", json!({"m~0": {"value": null}}), 0.0), None);
+    }
+
+    #[test]
+    fn numbers_and_quotes_of_others() {
+        assert_eq!(value("count() / 1e2 + 2.5E-1", json!({}), 100.0), Some(1.25));
+        assert!(Formula::read("1e999").is_err() && Formula::read("2e + 1").is_err());
+        let q = |text: &str| Formula::read(text).unwrap().aggs("m", Around::default()).unwrap();
+        assert_eq!(q(r#"count(kql="a: \"b c\"")"#), q(r#"count(kql='a: "b c"')"#));
+        assert_eq!(q(r#"count(kql="a: 1")"#), q("count(a: 1)"));
     }
 
     #[test]

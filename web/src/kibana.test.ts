@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Field } from './fields.ts'
-import { bring, formula, freeName, isKibana, rangeOf, readExport, settle, USUAL } from './kibana.ts'
+import { bring, formula, freeName, isKibana, rangeOf, readExport, settle, unreadable, USUAL } from './kibana.ts'
 import { EMPTY, missing, PANELS, type Panel } from './panels.ts'
 import { decodeView, encodeView } from './view.ts'
 
@@ -22,7 +22,7 @@ const read = (...things: unknown[]) => {
   const d = got.dashboards[0]!
   const panels = d.view.panels.map(p => Object.fromEntries(Object.entries(p).filter(([k, v]) => s(v) !== s(EMPTY[k as keyof Panel]))))
   // what comes over has to be a whole panel, which an address can hold
-  assert.deepEqual(d.view.panels.map(missing).filter(Boolean), [])
+  assert.deepEqual(d.view.panels.map(p => missing(p)).filter(Boolean), [])
   assert.deepEqual(decodeView(encodeView(d.view)), d.view)
   return { ...got, d, panels, lost: d.notes.filter(n => n.lost).map(n => `${n.panel}: ${n.text}`), said: d.notes.filter(n => !n.lost).map(n => n.text) }
 }
@@ -312,4 +312,66 @@ test('one broken thing takes nothing else with it, and no name takes for ever', 
     assert.ok(performance.now() - before < 100)
     assert.match(d.notes.find(n => n.panel === 'm')!.text, /too many filters/)
   } finally { console.warn = quiet }
+})
+
+test('filters that were written by hand keep what they mean, or are named', () => {
+  const of = (...filter: J[]) => {
+    const { d, said } = read(view, board([], { kibanaSavedObjectMeta: { searchSourceJSON: s({ query: { query: '', language: 'kuery' }, filter }) } }))
+    return { filters: d.view.filters, said }
+  }
+  const is = (value: string) => [{ op: 'is', field: 'm', value }]
+  assert.deepEqual(of({ meta: {}, query: { match: { m: 'refused' } } }), { filters: is('refused'), said: [] })
+  assert.deepEqual(of({ meta: {}, query: { match: { m: { query: 'connection refused', type: 'phrase' } } } }), { filters: is('connection refused'), said: [] })
+  // (`m` itself may say that it is a phrase: what is asked counts)
+  const words = of({ meta: { type: 'phrase', key: 'm', params: { query: 'connection refused' } }, query: { match: { m: 'connection refused' } } })
+  assert.deepEqual(words.filters, [])
+  assert.match(words.said[0]!, /written as JSON is left out/)
+  const some = (least?: number | string) => of({ meta: {}, query: { bool: { should: [{ match_phrase: { m: 'a' } }, { match_phrase: { m: 'b' } }], ...(least !== undefined && { minimum_should_match: least }) } } })
+  for (const one of [undefined, 1, '1']) assert.deepEqual(some(one), { filters: [{ op: 'one_of', field: 'm', values: ['a', 'b'] }], said: [] })
+  for (const other of [0, 2, '100%']) { assert.deepEqual(some(other).filters, []); assert.match(some(other).said[0]!, /left out/) }
+})
+
+test('formulas with other quotes and other names', () => {
+  assert.equal(formula('count(kql="level: error") / count()'), "count(kql='level: error') / count()")
+  assert.equal(formula('count(kql="m: \\"it\'s\\"")'), "count(kql='m: \"it\\'s\"')")
+  assert.equal(formula('average(http.response-time) / max(ms)'), 'average(`http.response-time`) / max(ms)')
+  assert.equal(formula("percentile(a-b, percentile=95, kql='c: 1')"), "percentile(`a-b`, percentile=95, kql='c: 1')")
+})
+
+test('a search says what of its time and its order is not the same', () => {
+  const search = (more: J) => bring(readExport([view, { id: 's', type: 'search', attributes: { title: 's', kibanaSavedObjectMeta: { searchSourceJSON: s({ index: 'dv' }) }, ...more }, references: [] }].map(t => s(t)).join('\n'))).searches[0]!
+  const got = search({ timeRestore: true, timeRange: { from: 'now-1d/d', to: 'now-1d/d' }, sort: [['event_timestamp', 'desc'], ['b', 'asc']] })
+  assert.equal(got.view.sort, 'event_timestamp')
+  assert.deepEqual(got.notes.map(n => n.text), ['Its time is not known to Ryvista. It begins with the last 24 hours', 'It was also in the order of b. Here it is in the order of event_timestamp alone'])
+  const usual = search({ sort: [['@timestamp', 'asc'], ['_doc', 'desc']] })
+  assert.deepEqual([usual.view.sort, usual.view.oldestFirst, usual.notes], ['', true, []])
+})
+
+test('nothing of a file goes without a word', () => {
+  const lines = [view, board([]), { ...board([]), id: 'e' }].map(t => s(t))
+  const whole = `${lines.join('\n')}\n{"exportedCount":3}\n`
+  assert.equal(unreadable(whole), 0)
+  const cut = lines.join('\n').slice(0, -20)
+  assert.deepEqual([unreadable(cut), bring(readExport(cut)).dashboards.length], [1, 1])
+  // what no dashboard shows
+  const query = { id: 'q', type: 'query', attributes: { title: 'Errors' }, references: [] }
+  const used = { type: 'visualization', panelIndex: '1', gridData: grid(24, 0), panelRefName: 'panel_1' }
+  const md = (id: string) => old(id, { type: 'markdown', params: { markdown: 'x' } })
+  assert.deepEqual(read(view, md('here'), md('alone'), query, board([used], {}, [{ name: 'panel_1', type: 'visualization', id: 'here' }])).left, ['alone (visualization)', 'Errors (query)'])
+  // a control of a kind there is not
+  const controls = (c: J) => read(view, board([], { controlGroupInput: { panelsJSON: s({ a: c }) } }))
+  for (const c of [{ type: 'esqlControl', explicitInput: { variableName: 'v', selectedOptions: ['x'] } }, { type: 'timeSlider', explicitInput: {} }, { type: 'esqlControl', explicitInput: { fieldName: 'f', selectedOptions: ['x'] } }]) {
+    const { said, d } = controls(c)
+    assert.match(said.join(), new RegExp(`another kind \\("${c.type}"\\) is left out`))
+    assert.deepEqual([d.view.controls, d.view.filters], [[], []])
+  }
+  // a layer that is no places, a text that is too long, and the rest of a dashboard
+  const layers = [{ type: 'EMS_VECTOR_TILE', sourceDescriptor: { type: 'EMS_TMS' } }, { sourceDescriptor: { type: 'ES_SEARCH', geoField: 'at', indexPatternId: 'dv' } }]
+  const map = (all: unknown[]) => read(view, board([{ type: 'map', panelIndex: 'm', title: 'm', gridData: grid(24, 0), embeddableConfig: { attributes: { layerListJSON: s(all) } } }])).said
+  assert.deepEqual(map(layers), [])
+  assert.match(map([...layers, { sourceDescriptor: { type: 'EMS_FILE', id: 'world' }, joins: [{ right: { type: 'ES_TERM_SOURCE' } }] }]).join(), /A layer of the map/)
+  const long = { type: 'visualization', panelIndex: 't', title: 't', gridData: grid(24, 0), embeddableConfig: { savedVis: { type: 'markdown', params: { markdown: 'a'.repeat(12_000) } } } }
+  assert.match(read(view, board([long])).said.join(), /12,000 letters. Here are the first 10,000/)
+  assert.deepEqual(read(view, board([], { description: 'For the night', refreshInterval: { pause: false, value: 10_000 } })).said.length, 2)
+  assert.deepEqual(read(view, board([], { description: '', refreshInterval: { pause: true, value: 0 } })).said, [])
 })

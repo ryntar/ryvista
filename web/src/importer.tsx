@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { api } from './api.ts'
 import { beside } from './dialog.ts'
 import { readFields, type Field } from './fields.ts'
-import { bring, freeName, readExport, settle, type Brought, type Thing } from './kibana.ts'
+import { bring, freeName, readExport, settle, unreadable, type Brought, type Thing } from './kibana.ts'
 import { save, saved } from './saved.ts'
 import { encodeView } from './view.ts'
 
@@ -12,6 +12,7 @@ const MOST = 50 << 20
 /** Dashboards of Kibana, from the file it writes. Nothing goes into the database: they are kept where the saved views are. */
 export function Importer({ db, file: given, onDone, onClose }: { db: string; file?: File; onDone: (view: string) => void; onClose: () => void }) {
   const [things, setThings] = useState<Thing[] | null>(null)
+  const [broken, setBroken] = useState(0)
   const [names, setNames] = useState<Record<string, string>>({})
   const [known, setKnown] = useState<string[]>([])
   const [fields, setFields] = useState<Map<string, Field[] | null>>(new Map())
@@ -29,9 +30,11 @@ export function Importer({ db, file: given, onDone, onClose }: { db: string; fil
     setError('')
     try {
       if (file.size > MOST) throw new Error('This file is too large to be an export of dashboards')
-      const all = readExport(await file.text())
+      const text = await file.text()
+      const all = readExport(text)
       if (!all.some(t => t.type === 'dashboard' || t.type === 'search')) throw new Error(all.length ? 'There is no dashboard in this file, only parts of some. Export the dashboard itself.' : 'This is no export of Kibana. Make one there under "Stack Management", "Saved Objects": choose the dashboards, then "Export".')
       setThings(all)
+      setBroken(unreadable(text))
     } catch (e) { setError((e as Error).message) }
   }
   useEffect(() => void take(given), [given])
@@ -93,7 +96,9 @@ export function Importer({ db, file: given, onDone, onClose }: { db: string; fil
           {asked.length > 0 && <fieldset><legend>Some data views are not in this file. Which indices are they?</legend>
             {asked.map(id => <label key={id}><span class="name id">{id}</span><input type="text" list="known-indices" placeholder="logs-*" spellcheck={false} autocapitalize="off" autocomplete="off" value={names[id] ?? ''} onInput={e => setNames({ ...names, [id]: e.currentTarget.value })} /></label>)}
             <datalist id="known-indices">{known.map(n => <option key={n} value={n} />)}</datalist></fieldset>}
+          {broken > 0 && <p class="error" role="alert">{broken} {broken === 1 ? 'line' : 'lines'} of this file cannot be read. It may not have come as a whole: what was in there is missing below.</p>}
           <ul class="brought">{all.map(line)}</ul>
+          {found.left.length > 0 && <details class="small"><summary>{found.left.length} {found.left.length === 1 ? 'thing is' : 'things are'} in the file but in none of its dashboards, and {found.left.length === 1 ? 'stays' : 'stay'} behind</summary><ul>{found.left.map((n, i) => <li key={i}>{n}</li>)}</ul></details>}
         </>}
         {error && <p class="error" role="alert">{error}</p>}
         <div class="row">{found && <button class="primary" disabled={!chosen.length || !ready || nameless}>{nameless ? 'Name the indices first' : !ready ? 'Looking at the indices…' : chosen.length === 1 ? 'Save and open it' : `Save ${chosen.length}, open the first`}</button>}<button type="button" class="link" onClick={() => dialog.current!.close()}>Cancel</button></div>
