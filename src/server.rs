@@ -1280,6 +1280,8 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &app.db("a").unwrap()));
         assert!(!Arc::ptr_eq(&a, &save("a", Some("a")).await));
         assert!(Arc::ptr_eq(&b, &app.db("b").unwrap()));
-        std::fs::remove_dir_all(folder).unwrap();
+        // (Windows keeps a folder in which a file is still open, and the lists of this program are)
+        drop((a, b, app));
+        let _ = std::fs::remove_dir_all(folder);
     }
 }
