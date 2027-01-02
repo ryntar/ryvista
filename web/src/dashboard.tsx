@@ -12,12 +12,11 @@ import { SeriesChart, type Series } from './series.tsx'
 import { Heat, Pie, Rows, textOf, timeColumns } from './shapes.tsx'
 import { Text } from './text.tsx'
 import { timeField, valueOf } from './fields.ts'
-import { bounds, endOf, fill, moment, step } from './time.ts'
+import { agoMs, before, beside, bounds, endOf, fill, moment, step, type Ago } from './time.ts'
 import { encodeView, withFilter, type Filter, type View } from './view.ts'
 
 const EVERY = 10_000
-const DAY = 24 * 3_600_000
-const NEW: Panel = { ...EMPTY, kind: 'line', width: 2 }
+const fresh = (time: boolean): Panel => (time ? { ...EMPTY, kind: 'line', width: 2 } : EMPTY)
 
 export function Dashboard({ view, change, fields, time, onSignIn, onImport }: { view: View; change: Change; fields: Field[] | null; time: Field | null; onSignIn: () => void; onImport: () => void }) {
   const [turn, setTurn] = useState(0)
@@ -49,7 +48,7 @@ export function Dashboard({ view, change, fields, time, onSignIn, onImport }: { 
       {fields && !panels.length && (
         <div class="empty"><h2>An empty dashboard</h2>
           <p class="soft">Begin with panels that fit the fields of {view.index}, or add your own.</p>
-          <p class="row"><button class="primary" onClick={() => change({ panels: suggest(fields, !!time) })}>Suggest panels</button><button class="second" onClick={() => setEditing({ at: 0, panel: NEW })}>Add a panel</button><button class="second" onClick={onImport}>Bring one from Kibana</button></p>
+          <p class="row"><button class="primary" onClick={() => change({ panels: suggest(fields, !!time) })}>Suggest panels</button><button class="second" onClick={() => setEditing({ at: 0, panel: fresh(!!time) })}>Add a panel</button><button class="second" onClick={onImport}>Bring one from Kibana</button></p>
         </div>
       )}
       <div class="panels">
@@ -59,9 +58,9 @@ export function Dashboard({ view, change, fields, time, onSignIn, onImport }: { 
         ))}
       </div>
       {fields && panels.length > 0 && (panels.length < PANELS
-        ? <p class="add"><button class="second" onClick={() => setEditing({ at: panels.length, panel: NEW })}>Add a panel</button> <span class="soft">The address of this page is the dashboard: save it under Saved, or send it to someone.</span></p>
+        ? <p class="add"><button class="second" onClick={() => setEditing({ at: panels.length, panel: fresh(!!time) })}>Add a panel</button> <span class="soft">The address of this page is the dashboard: save it under Saved, or send it to someone.</span></p>
         : <p class="add soft">A dashboard has at most {PANELS} panels.</p>)}
-      {editing && fields && known && <PanelForm {...editing} db={view.db} index={view.index} known={known} isNew={editing.at >= panels.length} fields={fields} time={!!time} onClose={() => setEditing(null)}
+      {editing && fields && known && <PanelForm {...editing} db={view.db} index={view.index} known={known} isNew={editing.at >= panels.length} fields={fields} time={!!time} timeless={view.timeField === '-'} onClose={() => setEditing(null)}
         onDone={panel => { put(editing.at, panel); setEditing(null) }} onRemove={() => { change(v => ({ panels: v.panels.filter((_, i) => i !== editing.at) })); setEditing(null) }} />}
     </main>
   )
@@ -75,15 +74,17 @@ type Props = {
 type Got = {
   data: Charted; from: number; to: number; step: number
   /** The same for the time it is compared with, and how long before that is. */
-  earlier?: Charted; ago: number
+  earlier?: Charted; ago: Ago | null
   /** The columns of a heat map that are no times. */
   columns: Cell[]
+  /** What is not complete in the answers. */
+  said: string
 }
 
 function PanelView(p: Props) {
   const { panel, view } = p
   const index = panel.index || view.index
-  const { fields, error: unread } = useFields(p.known, index, p.fields, view.index)
+  const { fields, error: unread } = useFields(p.known, index, p.fields, view.index, p.turn, p.onSignIn)
   const [got, setGot] = useState<Got | null>(null)
   const [error, setError] = useState('')
   const [asTable, setAsTable] = useState(false)
@@ -93,10 +94,9 @@ function PanelView(p: Props) {
   const working = useCallback((on: boolean) => { waiting.current = on; setBusy(on) }, [])
   const [turn, setTurn] = useState(p.turn)
   useEffect(() => { if (!waiting.current) setTurn(p.turn) }, [p.turn])
-  const time = useMemo(() => (index === view.index ? p.time : fields && timeField(fields, '')), [fields, index, p.time])
+  const time = useMemo(() => (index === view.index ? p.time : fields && timeField(fields, view.timeField === '-' ? '-' : '')), [fields, index, p.time, view.timeField])
   const over = overTime(panel)
-  const byTime = over || (panel.kind === 'heat' && !panel.and)
-  const wrong = missing(panel) || (byTime && fields && !time ? 'These documents have no time' : '')
+  const wrong = missing(panel, !fields || !!time)
   // the two queries side by side: each keeps its own AND and OR, and its own language
   const also = panel.query ? [panel.query] : []
   const scopeKey = encodeView({ ...view, panels: [], columns: [], controls: [], live: false, page: 'search' })
@@ -119,7 +119,10 @@ function PanelView(p: Props) {
   }, [scopeKey, turn, wrong, time, fields])
 
   const onFilter = (f: Filter) => p.change(v => ({ filters: withFilter(v.filters, f) }))
-  const note = (got && warning(got.data)) || (ignored ? 'Not filtered by a field that these indices do not have' : '')
+  const notes = panel.kind === 'text' || wrong ? [] : [
+    got?.said, ignored && 'Not filtered by a field that these indices do not have',
+    p.time && fields && !time && 'These documents have no time: all of them are counted',
+  ].filter(x => !!x)
   const name = nameOf(panel)
   return (
     <section class={`panel-box w${panel.width} ${busy && got ? 'loading' : ''} ${name ? '' : 'unnamed'}`}>
@@ -136,13 +139,13 @@ function PanelView(p: Props) {
             stamp={`${scopeKey} ${turn}`} onBusy={working} scope={() => { const now = Date.now(); const { from, to } = bounds(view.range, now); return scope({ ...view, index, also, filters, computed }, time, now, from, to) }} onFilter={onFilter} onSignIn={p.onSignIn} />
         : !got || !fields ? <p class={`soft small ${panel.kind === 'number' ? '' : 'room'}`}>Loading…</p>
         : <Shown {...p} fields={fields} time={time} got={got} asTable={asTable} onFilter={onFilter} />}
-      {note && <p class="small warn-text">{note}</p>}
+      {notes.map(n => <p key={n} class="small warn-text">{n}</p>)}
     </section>
   )
 }
 
 const exactOf = (fields: Field[], name: string) => fields.find(f => f.name === name)?.exact ?? name
-const agoOf = (b: Before, length: number) => ({ '': 0, same: length, day: DAY, week: 7 * DAY })[b]
+const agoOf = (b: Before, length: number): Ago | null => ({ '': null, same: { ms: length }, day: { days: 1 }, week: { days: 7 } })[b]
 
 async function load(view: View & { also: string[] }, panel: Panel, fields: Field[], time: Field | null, signal: AbortSignal): Promise<Got> {
   const now = Date.now()
@@ -151,7 +154,7 @@ async function load(view: View & { also: string[] }, panel: Panel, fields: Field
   const byTime = over || (panel.kind === 'heat' && !panel.and)
   const ms = step(from, to, (over ? 45 : 28) * (panel.width === 4 ? 2 : 1))
   const metric = (m: Measure) => metricOf({ ...m, field: m.op === 'unique' ? exactOf(fields, m.field) : m.field })
-  const ago = time ? agoOf(panel.before, to - from) : 0
+  const ago = time ? agoOf(panel.before, to - from) : null
   const size = { line: SERIES, bars: SERIES, pie: SERIES, heat: HEAT, top: panel.rows, table: panel.rows, number: 1, text: 1, map: 1 }[panel.kind]
   const ask: Ask = {
     scope: scope(view, time, now, from, to), metric: metric(panel),
@@ -161,19 +164,23 @@ async function load(view: View & { also: string[] }, panel: Panel, fields: Field
   }
   const send = (body: Ask) => api.chart(view.db, body, signal)
   let columns: Cell[] = []
+  let said = ''
   if (panel.and) {
     const field = exactOf(fields, panel.and)
     if (panel.kind === 'heat') {
       // first the columns, so that each row has the same ones
       const first = await send({ ...ask, split: { field, size: HEAT } })
       columns = first.aggregations?.split?.buckets ?? []
-      if (!columns.length) return { data: first, from, to, step: ms, ago, columns }
+      said = warning(first)
+      if (!columns.length) return { data: first, from, to, step: ms, ago, columns, said }
       const kind = fields.find(f => f.name === panel.and)
       ask.and = { field, values: columns.map(c => valueOf(kind, c)) }
     } else ask.and = { field, size: WITHIN }
   }
-  const [data, earlier] = await Promise.all([send(ask), ago ? send({ ...ask, ...(ask.over && { over: { ...ask.over, offset_ms: -ago } }), scope: scope(view, time, now, from - ago, to - ago) }) : undefined])
-  return { data, from, to, step: ms, ago, columns, ...(earlier && { earlier }) }
+  const [data, earlier] = await Promise.all([send(ask), ago ? send({ ...ask, ...(ask.over && { over: { ...ask.over, offset_ms: -agoMs(ago) } }), scope: scope(view, time, now, before(from, ago), before(to, ago)) }) : undefined])
+  const then = earlier ? warning(earlier) : ''
+  said = warning(data) || said || (then && `The time it is compared with: ${then}`)
+  return { data, from, to, step: ms, ago, columns, said, ...(earlier && { earlier }) }
 }
 
 function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }: Props & { got: Got; asTable: boolean; onFilter: (f: Filter) => void }) {
@@ -186,7 +193,7 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
   const onBy = pick(panel.by)
   const range = (from: number, to: number) => change({ range: { from: Math.max(from, got.from), to: Math.min(to, got.to) }, live: false })
   const whole = (c: Charted) => (count ? (c.hits?.total?.value ?? 0) : numberOf({ doc_count: 0, ...(c.aggregations?.m && { m: c.aggregations.m }) }, false))
-  const before = { '': '', same: 'the time before', day: 'the day before', week: 'the week before' }[panel.before]
+  const earlier = { '': '', same: 'the time before', day: 'the day before', week: 'the week before' }[panel.before]
 
   if (panel.kind === 'number') {
     const n = whole(got.data)
@@ -194,7 +201,7 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
     const how = date ? '' : changed(n, then)
     return <>
       <p class={`big ${date ? 'date' : ''}`} title={n === null ? '' : String(n)}>{text(n)}</p>
-      {got.earlier && <p class="soft small">{how ? <><b>{how}</b> {/same|much/.test(how) ? 'as' : 'than'} {before} ({text(then)})</> : `${text(then)} ${before}`}</p>}
+      {got.earlier && <p class="soft small">{how ? <><b>{how}</b> {/same|much/.test(how) ? 'as' : 'than'} {earlier} ({text(then)})</> : `${text(then)} ${earlier}`}</p>}
     </>
   }
 
@@ -221,7 +228,7 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
       return { name: textOf(b), onPick: () => onBy(b), cells: panel.and ? (b.and?.buckets ?? []).map(c => (c.doc_count ? numberOf(c, count) : stacks(panel) ? 0 : null)) : times.map(t => at.get(t) ?? (stacks(panel) ? 0 : null)) }
     })
     const columns = panel.and ? got.columns.map(c => ({ name: textOf(c), title: textOf(c), onPick: () => pick(panel.and)(c) })) : timeColumns(times, got.step, (t, i) => range(t, endOf(times, i, got.step)))
-    return <Heat name={panel.and ? panel.and : (time?.name ?? '')} rows={rows} columns={columns} numbers={!!panel.and} text={text} adds={stacks(panel)} />
+    return <Heat name={panel.and ? panel.and : (time?.name ?? '')} rows={rows} columns={columns} numbers={!!panel.and} text={text} adds={stacks(panel)} date={date} />
   }
 
   const split = panel.by !== ''
@@ -236,16 +243,15 @@ function Shown({ panel, got, palette, asTable, fields, time, change, onFilter }:
   lines.sort((a, b) => at(a.name) - at(b.name))
   const any = lines.flatMap(l => l.points)
   const old = got.earlier?.aggregations?.time?.buckets ?? []
-  // (its bars were asked for where ours begin)
-  const then = old.map(b => ({ ...b, key: b.key + got.ago }))
-  const times = grid([...any, ...then])
+  const times = grid(any)
   const series: Series[] = lines.map(l => {
     const points = new Map(l.points.map(b => [b.key, numberOf(b, count)]))
     return { name: l.name || '(empty)', colour: at(l.name), values: times.map(t => points.get(t) ?? (stacks(panel) ? 0 : null)) }
   })
   if (got.earlier) {
-    const points = new Map(then.map(b => [b.key, numberOf(b, count)]))
-    series.push({ name: before[0]!.toUpperCase() + before.slice(1), colour: -1, values: times.map(t => points.get(t) ?? (stacks(panel) ? 0 : null)) })
+    // (its bars were asked for where ours begin)
+    const then = beside(times, old, got.step, got.ago!).map(b => (b ? numberOf(b, count) : null))
+    series.push({ name: earlier[0]!.toUpperCase() + earlier.slice(1), colour: -1, values: then.map(n => n ?? (stacks(panel) ? 0 : null)) })
   }
   const rest = split && a?.split?.sum_other_doc_count
   const swatch = (c: number) => `swatch ${c < 0 ? 'past' : `b${c}`}`

@@ -8,14 +8,16 @@ import { flatten, readFields, sortOf, timeField, valueOf, usualColumns, show, va
 import { parse, write } from './json.ts'
 import { Follower, lastWords, merge, timeOf, type Hit } from './live.ts'
 import { rolls, simple } from './policy.ts'
-import { drawn, indexOf, ordered } from './esql.ts'
+import { nameFor } from './dbname.ts'
+import { drawn, indexOf, ordered, without } from './esql.ts'
 import { fileName } from './files.ts'
 import { decodeComputed, encodeComputed, taken, used, withComputed } from './computed.ts'
-import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, isMoment, opOf, short, ticks, tidy, WORDS, type Panel } from './panels.ts'
+import { changed, colours, decodePanel, EMPTY, encodePanel, measureName, metricOf, missing, opName, isMoment, opOf, pile, scaleOf, short, suggest, ticks, tidy, WORDS, type Panel } from './panels.ts'
 import { requestAt, type Request } from './requests.ts'
-import { fieldsLike, fits, quoted, wantedAt } from './suggest.ts'
-import { bounds, decodeRange, encodeRange, endOf, fill, names, step, stepName, timeTicks } from './time.ts'
-import { decodeView, encodeView, START, withFilter, words, type View } from './view.ts'
+import { dateOf } from './load.ts'
+import { fieldsLike, fits, looking, quoted, wantedAt } from './suggest.ts'
+import { before, beside, bounds, decodeRange, encodeRange, endOf, fill, names, step, stepName, timeTicks } from './time.ts'
+import { decodeView, encodeView, end, larger, START, withFilter, words, type View } from './view.ts'
 
 test('a link gives the same view', () => {
   const v: View = {
@@ -25,6 +27,21 @@ test('a link gives the same view', () => {
   }
   assert.deepEqual(decodeView(encodeView(v)), v)
   assert.deepEqual(decodeView(encodeView(START)), START)
+})
+
+test('ends of a range keep all their digits', () => {
+  const long = '9007199254740993'
+  assert.deepEqual([end(long), end(`+${long}`), end('5'), end(' -2.5 '), end(''), end('x')], [long, long, 5, -2.5, null, null])
+  const v: View = { ...START, filters: [{ op: 'between', field: 'n', from: long, to: end(long) }] }
+  assert.deepEqual(decodeView(encodeView(v)), v)
+  assert.deepEqual(decodeView('#f=["between","a","x",null]&f=["between","a",1,"2"]').filters, [])
+  assert.ok(larger(long, 9007199254740992) && !larger(9007199254740992, long) && !larger(long, long) && larger(2.5, 2) && !larger(null, 1) && larger(long, 2.5))
+})
+
+test('databases behind one server have names of their own', () => {
+  assert.equal(nameFor('http://localhost:9200/', '', []), 'localhost:9200')
+  assert.equal(nameFor('http://localhost:9200', 'ssh://me@web', ['other']), 'web')
+  assert.equal(nameFor('http://localhost:9201', 'me@web', ['web']), 'web localhost:9201')
 })
 
 test('a broken link does not break the page', () => {
@@ -196,6 +213,61 @@ test('a list ends only where nothing comes', () => {
   for (const other of [says(true, true), says(true, false), says(true, false, true)]) assert.doesNotMatch(other, /That is all/)
 })
 
+test('no bar is there twice when the clocks jump', () => {
+  const [hour, at] = [3_600_000, (text: string) => Date.parse(text)]
+  const rising = (all: { at: number }[]) => all.every((b, i) => !i || b.at > all[i - 1]!.at)
+  inZone('Europe/Berlin', () => {
+    const bars = fill(new Map(), at('2026-03-28T23:00Z'), at('2026-03-29T04:00Z'), hour)
+    assert.ok(rising(bars) && bars.length === 5, bars.map(b => new Date(b.at).toISOString()).join())
+  })
+  for (const zone of ['America/New_York', 'Pacific/Apia', 'Australia/Lord_Howe']) inZone(zone, () => {
+    for (const from of ['2026-03-07T00:00Z', '2011-12-28T00:00Z', '2026-10-02T00:00Z']) for (const ms of [hour, 24 * hour]) assert.ok(rising(fill(new Map(), at(from), at(from) + 72 * hour, ms)), zone)
+  })
+})
+
+test('a day before is the same time of the day', () => {
+  const [hour, at] = [3_600_000, (text: string) => Date.parse(text)]
+  inZone('Europe/Berlin', () => {
+    assert.equal(before(at('2026-03-29T07:00Z'), { days: 1 }), at('2026-03-28T08:00Z'))
+    assert.equal(before(at('2026-04-02T07:00Z'), { days: 7 }), at('2026-03-26T08:00Z'))
+    assert.equal(before(5000, { ms: 1000 }), 4000)
+    // each hour of the day without a second hour beside the same one of the day before
+    const times = fill(new Map(), at('2026-03-28T23:00Z'), at('2026-03-29T22:00Z'), hour).map(b => b.at)
+    const old = Array.from({ length: 24 }, (_, i) => ({ key: at('2026-03-27T23:00Z') + i * hour }))
+    const then = beside(times, old, hour, { days: 1 }).map(b => new Date(b!.key).getHours())
+    assert.deepEqual(then, times.map(t => new Date(t).getHours()))
+    assert.equal(then.length, 23)
+  })
+  assert.deepEqual(beside([10, 20, 30], [{ key: 5 }, { key: 25 }], 10, { ms: 5 }), [{ key: 5 }, undefined, { key: 25 }])
+})
+
+test('the indices of a question', () => {
+  assert.equal(indexOf('FROM "logs-*" METADATA _id | LIMIT 1'), 'logs-*')
+  assert.equal(indexOf('SET a=1; FROM logs | LIMIT 1'), 'logs')
+  assert.equal(indexOf('/* x */ SET time_zone = "a;b"; set b = 2 ;\nFROM logs'), 'logs')
+  // (nobody can tell, and the page says so)
+  for (const q of ['FROM a, (FROM b | LIMIT 1)', 'SHOW INFO', 'ROW a = 1', 'SET a=1 FROM logs']) assert.equal(indexOf(q), '', q)
+  assert.ok(without(' show info') && without('ROW a = 1') && !without('FROM a') && !without('SET a=1; FROM a'))
+})
+
+test('a time that is none is not made one', () => {
+  for (const t of ['2027-01-01T10:00:99Z', '2027-01-01T10:00:61Z', '2027-01-01T10:00:00+99:99', '2027-01-01T10:00:00+05:75']) assert.equal(dateOf(t), null, t)
+  assert.equal(dateOf('2027-01-01T10:00:00+05:45'), '2027-01-01T04:15:00.000Z')
+})
+
+test('values are looked for as their type allows', () => {
+  const f = (type: string): Field => ({ name: 'a', type, exact: 'a', nanos: false })
+  assert.equal(looking(f('keyword'), 'web-1'), 'a:web\\-1*')
+  assert.deepEqual([looking(f('long'), '-7'), looking(f('boolean'), 't'), looking(f('ip'), ' ')], ['a:"-7"', '', ''])
+  const ip = (text: string) => looking(f('ip'), text)
+  const one = (low: string, high: string) => `(a >= "${low}" and a <= "${high}")`
+  assert.equal(ip('10.0.'), one('10.0.0.0', '10.0.255.255'))
+  assert.equal(ip('10.0.0.1'), [one('10.0.0.1', '10.0.0.1'), one('10.0.0.10', '10.0.0.19'), one('10.0.0.100', '10.0.0.199')].join(' or '))
+  assert.equal(ip('25'), [one('25.0.0.0', '25.255.255.255'), one('250.0.0.0', '255.255.255.255')].join(' or '))
+  assert.equal(ip('10.0.0.200'), one('10.0.0.200', '10.0.0.200'))
+  assert.deepEqual([ip('10.0.0.0/16'), ip('fe80::1'), ip('fe80:'), ip('x.1'), ip('300.1')], ['a:"10.0.0.0/16"', 'a:"fe80::1"', '', '', ''])
+})
+
 test('the time before stands on the same bars', () => {
   const at = (h: number, m: number) => Date.UTC(2027, 0, 1, h, m)
   const [from, to, ms] = [at(10, 7), at(15, 20), 300_000]
@@ -354,7 +426,7 @@ test('what can be completed', () => {
   for (const t of ['', 'a ', 'message:x', '@timestamp:2', '"some wor', 'unknown:x', 'level:>5']) assert.equal(at(t), null, t)
   assert.equal(quoted('error'), 'error')
   assert.equal(quoted('a b"c'), '"a b\\"c"')
-  assert.equal(quoted('AND'), '"AND"')
+  for (const word of ['AND', 'or', 'and', 'Not']) assert.equal(quoted(word), `"${word}"`)
   assert.equal(quoted('node-1'), '"node-1"')
   assert.deepEqual(fieldsLike(fields, 'na').map(x => x.name), ['host.name'])
   const other = [f('уровень'), f('größe', 'long')]
@@ -512,4 +584,45 @@ test('every percentile has a name', () => {
   assert.deepEqual([50, 90, 99.9].map(percent => measureName(opOf({ op: 'percentile', field: 'ms', percent }))), ['Median of ms', '90th percentile of ms', '99.9th percentile of ms'])
   assert.deepEqual([metricOf({ op: 'p90' as 'p95', field: 'ms' }), metricOf({ op: 'avg', field: 'ms' })], [{ op: 'percentile', field: 'ms', percent: 90 }, { op: 'avg', field: 'ms' }])
   assert.equal(opName('unheard'), 'unheard')
+})
+
+test('a place or a range has no most frequent values', () => {
+  const caps = { fields: Object.fromEntries(['location:geo_point', 'area:geo_shape', 'hours:date_range', 'sizes:histogram', 'name:keyword', 'on:boolean', 'n:unsigned_long'].map(x => x.split(':')).map(([name, type]) => [name, { [type!]: { type: type!, aggregatable: true } }])) }
+  const fields = readFields(caps)
+  assert.deepEqual(fields.filter(f => f.exact).map(f => f.name), ['n', 'name', 'on'])
+  const panels = suggest(fields, false)
+  assert.ok(panels.some(p => p.kind === 'map' && p.by === 'location'))
+  assert.ok(panels.every(p => p.kind === 'map' || !['location', 'area', 'hours', 'sizes'].includes(p.by || p.field)), JSON.stringify(panels))
+  assert.ok(panels.some(p => p.kind === 'top' && p.by === 'name'))
+})
+
+test('a panel says what does not fit it', () => {
+  assert.equal(missing({ ...EMPTY, kind: 'text', text: 'a'.repeat(12_345) }), 'The text is too long: 12,345 of 10,000 letters')
+  assert.equal(missing({ ...EMPTY, kind: 'text', text: 'a'.repeat(WORDS) }), '')
+  for (const kind of ['line', 'bars'] as const) assert.deepEqual([missing({ ...EMPTY, kind }, false), missing({ ...EMPTY, kind }, true)], ['These documents have no time', ''])
+  const heat: Panel = { ...EMPTY, kind: 'heat', by: 'a' }
+  assert.deepEqual([missing(heat, false), missing({ ...heat, and: 'b' }, false), missing(EMPTY, false)], ['These documents have no time', '', ''])
+})
+
+test('parts below zero go down from zero', () => {
+  const parts = (...v: (number | null)[]) => pile(v).map(p => [p.at, p.from, p.to, p.last])
+  assert.deepEqual(parts(3, -2), [[0, 0, 3, true], [1, 0, -2, true]])
+  assert.deepEqual(parts(-1, 4, null, 0, -2, 1), [[1, 0, 4, false], [5, 4, 5, true], [0, 0, -1, false], [4, -1, -3, true]])
+  assert.deepEqual(parts(null, 0), [])
+})
+
+test('the scale of a heat map', () => {
+  assert.deepEqual([scaleOf([5, 9], false), scaleOf([-5, 9], false), scaleOf([1.7e12, 1.8e12], true)], [[0, 9], [-5, 9], [1.7e12, 1.8e12]])
+})
+
+test('no number is not zero in the bars of ES|QL', () => {
+  const columns = [{ name: 'host', type: 'keyword' }, { name: 'ms', type: 'double' }]
+  const got = drawn({ columns, values: [['a', 2], ['b', null], ['c', 0]] })
+  assert.deepEqual(got?.kind === 'bars' && got.bars.map(b => b.n), [2, null, 0])
+  assert.equal(drawn({ columns, values: [['a', null], ['b', null]] }), null)
+})
+
+test('a formula of a large whole number stays in the address', () => {
+  const made = { name: 'big', formula: 'n * 2', type: 'double', zone: '', from: [['n', 'unsigned'], ['d', 'date']] } as Parameters<typeof encodeComputed>[0]
+  assert.deepEqual(decodeComputed(encodeComputed(made)), made)
 })

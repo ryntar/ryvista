@@ -24,6 +24,9 @@ const FAMILIES: [string, Set<string>][] = [
   ['text', new Set(['text', 'match_only_text'])],
 ]
 
+/** Types whose values can be counted one by one. A place, a range or a histogram can be measured, but has no most frequent values. */
+const COUNTED = /^(keyword|constant_keyword|wildcard|counted_keyword|flattened|boolean|ip|version|date|date_nanos|long|integer|short|byte|unsigned_long|double|float|half_float|scaled_float)$/
+
 export function readFields(caps: Caps): Field[] {
   const all = caps.fields ?? {}
   // (every object has a `constructor`, and a field may be called so too)
@@ -37,7 +40,7 @@ export function readFields(caps: Caps): Field[] {
     if (parent && !Object.values(parent).some(t => t.type === 'object' || t.type === 'nested')) continue
     const family = FAMILIES.find(([, all]) => kinds.every(t => all.has(t.type)))?.[0]
     const type = family === 'date' ? family : kinds.length === 1 ? kinds[0]!.type : family ?? 'mixed'
-    const aggregatable = kinds.every(t => t.aggregatable) && type !== 'mixed'
+    const aggregatable = kinds.every(t => t.aggregatable) && COUNTED.test(type)
     const beside = Object.values(at(`${name}.keyword`) ?? {})
     const exact = aggregatable ? name : beside.length && beside.every(t => t.aggregatable) ? `${name}.keyword` : null
     out.push({ name, type, exact, nanos: kinds.some(t => t.type === 'date_nanos'), ...(kinds.length > 1 && type === 'double' && { uneven: true as const }) })

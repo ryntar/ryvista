@@ -2,10 +2,28 @@ import { COMPUTED, decodeComputed, encodeComputed, type Computed } from './compu
 import { decodePanel, encodePanel, PANELS, type Panel } from './panels.ts'
 import { decodeRange, encodeRange, type Range } from './time.ts'
 
+/** An end of a range. A whole number with more digits than a program can count with stays a text. */
+export type End = number | string | null
+
+const LONG = /^-?\d{16,20}$/
+/** What someone has written as an end. */
+export function end(text: string): End {
+  const t = text.trim().replace(/^\+/, '')
+  if (t === '' || Number.isNaN(Number(t))) return null
+  return LONG.test(t) && !Number.isSafeInteger(Number(t)) ? t : Number(t)
+}
+/** Whether the first one is larger than the second. */
+export function larger(a: End, b: End): boolean {
+  if (a === null || b === null) return false
+  const whole = (x: End) => (typeof x === 'string' || Number.isInteger(x) ? BigInt(x!) : null)
+  const [x, y] = [whole(a), whole(b)]
+  return x !== null && y !== null ? x > y : Number(a) > Number(b)
+}
+
 export type Filter =
   | { op: 'is' | 'is_not'; field: string; value: string | number | boolean }
   | { op: 'one_of'; field: string; values: (string | number | boolean)[] }
-  | { op: 'between'; field: string; from: number | null; to: number | null; /** `to` itself no longer belongs to it. */ below?: true }
+  | { op: 'between'; field: string; from: End; to: End; /** `to` itself no longer belongs to it. */ below?: true }
   /** A part of a map. */
   | { op: 'within'; field: string; top: number; left: number; bottom: number; right: number }
   | { op: 'exists' | 'missing'; field: string }
@@ -108,8 +126,8 @@ function filter(text: string): Filter | null {
     if ((op === 'like' || op === 'unlike') && typeof value === 'string' && typeof to === 'boolean') return { op, field, pattern: value, words: to }
     const edges = [value, to, ...rest]
     if (op === 'within' && edges.length === 4 && edges.every(x => typeof x === 'number')) return { op, field, top: edges[0]!, left: edges[1]!, bottom: edges[2]!, right: edges[3]! }
-    const end = (x: unknown) => x === null || typeof x === 'number'
-    if (op === 'between' && end(value) && end(to) && !(value === null && to === null)) return { op, field, from: value as number | null, to: to as number | null, ...(rest[0] === true && to !== null && { below: true as const }) }
+    const isEnd = (x: unknown): x is End => x === null || typeof x === 'number' || (typeof x === 'string' && LONG.test(x))
+    if (op === 'between' && isEnd(value) && isEnd(to) && !(value === null && to === null)) return { op, field, from: value, to, ...(rest[0] === true && to !== null && { below: true as const }) }
   } catch { /* a link that was cut off */ }
   return null
 }

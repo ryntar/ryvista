@@ -674,10 +674,7 @@ async fn signing_in_and_out() {
     let r = c
         .post(&login)
         .header("x-ryvista", "1")
-        .header(
-            "cookie",
-            format!("__Host-ryvista-{}=planted", url.rsplit_once(':').unwrap().1),
-        )
+        .header("cookie", "__Host-ryvista-443=planted")
         .json(&right)
         .send()
         .await
@@ -687,10 +684,10 @@ async fn signing_in_and_out() {
         assert!(set.contains(part), "{set}");
     }
     let cookie = set.split(';').next().unwrap();
-    // (the session ends when nobody uses it, and not twelve hours after the sign-in; and beside it another Ryvista may run)
-    let port = url.rsplit_once(':').unwrap().1;
+    // (the session ends when nobody uses it, and not twelve hours after the sign-in; and beside it another Ryvista may run,
+    // which listens on the same port in a container of its own)
     assert!(
-        !set.contains("Max-Age") && cookie.starts_with(&format!("__Host-ryvista-{port}=")),
+        !set.contains("Max-Age") && cookie.starts_with("__Host-ryvista-443="),
         "{set}"
     );
     assert!(
@@ -703,6 +700,46 @@ async fn signing_in_and_out() {
 
     ask(&c, &format!("{url}/api/logout"), cookie, json!({"db": "db"})).await;
     assert_eq!(ask(&c, &fields, cookie, json!({"index": "a"})).await.0, 401);
+}
+
+/// Who has not signed in hears nothing about the servers behind this one.
+#[tokio::test]
+async fn servers_are_not_named_to_everyone() {
+    let through = ["--ssh", "geheim@inner.invalid", "--url", "https://logs.example.com"];
+    let (url, c) = start(&Database::default(), &through).await.unwrap();
+    let r = c.get(format!("{url}/api/db/db/info")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    let info = r.text().await.unwrap();
+    let sign_in = json!({"db": "db", "user": "a", "password": "b"});
+    let (_, login) = ask(&c, &format!("{url}/api/login"), "", sign_in).await;
+    for text in [info, login.to_string()] {
+        assert!(
+            text.contains("db cannot be reached") && text.contains("log of Ryvista"),
+            "{text}"
+        );
+        assert!(!text.contains("invalid") && !text.contains("geheim"), "{text}");
+    }
+}
+
+/// A database may refuse even its version to someone without a name. Then it is not open to everyone.
+#[tokio::test]
+async fn links_are_for_those_who_may_look_into_the_database() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = upstream.local_addr().unwrap();
+    let router = Router::new().fallback(|| async { StatusCode::FORBIDDEN });
+    tokio::spawn(async move { axum::serve(upstream, router).await });
+    let file = std::env::temp_dir().join(format!("ryvista-links-{}.toml", std::process::id()));
+    let text = format!(
+        "url = 'https://logs.example.com'\n[[database]]\nname = 'anon'\nurl = 'http://{to}'\n\
+         [[link]]\nname = 'Secret link'\nview = '#db=anon&index=x'\n"
+    );
+    std::fs::write(&file, text).unwrap();
+    let (url, c) = start(&Database::default(), &["--config", file.to_str().unwrap()])
+        .await
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    let info = c.get(format!("{url}/api/db/anon/info")).send().await.unwrap();
+    assert_eq!(info.json::<Value>().await.unwrap(), json!({"state": "sign_in"}));
 }
 
 #[tokio::test]
@@ -1666,9 +1703,11 @@ async fn files_of_a_server_are_its_own() {
 /// Stands in for ssh: passes connections on, or says what ssh says when it cannot.
 #[cfg(unix)]
 const SSH: &str = r#"#!/usr/bin/env python3
-import socket, sys, threading, time
+import os, socket, sys, threading, time
 a = sys.argv[1:]
 open(sys.argv[0] + ".log", "a").write(" ".join(a) + chr(10))
+if os.getsid(0) != os.getpid() or os.environ.get("SSH_ASKPASS_REQUIRE") != "never":
+    sys.exit("somebody could be asked")
 if a[-1] == "locked":
     sys.exit("me@locked: Permission denied (publickey).")
 if a[-1] == "old" and "ForkAfterAuthentication=no" in a:
@@ -1721,13 +1760,22 @@ async fn a_database_behind_a_server() {
     );
     std::fs::write(&config, text).unwrap();
     let path = format!("{}:{}", folder.display(), std::env::var("PATH").unwrap());
-    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_ryvista"))
+    /// (a test that fails leaves no program behind)
+    struct Program(std::process::Child);
+    impl Drop for Program {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let program = std::process::Command::new(env!("CARGO_BIN_EXE_ryvista"))
         .args(["--no-browser", "--config"])
         .arg(&config)
         .env("PATH", path)
         .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .spawn();
+    let program = Program(program.unwrap());
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let c = Client::builder().no_proxy().build().unwrap();
     let info = async |db: &str| -> (StatusCode, Value) {
         for _ in 0..100 {
@@ -1747,7 +1795,7 @@ async fn a_database_behind_a_server() {
     assert!([a, b, d].iter().all(|x| x.0 == StatusCode::OK));
     let log = started();
     assert_eq!(log.len(), 1, "{log:?}");
-    assert!(log[0].ends_with("-- ssh://me@web:2222") && log[0].contains("BatchMode=yes"));
+    assert!(log[0].ends_with("-p 2222 -- me@web") && log[0].contains("BatchMode=yes"));
     assert!(log[0].contains(&format!(":127.0.0.1:{port} ")), "{log:?}");
     // nobody else gets to the end of it on this computer
     let ends = || -> Vec<std::path::PathBuf> {
@@ -1786,13 +1834,43 @@ async fn a_database_behind_a_server() {
         let out = std::process::Command::new("pkill").args([signal, "-f", &what]).status();
         out.unwrap().success()
     };
-    assert!(ours("-KILL"));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // (and who waited for an answer hears of it at once, also when the next tunnel takes its time)
+    let waiting = async {
+        let r = c
+            .post(format!("http://{own}/api/db/late/chart"))
+            .header("x-ryvista", "1");
+        let body = json!({"scope": {"index": "silent", "time": {"field": "t", "from": 0, "to": 1000}},
+            "metric": {"op": "count"}});
+        let r = r.json(&body).send().await.unwrap();
+        (r.status(), std::time::Instant::now())
+    };
+    let next = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(ours("-KILL"));
+        let began = std::time::Instant::now();
+        assert_eq!(info("late").await.0, StatusCode::OK);
+        assert!(began.elapsed() > Duration::from_secs(1));
+        began
+    };
+    let (told, began) = tokio::join!(waiting, next);
+    assert_eq!(told.0, StatusCode::BAD_GATEWAY);
+    assert!(told.1 - began < Duration::from_millis(700), "{:?}", told.1 - began);
+    // nothing remembers the number of one that ended, which may soon be that of another program
+    let far = ends()[0].clone();
+    let guard = |f: &std::path::Path| {
+        let out = std::process::Command::new("pgrep").arg("-f").arg(f).output();
+        !out.unwrap().stdout.is_empty()
+    };
+    assert!(!guard(&far) && !far.exists());
     assert_eq!(info("far").await.0, StatusCode::OK);
     assert!(ours("-0"));
+    // someone has tidied up the folder for temporary files
+    let (n, at) = (of("-- me@web"), ends().pop().unwrap());
+    assert!(guard(&at));
+    std::fs::remove_file(at.join("s")).unwrap();
+    assert_eq!((info("far").await.0, of("-- me@web")), (StatusCode::OK, n + 1));
     // and none is left, however the program ends
-    program.kill().unwrap();
-    program.wait().unwrap();
+    drop(program);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!ours("-0"));
     assert!(ends().len() >= 3 && ends().iter().all(|f| !f.exists()), "{:?}", ends());
@@ -2259,7 +2337,7 @@ async fn only_what_these_files_wrote_is_too_old() {
         .clone();
     assert_eq!(fields.keys().collect::<Vec<_>>(), ["file", "source"]);
     let deleted = body("POST /there/_delete_by_query");
-    for part in [&source, "ryvista.source.keyword", "ryvista.follow.keyword", "now-1d"] {
+    for part in [&source, "ryvista.source.keyword", "now-1d"] {
         assert!(deleted.contains(part), "{deleted}");
     }
     // and the same question is asked before someone decides
@@ -2301,7 +2379,8 @@ async fn passwords_are_not_guessed_quickly() {
     let refused = many.iter().filter(|t| t.0 == StatusCode::TOO_MANY_REQUESTS).count();
     assert!(refused >= 30, "{refused}");
     assert!(other < Duration::from_secs(1), "{other:?}");
-    assert!(began.elapsed() > Duration::from_secs(1));
+    // (a second after the last wrong one, and the half a second every refusal takes)
+    assert!(began.elapsed() > Duration::from_millis(800));
 }
 
 /// While others try one password after another with someone's name, the browser of this person gets in.

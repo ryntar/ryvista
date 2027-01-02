@@ -4,18 +4,23 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use serde::{Serialize, de::DeserializeOwned};
 
 /// What the file has, or nothing yet. With it what people have to know, when there is a file nobody can read any longer.
 pub fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, Option<String>), String> {
-    let found = fs::read(path).map_err(|e| (e.kind() == ErrorKind::NotFound, e.to_string()));
-    let found = found.and_then(|text| serde_json::from_slice(&text).map_err(|e| (false, e.to_string())));
-    match found {
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((T::default(), None)),
+        // (what is in it may be whole: it is there again when the disk is, or when someone sets its rights right)
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    match serde_json::from_slice(&text) {
         Ok(data) => Ok((data, None)),
-        Err((true, _)) => Ok((T::default(), None)),
-        Err((_, why)) => {
+        Err(why) => {
             // (nothing is thrown away: someone may want to mend it)
             let kept = aside(path).map_err(|e| format!("{}: {why}, and {e}", path.display()))?;
             let text = format!(
@@ -26,6 +31,35 @@ pub fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, Option<Str
             eprintln!("ryvista: {text}");
             Ok((T::default(), Some(text)))
         }
+    }
+}
+
+/// Why something cannot be written down, for as long as it cannot.
+#[derive(Default)]
+pub struct Trouble(Mutex<Option<(String, Instant)>>);
+
+/// The same trouble is printed again after this.
+const AGAIN: Duration = Duration::from_secs(60);
+
+impl Trouble {
+    /// Prints it when it is new, and then once a minute, however often it is tried.
+    pub fn of(&self, r: &Result<(), String>) {
+        let mut last = self.0.lock().unwrap();
+        let Err(e) = r else {
+            *last = None;
+            return;
+        };
+        if !last
+            .as_ref()
+            .is_some_and(|(text, at)| text == e && at.elapsed() < AGAIN)
+        {
+            eprintln!("ryvista: {e}");
+            *last = Some((e.clone(), Instant::now()));
+        }
+    }
+
+    pub fn text(&self) -> Option<String> {
+        self.0.lock().unwrap().as_ref().map(|(text, _)| text.clone())
     }
 }
 
@@ -143,6 +177,11 @@ mod tests {
             assert_eq!(fs::read_to_string(folder.join(name)).unwrap(), name);
         }
         assert_eq!(read::<u32>(&path).unwrap(), (0, None));
+        // one that cannot be read now stays where it is (a folder is none for anybody, also for root)
+        fs::create_dir(&path).unwrap();
+        assert!(read::<u32>(&path).is_err() && path.is_dir());
+        assert!(!folder.join("a.json.broken-3").exists());
+        fs::remove_dir(&path).unwrap();
         let held = only(&path).unwrap();
         assert!(held.is_some() && only(&path).unwrap().is_none());
         drop(held);

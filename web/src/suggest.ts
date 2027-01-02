@@ -1,4 +1,6 @@
 import type { Field } from './fields.ts'
+import { isIp } from './load.ts'
+import { isNumber } from './panels.ts'
 
 /** What could be completed at the cursor: the name of a field, or a value of one. */
 export type Wanted = { kind: 'field'; from: number; text: string } | { kind: 'value'; from: number; text: string; field: Field }
@@ -40,6 +42,29 @@ export function fieldsLike(fields: Field[], text: string): Field[] {
 }
 
 /** A value as the query language takes it. */
-export const quoted = (v: string) => (/^[\p{L}\p{N}_.]+$/u.test(v) && !/^(AND|OR|NOT)$/.test(v) ? v : `"${v.replace(/[\\"]/g, '\\$&')}"`)
+export const quoted = (v: string) => (/^[\p{L}\p{N}_.]+$/u.test(v) && !/^(and|or|not)$/i.test(v) ? v : `"${v.replace(/[\\"]/g, '\\$&')}"`)
 /** The beginning of a value, as a query. */
-export const beginning = (field: string, text: string) => `${field}:${text.replace(/[^\p{L}\p{N}_]/gu, '\\$&')}*`
+const beginning = (field: string, text: string) => `${field}:${text.replace(/[^\p{L}\p{N}_]/gu, '\\$&')}*`
+
+/** The addresses that begin with what was written, as a query. Of version 6 only a whole one can be asked for. */
+function addresses(field: string, text: string): string {
+  const between = (low: number[], high: number[]) => `(${field} >= "${low.join('.')}" and ${field} <= "${high.join('.')}")`
+  const parts = text.split('.')
+  const last = parts.pop()!
+  const whole = parts.map(Number)
+  if (parts.length > 3 || !parts.every(p => /^\d{1,3}$/.test(p)) || whole.some(n => n > 255) || !/^\d{0,3}$/.test(last)) return /\/\d+$/.test(text) || isIp(text) ? `${field}:"${text}"` : ''
+  const ends = (low: number, high: number) => between([...whole, low, 0, 0, 0].slice(0, 4), [...whole, high, 255, 255, 255].slice(0, 4))
+  if (!last) return whole.length ? ends(0, 255) : ''
+  // (1 may be 1, 10 to 19, or 100 to 199)
+  const n = Number(last)
+  const ways = (last[0] === '0' ? [[n, n]] : [[n, n], [n * 10, n * 10 + 9], [n * 100, n * 100 + 99]]) as [number, number][]
+  return ways.filter(([low]) => low < 256).map(([low, high]) => ends(low, Math.min(high, 255))).join(' or ')
+}
+
+/** Which values of a field someone may mean who has written this, as a query. Empty: that cannot be asked, and what comes is looked through here. */
+export function looking(f: Field, text: string): string {
+  const [t, at] = [text.trim(), f.exact ?? f.name]
+  if (!t || f.type === 'boolean') return ''
+  // (the digits of a number are not looked for by their beginning)
+  return isNumber(f) ? `${at}:${quoted(t)}` : f.type === 'ip' ? addresses(at, t) : beginning(at, t)
+}

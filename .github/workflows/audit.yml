@@ -12,10 +12,11 @@ on:
 permissions:
   contents: read
 
+# (two jobs: what is found in one of them must not hide the other)
 jobs:
-  audit:
+  page:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -25,9 +26,16 @@ jobs:
           node-version: 24
       - run: npm audit
         working-directory: web
+
+  program:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: develop
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
       - run: cargo install cargo-audit --locked --version 0.23.0
-      - if: always()
-        run: cargo audit
+      - run: cargo audit

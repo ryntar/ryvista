@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 
 use crate::{
     alerts::{Notice, now},
+    lines::number,
     send::{self, Target},
     server::App,
 };
@@ -198,6 +199,14 @@ fn together(news: &[Notice], now: i64) -> Option<Notice> {
     Some(out)
 }
 
+/// The same for each time these are sent, whenever that is: who gets them twice can know it.
+fn id(news: &[Notice]) -> String {
+    let all: String = (news.iter())
+        .map(|n| format!("{}\n{}\n{}\n", n.at, n.title, n.text))
+        .collect();
+    format!("{:016x}", number(all.as_bytes()))
+}
+
 /// Sends these, sooner or later.
 pub fn send_all(app: &Arc<App>, letters: Vec<u64>) {
     for id in letters {
@@ -212,7 +221,7 @@ pub fn go_on(app: &Arc<App>) {
 
 async fn deliver(app: Arc<App>, id: u64) {
     let letters = &app.alerts.letters;
-    let mut tries = 0;
+    let (mut tries, mut unsure) = (0, 0);
     loop {
         let Some((target, alert)) = letters.with(id, |l| (l.target.clone(), l.alert.clone())) else {
             return;
@@ -224,15 +233,26 @@ async fn deliver(app: Arc<App>, id: u64) {
                 l.sending = l.news.len();
                 let goes = l.goes_to(target.boxes());
                 let notice = together(&l.news, now()).filter(|_| goes);
-                notice.map(|notice| (target, l.to.clone(), l.who(), notice))
+                notice.map(|notice| (target, l.to.clone(), l.who(), notice, self::id(&l.news)))
             })?
         });
-        let Some((target, to, who, notice)) = next else {
+        let Some((target, to, who, notice, key)) = next else {
             letters.drop(id);
             return app.alerts.new_to_keep();
         };
         let changed = letters.changed.notified();
-        match send::send(&target, &to, &notice).await {
+        let sent = send::send(&target, &to, &notice, &key).await;
+        unsure += u32::from(sent.as_ref().is_err_and(|e| e.unsure));
+        match sent {
+            // (it has the message, and never says so: nobody wants the same one all day)
+            Err(e) if e.unsure && unsure >= 2 => {
+                let text = format!("{who} got a message twice and did not say that it has it: {}", e.text);
+                app.alerts.note(&alert, text);
+                if letters.arrived(id) {
+                    return;
+                }
+                (tries, unsure) = (0, 0);
+            }
             Ok(()) => {
                 if tries >= SAID {
                     app.alerts.note(&alert, format!("{who} was told at last"));
@@ -242,9 +262,9 @@ async fn deliver(app: Arc<App>, id: u64) {
                 if all {
                     return;
                 }
-                tries = 0;
+                (tries, unsure) = (0, 0);
             }
-            Err(e) => {
+            Err(send::Failed { text: e, .. }) => {
                 letters.with(id, |l| l.sending = 0);
                 tries += 1;
                 if now() - notice.at > OLD {
@@ -340,6 +360,23 @@ mod tests {
             let goes = l.goes_to(now.into_iter().map(String::from).collect());
             assert_eq!(goes.then_some(l.to.as_str()), to);
         }
+    }
+
+    /// Someone else may get the name of a target, and nothing that was for the first one.
+    #[test]
+    fn nothing_waits_for_a_target_that_is_gone() {
+        let all = Letters::default();
+        all.add("w", "", &[String::new()], "a", news("rings", 0));
+        all.add("x", "", &[String::new()], "a", news("rings", 0));
+        all.target_removed("w");
+        assert_eq!(all.of("a").iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), ["x"]);
+    }
+
+    #[test]
+    fn the_same_message_is_known_again() {
+        let (a, b) = (news("rings", 0), news("is over", 1));
+        assert_eq!(id(std::slice::from_ref(&a)), id(std::slice::from_ref(&a)));
+        assert_ne!(id(std::slice::from_ref(&a)), id(&[a, b]));
     }
 
     #[test]

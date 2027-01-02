@@ -1,6 +1,6 @@
 import type { Cell, Part } from './api.ts'
 import { numberOf } from './api.ts'
-import { measureName, short, type Measure, type Panel } from './panels.ts'
+import { measureName, scaleOf, short, type Measure, type Panel } from './panels.ts'
 import { moment, names } from './time.ts'
 
 export type Key = string | number
@@ -11,24 +11,28 @@ const named = (text: string) => text || '(empty)'
 export function Pie(p: { parts: { name: string; n: number; colour: number; onPick: () => void }[]; whole: number; text: (n: number) => string }) {
   const parts = p.parts.filter(x => x.n > 0)
   const sum = parts.reduce((s, x) => s + x.n, 0)
-  if (!sum) return <p class="soft small">Nothing found</p>
+  // (a ring has no place for what is below zero: it stands in the list, without a share)
+  const below = p.parts.filter(x => x.n < 0)
+  if (!sum && !below.length) return <p class="soft small">Nothing found</p>
   // (a document with several values is in several parts, and then there may be less in the whole than in the parts)
-  const whole = Math.max(p.whole, sum)
-  const rest = whole - sum
+  const whole = below.length ? sum : Math.max(p.whole, sum)
+  const rest = below.length ? 0 : whole - sum
   const all = [...parts.map(x => ({ n: x.n, kind: `s${x.colour}`, name: named(x.name) })), ...(rest > whole / 1e6 ? [{ n: rest, kind: 'rest', name: 'Everything else' }] : [])]
   const share = (n: number) => { const of = (n / whole) * 100; return of >= 1 ? `${Math.round(of)}%` : '<1%' }
   let from = 0
   return (
     <div class="pie">
-      <svg viewBox="-50 -50 100 100" role="img" aria-label={all.map(x => `${x.name} ${share(x.n)}`).join(', ')}>
+      {sum > 0 && <svg viewBox="-50 -50 100 100" role="img" aria-label={all.map(x => `${x.name} ${share(x.n)}`).join(', ')}>
         {all.map(x => {
           const [a, b] = [from / whole, (from += x.n) / whole]
           return <path key={x.name} class={x.kind} d={ring(a, b)} fill-rule="evenodd"><title>{`${x.name}: ${p.text(x.n)} (${share(x.n)})`}</title></path>
         })}
-      </svg>
+      </svg>}
       <ul>
         {parts.map(x => <li key={x.name}><button class="quiet" title={`Only ${named(x.name)}`} onClick={x.onPick}><span class={`swatch b${x.colour}`} /><span class="name">{named(x.name)}</span><span class="soft">{share(x.n)}</span><b>{p.text(x.n)}</b></button></li>)}
         {rest > whole / 1e6 && <li><span class="line-of"><span class="swatch rest" /><span class="name soft">Everything else</span><span class="soft">{share(rest)}</span><b>{p.text(rest)}</b></span></li>}
+        {below.map(x => <li key={x.name}><button class="quiet" title={`Only ${named(x.name)}`} onClick={x.onPick}><span class="swatch rest" /><span class="name">{named(x.name)}</span><b>{p.text(x.n)}</b></button></li>)}
+        {below.length > 0 && <li class="soft small">The ring has only the parts above zero</li>}
       </ul>
     </div>
   )
@@ -54,10 +58,12 @@ export function Heat(p: {
   numbers: boolean; text: (n: number | null) => string
   /** They can be added: then 0 is the same as nothing there. Of an average it is a number as any other. */
   adds: boolean
+  /** The values are moments. */
+  date: boolean
 }) {
   const all = p.rows.flatMap(r => r.cells).filter(n => n !== null)
   if (!all.length) return <p class="soft small">Nothing found</p>
-  const [low, high] = [Math.min(0, ...all), Math.max(...all)]
+  const [low, high] = scaleOf(all, p.date)
   const below = p.columns.flatMap((c, i) => (c.name === null ? [] : [{ ...c, i, name: c.name }]))
   const first = below[0]?.i ?? p.columns.length
   return (

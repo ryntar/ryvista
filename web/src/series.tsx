@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { short, ticks } from './panels.ts'
+import { pile, short, ticks } from './panels.ts'
 import { endOf, moment, names, timeTicks } from './time.ts'
 
 /** `null`: there was nothing to measure at that time. The colour -1: the time that is compared with, always a line. */
@@ -34,9 +34,11 @@ export function SeriesChart({ times, step, series, stacked, date, onRange }: Pro
   const all = series.flatMap(s => s.values).filter(v => v !== null)
   const now = series.filter(s => s.colour >= 0)
   const lines = stacked ? series.filter(s => s.colour < 0) : series
-  const sums = times.map((_, i) => now.reduce((sum, s) => sum + Math.max(0, s.values[i] ?? 0), 0))
+  const piles = stacked ? times.map((_, i) => pile(now.map(s => s.values[i] ?? null))) : []
+  const ends = piles.flat().map(part => part.to)
+  const beside = lines.flatMap(s => s.values).filter(v => v !== null)
   // (moments have no zero anyone would want to see)
-  const marks = date && all.length ? timeTicks(Math.min(...all), Math.max(...all)) : ticks(Math.min(0, ...all), Math.max(0, ...(stacked ? sums : []), ...(stacked ? lines.flatMap(s => s.values).filter(v => v !== null) : all)))
+  const marks = date && all.length ? timeTicks(Math.min(...all), Math.max(...all)) : ticks(Math.min(0, ...ends, ...beside), Math.max(0, ...ends, ...beside))
   const [low, high] = [marks[0]!, marks[marks.length - 1]!]
   const apart = marks[1]! - marks[0]!
   const text = (v: number, unit = 1000) => (date ? moment(v, unit) : short(v))
@@ -58,10 +60,11 @@ export function SeriesChart({ times, step, series, stacked, date, onRange }: Pro
         {marks.map(m => <g key={m}><line class="grid" x1={LEFT} x2={width} y1={y(m)} y2={y(m)} /><text x={LEFT - 8} y={y(m) + 4} text-anchor="end">{text(m, apart >= DAY ? DAY : apart >= 60_000 ? 60_000 : 1000)}</text></g>)}
         {drag && <rect class="drag" x={x(Math.min(...drag))} y="0" width={(Math.abs(drag[1] - drag[0]) + 1) * slot} height={HEIGHT} />}
         {over !== null && !drag && (stacked ? <rect class="over" x={x(over)} y="0" width={slot} height={HEIGHT} /> : <line class="cross" x1={x(over) + slot / 2} x2={x(over) + slot / 2} y1="0" y2={HEIGHT} />)}
-        {stacked && times.map((t, i) => <g key={t}>{pile(now, i).map(([s, from, to, last]) => {
+        {stacked && times.map((t, i) => <g key={t}>{piles[i]!.map(({ at, from, to, last }) => {
           // (a gap between the parts, where there is room for one)
-          const h = y(from) - y(to) - (from > 0 && y(from) - y(to) > 3 ? 1.5 : 0)
-          return h > 0 && <path key={s} class={`s${now[s]!.colour}`} d={bar(x(i) + (slot - wide) / 2, y(to), wide, h, last)} />
+          const tall = Math.abs(y(from) - y(to))
+          const gap = from !== 0 && tall > 3 ? 1.5 : 0
+          return tall > gap && <path key={at} class={`s${now[at]!.colour}`} d={bar(x(i) + (slot - wide) / 2, to > from ? y(to) : y(from) + gap, wide, tall - gap, last && to > from)} />
         })}</g>)}
         {lines.map(s => <g key={s.name}>
           <path class={`line ${s.colour < 0 ? 'past-line' : `l${s.colour}`}`} d={line(s.values, i => x(i) + slot / 2, y)} />
@@ -77,15 +80,6 @@ export function SeriesChart({ times, step, series, stacked, date, onRange }: Pro
       )}
     </div>
   )
-}
-
-/** The parts of a bar that are there: which series, from, to, and whether it is the top one. */
-function pile(series: Series[], i: number): [number, number, number, boolean][] {
-  const out: [number, number, number, boolean][] = []
-  let sum = 0
-  series.forEach((s, k) => { const v = s.values[i] ?? 0; if (v > 0) { out.push([k, sum, sum + v, false]); sum += v } })
-  if (out.length) out[out.length - 1]![3] = true
-  return out
 }
 
 function bar(x: number, y: number, w: number, h: number, round: boolean): string {

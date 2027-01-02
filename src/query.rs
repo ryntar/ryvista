@@ -62,12 +62,12 @@ impl<'de> Deserialize<'de> for Scope {
     }
 }
 
-/// From `from` up to, but without, `to`, in milliseconds since 1970.
+/// From `from` up to, but without, `to`, in milliseconds since 1970. Without one of them there is no end on that side.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Time {
     field: String,
-    from: i64,
+    from: Option<i64>,
     to: Option<i64>,
     /// Some of the indices keep nanoseconds (`date_nanos`).
     #[serde(default)]
@@ -76,7 +76,10 @@ struct Time {
 
 impl Time {
     fn range(&self) -> Value {
-        let mut range = json!({"gte": self.from, "format": "epoch_millis"});
+        let mut range = json!({"format": "epoch_millis"});
+        if let Some(from) = self.from {
+            range["gte"] = from.into();
+        }
         if let Some(to) = self.to {
             range["lt"] = to.into();
         }
@@ -254,6 +257,11 @@ fn ten() -> usize {
     10
 }
 
+/// Whether someone wrote more letters than there may be. A letter may have four bytes, and nobody counts those.
+pub fn longer(text: &str, than: usize) -> bool {
+    text.len() > than && text.chars().count() > than
+}
+
 /// An index, several of them or a pattern, as a part of a path.
 pub fn index_path(index: &str) -> Result<String, String> {
     let index = index.trim();
@@ -296,7 +304,7 @@ impl Scope {
     ) -> Result<Self, String> {
         let time = Some(Time {
             field: field.into(),
-            from,
+            from: Some(from),
             to: Some(to),
             nanos,
         });
@@ -318,7 +326,7 @@ impl Scope {
         }
         for query in self.also.iter_mut().chain([&mut self.query]) {
             let (text, stars) = kql::starred(query, true);
-            if text.len() > TEXT || stars > STARS {
+            if longer(&text, TEXT) || stars > STARS {
                 return Err(format!(
                     "This question is too long: it can have {TEXT} letters and {STARS} stars"
                 ));
@@ -335,7 +343,7 @@ impl Scope {
                 Filter::OneOf { values, .. } => values.iter().collect(),
                 Filter::Between { from, to, .. } => from.iter().chain(to).collect(),
                 Filter::Like { pattern, .. } | Filter::Unlike { pattern, .. } => {
-                    if pattern.len() > TEXT {
+                    if longer(pattern, TEXT) {
                         return Err("This message is too long to be looked for".into());
                     }
                     vec![]
@@ -359,6 +367,7 @@ impl Scope {
         Around {
             made: &self.computed,
             zone: &self.zone,
+            time: self.time.as_ref().map_or("", |t| &t.field),
         }
     }
 
@@ -375,6 +384,9 @@ impl Scope {
         // (a match_phrase suits every type: a keyword or a number is compared as a whole. Of a computed field not every
         // database can be asked that, and there is nothing but the whole)
         let whole = |field: &str, v: &Value| {
+            if let Some(day) = v.as_str().and_then(|t| self.around().moment(field, t)) {
+                return day;
+            }
             let how = if self.around().computed(field) {
                 "term"
             } else {
@@ -529,7 +541,7 @@ impl Scope {
     fn bars(&self, interval_ms: i64, time_zone: &str) -> Result<Value, String> {
         let Some(Time {
             field,
-            from,
+            from: Some(from),
             to: Some(to),
             ..
         }) = &self.time
@@ -673,15 +685,15 @@ impl Esql {
         if self.query.trim().is_empty() {
             return Err("Write a question first, for example: FROM logs-* | LIMIT 10".into());
         }
-        if self.query.len() > TEXT {
+        if longer(&self.query, TEXT) {
             return Err(format!("This question is too long: it can have {TEXT} letters"));
         }
         let mut body = json!({"query": self.query});
         if let Some(t) = &self.time {
             body["filter"] = t.range();
             // (old versions refuse parameters a question does not use)
-            let to = t.to.unwrap_or(i64::MAX);
-            let params = [("_tstart", t.from), ("_tend", to)].into_iter();
+            let (from, to) = (t.from.unwrap_or(0), t.to.unwrap_or(i64::MAX));
+            let params = [("_tstart", from), ("_tend", to)].into_iter();
             let used = params.filter(|(name, _)| self.query.contains(&format!("?{name}")));
             let used: Vec<Value> = used
                 .map(|(name, ms)| Ok(one(name, iso(ms)?.into())))
@@ -975,7 +987,7 @@ pub fn groups(scope: &Scope, metric: &Metric, by: &str, above: bool) -> Result<V
     } else if let Some(t) = &mut scope.time {
         aggs = json!({"now": {"filter": t.range(), "aggs": aggs}});
         if let Some(to) = t.to {
-            t.from = t.from.min(to - MISSED);
+            t.from = t.from.map(|f| f.min(to - MISSED));
         }
     }
     let order = json!([one(&order, "desc".into()), {"_key": "asc"}]);
@@ -1048,7 +1060,15 @@ impl Chart {
             Some(And::These { values, .. }) => values.len(),
             None => 1,
         };
-        if let (Some(over), Some(Time { from, to: Some(to), .. })) = (&self.over, &self.scope.time) {
+        if let (
+            Some(over),
+            Some(Time {
+                from: Some(from),
+                to: Some(to),
+                ..
+            }),
+        ) = (&self.over, &self.scope.time)
+        {
             all *= (to.saturating_sub(*from) / over.interval_ms.max(1)).clamp(1, BARS) as usize;
         }
         if all > NUMBERS {
@@ -1164,6 +1184,27 @@ impl Docs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_are_as_long_as_it_says() {
+        let of = |query: String| serde_json::from_value::<Scope>(json!({"index": "a", "query": query}));
+        assert!(of("ж".repeat(TEXT)).is_ok() && of("ж".repeat(TEXT + 1)).is_err());
+        let esql = |query: String| serde_json::from_value::<Esql>(json!({"query": query})).unwrap().body();
+        assert!(esql("ж".repeat(TEXT)).is_ok() && esql("ж".repeat(TEXT + 1)).is_err());
+    }
+
+    #[test]
+    fn times_without_an_end() {
+        let of = |time: Value| {
+            let s = json!({"index": "a", "time": time, "zone": "Asia/Tokyo", "filters": [{"op": "is", "field": "t", "value": "2027-01-01"}]});
+            serde_json::from_value::<Scope>(s).unwrap().query()["bool"]["filter"].clone()
+        };
+        let q = of(json!({"field": "t", "to": 5}));
+        assert_eq!(q[0], json!({"range": {"t": {"lt": 5, "format": "epoch_millis"}}}));
+        // (a day is one of the one who wrote it)
+        assert_eq!(q[1]["range"]["t"]["time_zone"], "Asia/Tokyo");
+        assert!(of(json!({"field": "u", "from": 0}))[1]["match_phrase"].is_object());
+    }
 
     #[test]
     fn sorted_by_uneven_numbers() {

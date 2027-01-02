@@ -17,6 +17,8 @@ const MOST: usize = 20;
 #[serde(rename_all = "snake_case")]
 pub enum From {
     Number,
+    /// A whole number that may be larger than any other type here keeps.
+    Unsigned,
     Word,
     Date,
     /// Its words are kept and not the whole: it is read from the document itself.
@@ -67,7 +69,7 @@ struct Used<'a> {
 /// Whether a field has no value, or what stands for it has none.
 fn empty(at: usize, from: From) -> String {
     match from {
-        From::Number => format!("Double.isNaN(f{at})"),
+        From::Number | From::Unsigned => format!("Double.isNaN(f{at})"),
         _ => format!("f{at} == null"),
     }
 }
@@ -161,7 +163,7 @@ impl<'a> Writer<'a> {
             return Err(format!("There is no field {name}. A text stands in \"quotes\""));
         };
         let kind = match from {
-            From::Number => Kind::Number,
+            From::Number | From::Unsigned => Kind::Number,
             From::Word | From::Text => Kind::Word,
             From::Date => Kind::Date,
         };
@@ -469,8 +471,10 @@ impl Computed {
     /// Its type in the database, and the script.
     pub fn script(&self) -> Result<(&'static str, String), String> {
         let good = |c: char| c.is_alphanumeric() || c == '_';
+        if crate::query::longer(&self.name, 100) {
+            return Err("The name of a field can have 100 letters".into());
+        }
         if self.name.is_empty()
-            || self.name.len() > 100
             || !self.name.chars().all(good)
             || self.name.starts_with(|c: char| c == '_' || c.is_numeric())
         {
@@ -520,17 +524,21 @@ fn read(i: usize, f: &Used) -> Result<String, String> {
     let (name, from, or) = (f.name, f.from, f.or.as_deref());
     let at = text(name)?;
     let kind = match from {
-        From::Number => "double",
+        From::Number | From::Unsigned => "double",
         From::Word | From::Text => "String",
         From::Date => "def",
     };
     let take = match from {
         From::Number => format!("v{i} = doc[{at}].value; f{i} = ((Number) v{i}).doubleValue();"),
+        // (Elasticsearch has no `value` of these here, and gives those from 2^63 on as negative ones)
+        From::Unsigned => {
+            format!("v{i} = Long.toUnsignedString(doc[{at}].get(0)); f{i} = Double.parseDouble(v{i});")
+        }
         From::Word => format!("f{i} = String.valueOf(doc[{at}].value);"),
         From::Date => format!("f{i} = doc[{at}].value;"),
         From::Text => format!("f{i} = s{i}.toString();"),
     };
-    let (before, there) = if from == From::Number {
+    let (before, there) = if matches!(from, From::Number | From::Unsigned) {
         let there = format!("doc.containsKey({at}) && doc[{at}].size() > 0");
         (format!("def v{i} = null; "), there)
     } else if from == From::Text {
@@ -552,7 +560,7 @@ fn read(i: usize, f: &Used) -> Result<String, String> {
     };
     let start = match (or, from) {
         (Some(or), _) => or.to_string(),
-        (None, From::Number) => "Double.NaN".into(),
+        (None, From::Number | From::Unsigned) => "Double.NaN".into(),
         _ => "null".into(),
     };
     let without = match or {
@@ -590,6 +598,7 @@ mod tests {
             ("u", From::Date),
             ("a.b", From::Text),
             ("my-n", From::Number),
+            ("ul", From::Unsigned),
         ];
         let from = from.map(|(n, f)| (n.to_string(), f)).to_vec();
         Computed {
@@ -643,6 +652,11 @@ mod tests {
         let (_, s) = of(r#"join(host, "'); System.exit(1); //\\\"")"#).unwrap();
         assert!(s.contains(r#"'\'); System.exit(1); //\\"'"#), "{s}");
         assert!(of("join(host, \"a\nb\")").is_err());
+        let whole = of("ul / 1").unwrap().1;
+        assert!(
+            whole.contains("Long.toUnsignedString") && !whole.contains(".value"),
+            "{whole}"
+        );
     }
 
     #[test]
@@ -679,5 +693,18 @@ mod tests {
             };
             assert!(c.script().is_err(), "{name}");
         }
+    }
+
+    /// A letter is a letter, however many bytes it has.
+    #[test]
+    fn long_names_and_formulas() {
+        let of = |name: &str, formula: &str| {
+            let c = json!({"name": name, "formula": formula, "from": [["ж", "word"]]});
+            serde_json::from_value::<Computed>(c).unwrap().script()
+        };
+        let long = format!("join(ж, \"{}\")", "ж".repeat(900));
+        assert!(of(&"б".repeat(100), &long).is_ok());
+        assert!(of(&"б".repeat(101), "upper(ж)").unwrap_err().contains("100 letters"));
+        assert!(of("x", &long.repeat(2)).unwrap_err().contains("1000 letters"));
     }
 }

@@ -72,8 +72,36 @@ function grid(from: number, to: number, ms: number): number[] {
   const first = Math.floor((from - behind(from)) / ms) * ms
   // (clocks are changed by whole or half hours: shorter bars go on as they are)
   if ((HOUR / 2) % ms === 0) for (let at = first + behind(from); at < to && out.length < BARS; at += ms) out.push(at)
-  else for (let local = first; shown(local) < to && out.length < BARS; local += ms) out.push(shown(local))
+  else for (let local = first; out.length < BARS; local += ms) {
+    const at = shown(local)
+    if (at >= to) break
+    // (an hour the clocks jumped over is no bar of its own, and a day neither)
+    if (!out.length || at > out.at(-1)!) out.push(at)
+  }
   return out
+}
+
+/** How long before a time the one is that it is compared with. In days they are those of the calendar: nine o'clock stays nine o'clock. */
+export type Ago = { days: number } | { ms: number }
+export function before(at: number, ago: Ago): number {
+  if ('ms' in ago) return at - ago.ms
+  const d = new Date(at)
+  d.setDate(d.getDate() - ago.days)
+  return d.getTime()
+}
+/** The same, where bars begin: a day there has always 24 hours. */
+export const agoMs = (ago: Ago) => ('ms' in ago ? ago.ms : ago.days * DAY)
+
+/** What stood at the same place in the time before, for each bar. */
+export function beside<T extends { key: number }>(times: number[], old: T[], ms: number, ago: Ago): (T | undefined)[] {
+  const sorted = [...old].sort((a, b) => a.key - b.key)
+  let i = 0
+  return times.map(t => {
+    const then = before(t, ago)
+    while (i < sorted.length && sorted[i]!.key <= then - ms / 2) i++
+    const b = sorted[i]
+    return b && b.key < then + ms / 2 ? b : undefined
+  })
 }
 
 const BARS = 2000

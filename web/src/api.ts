@@ -61,7 +61,7 @@ export type Alert = {
 }
 export type Alerted = {
   alert: Alert
-  status: { state: 'new' | 'quiet' | 'ringing' | 'failed'; value: number | null; checked: number; since: number; error: string; warning: string; log: { at: number; text: string }[]; groups: { name: string; value: number; since: number }[] }
+  status: { state: 'new' | 'quiet' | 'ringing' | 'failed'; value: number | null; checked: number; since: number; error: string; warning: string; partly: string; log: { at: number; text: string }[]; groups: { name: string; value: number; since: number }[] }
 }
 /** Where messages go. The page never gets a token or a password back. */
 export type Target = { name: string } & (
@@ -158,11 +158,14 @@ export const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const at = (db: string, what: string) => `db/${encodeURIComponent(db)}/${what}`
 
 /** `also`: more questions, each read for itself. */
-export function scope(v: View & { also?: string[] }, time: Field | null, now: number, from?: number, to?: number) {
+/** `from`: null is since ever. */
+export function scope(v: View & { also?: string[] }, time: Field | null, now: number, from?: number | null, to?: number) {
   const range = bounds(v.range, now)
+  // (an index with nanoseconds has nothing from before 1970, and beside one the others cannot be put in order with it)
+  const begin = from === undefined ? range.from : from ?? (time?.nanos ? 0 : null)
   return {
     index: v.index, query: v.query, ...(v.also?.length && { also: v.also }), zone: ZONE, filters: v.filters, ...(v.computed.length && { computed: sent(v.computed) }),
-    ...(time && { time: { field: time.name, nanos: time.nanos, from: from ?? range.from, ...(from === undefined ? { to: range.to } : to === undefined ? {} : { to }) } }),
+    ...(time && { time: { field: time.name, nanos: time.nanos, ...(begin !== null && { from: begin }), ...(from === undefined ? { to: range.to } : to === undefined ? {} : { to }) } }),
   }
 }
 export type Scope = ReturnType<typeof scope>

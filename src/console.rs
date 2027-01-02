@@ -115,10 +115,11 @@ pub fn check(method: &str, path: &str, body: Option<&Value>) -> Result<(Method, 
         return Err("A scroll stays open in the database. Use search_after in the body instead".into());
     }
     // (a search of people may take as long as one of the page, and not longer)
-    let asked = params.split('&').find_map(|p| p.strip_prefix("timeout="));
+    // (of two the database takes the last one)
+    let asked = params.split('&').filter_map(|p| p.strip_prefix("timeout="));
     let inside = body.map(|b| &b["timeout"]).filter(|t| !t.is_null());
     let inside = inside.map(|t| t.as_str().map_or(t.to_string(), String::from));
-    if let Some(t) = asked.into_iter().chain(inside.as_deref()).find(|t| !short(t)) {
+    if let Some(t) = asked.chain(inside.as_deref()).find(|t| !short(t)) {
         return Err(format!(
             "timeout {t}: a request can take {SECONDS} seconds at most, write {TIMEOUT} or less"
         ));
@@ -196,6 +197,7 @@ mod tests {
             ("a/_search?size=1&timeout=-1", "5s"),
             ("a/_search?timeout=21s", "5s"),
             ("a/_search?timeout=", "5s"),
+            ("a/_search?timeout=1s&timeout=1h", "5s"),
             ("a/_search", "-1"),
             ("a/_search", "1m"),
             ("a/_search?timeout=1s", "0.5d"),

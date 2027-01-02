@@ -6,7 +6,8 @@ import { BEFORE, isPlace, KINDS, measurable, missing, MORE, nameOf, OPS, overTim
 import { IndexList, Popover } from './pickers.tsx'
 
 type Props = {
-  panel: Panel; isNew: boolean; fields: Field[]; time: boolean; db: string; index: string; known: Known
+  /** `timeless`: a person chose to look at all documents, without a time. */
+  panel: Panel; isNew: boolean; fields: Field[]; time: boolean; timeless: boolean; db: string; index: string; known: Known
   onDone: (p: Panel) => void; onRemove: () => void; onClose: () => void
 }
 
@@ -17,7 +18,7 @@ export function PanelForm(p: Props) {
   const index = panel.index || p.index
   const { fields: list, error } = useFields(p.known, index, p.fields, p.index)
   const fields = list ?? []
-  const time = index === p.index ? p.time : fields.some(f => f.type === 'date')
+  const time = index === p.index ? p.time : !p.timeless && fields.some(f => f.type === 'date')
   const set = (x: Partial<Panel>) => setPanel(old => {
     const next = { ...old, ...x }
     if (x.kind === 'pie' && !stacks(next)) next.op = 'count'
@@ -27,7 +28,7 @@ export function PanelForm(p: Props) {
     return next
   })
   const values = useMemo(() => fields.filter(f => f.exact && f.type !== 'date'), [list])
-  const wrong = error || (!list ? 'Loading the fields…' : missing(panel))
+  const wrong = error || (!list ? 'Loading the fields…' : missing(panel, time))
   const { kind } = panel
   const split = ['top', 'pie', 'heat', 'table', 'line'].includes(kind) || (kind === 'bars' && stacks(panel))
   const needed = split && !overTime(panel)
@@ -36,7 +37,7 @@ export function PanelForm(p: Props) {
     <dialog ref={dialog} onClose={p.onClose} {...beside}>
       <form class="panel-form" onSubmit={e => { e.preventDefault(); if (!wrong) p.onDone(tidy(panel)) }}>
         <h1>{p.isNew ? 'Add a panel' : 'Edit the panel'}</h1>
-        <label>Show as <select value={kind} onChange={e => set({ kind: e.currentTarget.value as Panel['kind'] })}>{KINDS.filter(([k]) => (time || !(k === 'line' || k === 'bars')) && (k !== 'map' || kind === k || fields.some(isPlace))).map(([k, name]) => <option key={k} value={k}>{name}</option>)}</select></label>
+        <label>Show as <select value={kind} onChange={e => set({ kind: e.currentTarget.value as Panel['kind'] })}>{KINDS.filter(([k]) => (time || kind === k || !(k === 'line' || k === 'bars')) && (k !== 'map' || kind === k || fields.some(isPlace))).map(([k, name]) => <option key={k} value={k}>{name}</option>)}</select></label>
         {words ? <label>Text <textarea rows={7} placeholder={'# A title\n**Bold**, *italic*, `code`, a list with - in front,\n[a link](https://example.com)'} value={panel.text} onInput={e => set({ text: e.currentTarget.value })} /></label> : <>
           <label>Measure <select value={panel.op} onChange={e => set({ op: e.currentTarget.value as Op })}>{OPS.filter(([o]) => kind !== 'pie' || o === 'count' || o === 'sum').map(([o, name]) => <option key={o} value={o}>{name}</option>)}</select></label>
           {panel.op === 'formula' ? <FormulaInput value={panel.field} onValue={field => set({ field })} /> : panel.op !== 'count' && <label>of the field <FieldSelect fields={measurable(fields, panel.op)} value={panel.field} none="Choose a field" onField={field => set({ field })} /></label>}

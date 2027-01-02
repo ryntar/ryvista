@@ -13,7 +13,7 @@ export function Popover(p: { label: ComponentChildren; title: string; plain?: bo
     if (!open) return
     box.current!.querySelector<HTMLElement>('.panel input, .panel button')?.focus()
     const away = (e: Event) => { if (!box.current!.contains(e.target as Node)) setOpen(false) }
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { setOpen(false); box.current!.querySelector<HTMLElement>('button')!.focus() } }
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { /* (and not the dialog around it) */ e.preventDefault(); setOpen(false); box.current!.querySelector<HTMLElement>('button')!.focus() } }
     addEventListener('pointerdown', away)
     addEventListener('keydown', key)
     return () => { removeEventListener('pointerdown', away); removeEventListener('keydown', key) }

@@ -84,14 +84,27 @@ impl Follow {
         Pattern::of(&self.path)
     }
 
-    fn key(&self) -> String {
+    pub fn key(&self) -> String {
         key(&self.db, &self.index, &self.path)
     }
 }
 
-/// The same files into the same index are there once.
+/// The same files into the same index are there once, however their path is written.
 fn key(db: &str, index: &str, path: &str) -> String {
-    format!("{db}\n{index}\n{path}")
+    format!("{db}\n{index}\n{}", places::tidy(path))
+}
+
+/// The key that stands in a file, as it is made now.
+fn key_again(old: &str) -> String {
+    match old.splitn(3, '\n').collect::<Vec<_>>()[..] {
+        [db, index, path] => key(db, index, path),
+        _ => old.into(),
+    }
+}
+
+/// Which database it is, whatever someone calls it.
+pub fn home(url: &str, ssh: Option<&str>) -> u64 {
+    lines::number(format!("{}\n{}", url.trim_end_matches('/'), ssh.unwrap_or_default()).as_bytes())
 }
 
 #[derive(Serialize, Clone, Default, Debug)]
@@ -136,6 +149,9 @@ pub struct Follows {
     held: Mutex<Option<File>>,
     /// What people have to know about the list, when it could not be read.
     pub lost: Option<String>,
+    pub trouble: keep::Trouble,
+    /// Where the databases of the config file are, by their names.
+    homes: HashMap<String, u64>,
     kept: Mutex<Vec<Follow>>,
     places: Mutex<HashMap<String, Places>>,
     now: Mutex<HashMap<String, Status>>,
@@ -146,8 +162,8 @@ pub struct Follows {
 
 impl Follows {
     /// Those of the config file.
-    pub fn fixed(follows: Vec<Follow>, state: Option<PathBuf>) -> Result<Self, String> {
-        Self::of(None, state, follows)
+    pub fn fixed(follows: Vec<Follow>, state: Option<PathBuf>, homes: HashMap<String, u64>) -> Result<Self, String> {
+        Self::of(None, state, follows, homes)
     }
 
     /// Those people change in the window of the desktop program.
@@ -155,14 +171,21 @@ impl Follows {
         let (kept, lost) = keep::read(&path)?;
         Ok(Self {
             lost,
-            ..Self::of(Some(path), Some(state), kept)?
+            // (there a name is changed in the window, and what is known moves with it)
+            ..Self::of(Some(path), Some(state), kept, HashMap::new())?
         })
     }
 
-    fn of(path: Option<PathBuf>, state: Option<PathBuf>, kept: Vec<Follow>) -> Result<Self, String> {
+    fn of(
+        path: Option<PathBuf>,
+        state: Option<PathBuf>,
+        kept: Vec<Follow>,
+        homes: HashMap<String, u64>,
+    ) -> Result<Self, String> {
         let all = Self {
             path,
             state,
+            homes,
             kept: Mutex::new(kept),
             ..Default::default()
         };
@@ -182,9 +205,38 @@ impl Follows {
         let Some(held) = keep::only(state)? else {
             return Ok(false);
         };
-        let (mut places, lost) = keep::read::<HashMap<String, Places>>(state)?;
+        let (known, lost) = keep::read::<HashMap<String, Places>>(state)?;
         let lost = lost.is_some();
+        let mut places = HashMap::<String, Places>::new();
+        for (key, p) in known {
+            let key = key_again(&key);
+            // (of two for the same files the one counts that was followed until now)
+            if places
+                .get(&key)
+                .is_none_or(|old| old.left.is_some() && p.left.is_none())
+            {
+                places.insert(key, p);
+            }
+        }
         let kept = self.kept.lock().unwrap().clone();
+        let all: HashSet<String> = kept.iter().map(Follow::key).collect();
+        for f in &kept {
+            let (key, home) = (f.key(), self.homes.get(&f.db).copied().unwrap_or_default());
+            if home == 0 {
+                continue;
+            }
+            // the same files into the same index of the same database, which has another name now
+            let files = |key: &str| key.split_once('\n').map(|(_, rest)| rest.to_string());
+            let same = |(k, p): (&String, &Places)| {
+                (p.home == home && !all.contains(k) && files(k) == files(&key)).then(|| k.clone())
+            };
+            if !places.contains_key(&key)
+                && let Some(p) = places.iter().find_map(same).and_then(|old| places.remove(&old))
+            {
+                places.insert(key.clone(), p);
+            }
+            places.entry(key).or_default().home = home;
+        }
         for f in &kept {
             let p = places.entry(f.key()).or_default();
             p.lost |= lost;
@@ -367,9 +419,7 @@ pub async fn run(app: Arc<App>) {
         loop {
             tokio::select! {
                 _ = app.follows.changed.notified() => break,
-                _ = tokio::time::sleep(KEEP) => if let Err(e) = saved(&app).await {
-                    eprintln!("ryvista: {e}");
-                },
+                _ = tokio::time::sleep(KEEP) => app.follows.trouble.of(&saved(&app).await),
             }
         }
         // (what was being sent is sent again, and is there once all the same)
@@ -629,13 +679,12 @@ async fn ensure(db: &Db, auth: Option<&HeaderValue>, index: &str) -> Result<(), 
     }
 }
 
-/// What these files wrote, and nobody else, and is older than so many days. Another computer may have files with the same path
-/// and the same index: so the number has to be there too.
-fn older(f: &Follow, source: &str, days: u32) -> Value {
+/// What these files wrote, and nobody else, and is older than so many days. The number belongs to them alone: another computer may
+/// have files with the same path and the same index, and here the path may have been written in another way before.
+fn older(source: &str, days: u32) -> Value {
     // (the second name is there when the database made a text of it, in an index that was there before)
     let is = |field: &str, value: &str| json!({"bool": {"should": [{"term": {field: value}}, {"term": {format!("{field}.keyword"): value}}]}});
     json!({"query": {"bool": {"filter": [
-        is("ryvista.follow", &f.path),
         is("ryvista.source", source),
         {"range": {"@timestamp": {"lt": format!("now-{days}d")}}},
     ]}}})
@@ -646,7 +695,7 @@ async fn clean(db: &Db, auth: Option<&HeaderValue>, f: &Follow, source: &str, da
         "/{}/_delete_by_query?conflicts=proceed&wait_for_completion=false",
         own_index(&f.index)?
     );
-    let query = older(f, source, days);
+    let query = older(source, days);
     db.read(auth, Method::POST, &path, Some(query)).await.map(drop)
 }
 
@@ -936,7 +985,7 @@ pub async fn count_older(State(app): Shared, headers: HeaderMap, Body(o): Body<O
     let (db, auth) = app.with(&f.db, &headers)?;
     let path = format!("/{}/_count", own_index(&f.index)?);
     let answer = db
-        .read(auth.as_ref(), Method::POST, &path, Some(older(&f, &source, o.days)))
+        .read(auth.as_ref(), Method::POST, &path, Some(older(&source, o.days)))
         .await?;
     Ok(Json(json!({"count": answer["count"]})))
 }
@@ -1006,4 +1055,45 @@ fn looked(text: &str) -> Result<Value, String> {
         json!({"path": path, "up": path.parent(), "folders": folders, "entries": files, "more": more,
         "files": fit, "bytes": bytes, "docs": docs, "note": note}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How far a file was read is known by what is followed, and not by how someone wrote it.
+    #[test]
+    fn the_same_files_written_in_another_way() {
+        let folder = std::env::temp_dir().join(format!("ryvista-{}", crate::random()));
+        let state = folder.join("files.json");
+        let logs = folder.join("logs").to_str().unwrap().to_string();
+        let begin = |db: &str, path: String, url: &str| {
+            let f = json!({"on": true, "db": db, "path": path, "index": "a", "from_start": true});
+            let f: Follow = serde_json::from_value(f).unwrap();
+            let homes = HashMap::from([(db.to_string(), home(url, None))]);
+            (f.key(), Follows::fixed(vec![f], Some(state.clone()), homes).unwrap())
+        };
+        let (key, all) = begin("es", logs.clone(), "http://a:9200");
+        let mut places = all.places.lock().unwrap()[&key].clone();
+        places.source = "x".into();
+        all.put(&key, &places);
+        all.save().unwrap();
+        drop(all);
+        // (a file of an older version has the path as it was written)
+        let text = std::fs::read_to_string(&state).unwrap();
+        let old = text.replace("logs\"", "logs/\"");
+        assert!(old != text);
+        std::fs::write(&state, old).unwrap();
+        for (db, path, url, source) in [
+            ("es", format!("{logs}/"), "http://a:9200/", "x"),
+            ("shop", logs.clone(), "http://a:9200", "x"),
+            ("shop", logs.replace("/logs", "//./logs"), "http://a:9200", "x"),
+            // another database under a new name has none of it
+            ("new", logs.clone(), "http://b:9200", ""),
+        ] {
+            let (key, all) = begin(db, path, url);
+            assert_eq!(all.places.lock().unwrap()[&key].source, source, "{db} {url}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks'
-import { api } from './api.ts'
+import { api, Refused } from './api.ts'
 import { withComputed, type Computed } from './computed.ts'
 import { readFields, type Field } from './fields.ts'
 
@@ -25,13 +25,20 @@ export class Known {
   }
 }
 
-export function useFields(known: Known, index: string, own: Field[], ownIndex: string): { fields: Field[] | null; error: string } {
+/** `turn`: another number asks again, when the last answer was an error. */
+export function useFields(known: Known, index: string, own: Field[], ownIndex: string, turn = 0, onSignIn?: () => void): { fields: Field[] | null; error: string } {
   const [got, setGot] = useState<{ index: string; fields: Field[] | null; error: string }>({ index: '', fields: null, error: '' })
+  const [asked, setAsked] = useState(turn)
+  useEffect(() => { if (got.error) setAsked(turn) }, [turn])
   useEffect(() => {
     if (index === ownIndex) return
     let gone = false
-    known.of(index).then(fields => gone || setGot({ index, fields, error: '' }), e => gone || setGot({ index, fields: null, error: (e as Error).message }))
+    known.of(index).then(fields => gone || setGot({ index, fields, error: '' }), e => {
+      if (gone) return
+      if (e instanceof Refused && e.status === 401) onSignIn?.()
+      setGot({ index, fields: null, error: (e as Error).message })
+    })
     return () => { gone = true }
-  }, [known, index, ownIndex])
+  }, [known, index, ownIndex, asked])
   return index === ownIndex ? { fields: own, error: '' } : got.index === index ? got : { fields: null, error: '' }
 }

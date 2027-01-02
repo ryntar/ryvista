@@ -27,11 +27,26 @@ use Token::{Begin, Close, Colon, End, Open, Than, Word};
 
 const DEEP: usize = 40;
 
-/// What has to be known to read a question: the computed fields, and where someone wrote its times. Empty: in UTC.
+/// What has to be known to read a question: the computed fields, where someone wrote its times (empty: in UTC), and the field with
+/// the time of the documents.
 #[derive(Clone, Copy, Default)]
 pub struct Around<'a> {
     pub made: &'a [Computed],
     pub zone: &'a str,
+    pub time: &'a str,
+}
+
+/// A moment as people write it without a zone: a year, a month, a day or a time of it, or counted from now.
+fn is_moment(text: &str) -> bool {
+    if text.starts_with("now") {
+        return true;
+    }
+    let form = |form: &str| {
+        text.len() == form.len()
+            && (text.bytes().zip(form.bytes())).all(|(a, b)| if b == b'0' { a.is_ascii_digit() } else { a == b })
+    };
+    let all = "0000-00-00T00:00:00";
+    [4, 7, 10, 13, 16, 19].into_iter().any(|n| form(&all[..n]))
 }
 
 impl Around<'_> {
@@ -47,10 +62,22 @@ impl Around<'_> {
         json!({"query_string": how})
     }
 
-    /// A range of a field. With a zone where its ends may be times: a text that is no number, and no computed field, as there
-    /// are none with times.
+    /// What is as long as it was written, on the clock of the one who wrote it: `2027-01-01` is that whole day. The database takes a
+    /// zone only for a range. None: there is no such moment, or no clock.
+    pub fn moment(&self, field: &str, text: &str) -> Option<Value> {
+        let is = field == self.time && !self.zone.is_empty() && is_moment(text);
+        is.then(|| {
+            self.range(
+                field,
+                Map::from_iter(["gte", "lte"].map(|end| (end.into(), text.into()))),
+            )
+        })
+    }
+
+    /// A range of a field. With a zone where its ends may be times: a text that is no number, or a year, and no computed field, as
+    /// there are none with times.
     pub fn range(&self, field: &str, mut ends: Map<String, Value>) -> Value {
-        let time = |v: &Value| v.as_str().is_some_and(|t| t.parse::<f64>().is_err());
+        let time = |v: &Value| v.as_str().is_some_and(|t| t.parse::<f64>().is_err() || is_moment(t));
         if !self.zone.is_empty() && !self.computed(field) && ends.values().any(time) {
             ends.insert("time_zone".into(), self.zone.into());
         }
@@ -160,6 +187,11 @@ fn asks(t: &[Token], at: usize) -> bool {
 /// here: not every database finds these with its own language.
 pub fn read(text: &str, of: Around) -> Option<Value> {
     let t = tokens(text)?;
+    // (words that mean more to the database than here: with these it reads the text itself)
+    let marked = t.iter().any(|t| {
+        matches!(t, Word { text, quoted: false, .. }
+        if text.contains(['~', '^', '?']) || text.starts_with(['+', '-', '!', '&', '|']))
+    });
     let small = |at: usize, word: &str| matches!(&t[at], Word { text, bare: true, .. } if text == word);
     let ours = (0..t.len()).any(|at| {
         let between = at > 0 && at + 1 < t.len() && !matches!(t[at - 1], Colon);
@@ -167,6 +199,10 @@ pub fn read(text: &str, of: Around) -> Option<Value> {
             || (small(at, "not") && at + 1 < t.len() && (asks(&t, at + 1) || t[at + 1] == Open) && begins(&t, at))
             || (matches!(t[at], Than(_)) && at > 0 && asks(&t, at - 1))
             || (t[at] == Begin && at > 0 && t[at - 1] == Colon)
+            // (the database takes no such word there)
+            || (t[at] == Colon && at > 0 && asks(&t, at - 1) && matches!(t.get(at + 1), Some(Word { text, quoted: false, .. }) if text.starts_with('-')))
+            || (t[at] == Colon && at > 0 && matches!((&t[at - 1], t.get(at + 1)), (Word { text, .. }, Some(Word { text: value, .. }))
+                if !marked && of.moment(text, value).is_some()))
             || (t[at] == Colon && at > 0 && matches!(&t[at - 1], Word { text, stars, .. } if of.computed(text) || (!stars.is_empty() && text != "*")))
     });
     // (a range as the database writes it)
@@ -430,7 +466,18 @@ impl<'a> Reader<'a> {
             && text == "*"
             && stars.len() == 1
         {
-            return Some(json!({"exists": {"field": field}}));
+            // (not every field the database has for itself can be asked that)
+            return Some(match field {
+                "*" => json!({"match_all": {}}),
+                _ => json!({"exists": {"field": field}}),
+            });
+        }
+        if let [Word { text, stars, .. }] = words[..]
+            && !many
+            && stars.is_empty()
+            && let Some(q) = self.of.moment(field, text)
+        {
+            return Some(q);
         }
         if !many && self.of.computed(field) {
             return Some(exactly(field, &words));
@@ -488,6 +535,7 @@ mod tests {
                 Around {
                     made: &made,
                     zone: "Asia/Tokyo",
+                    time: "t",
                 },
             )
             .unwrap()
@@ -497,6 +545,30 @@ mod tests {
         assert!(!q("kind > \"a\" and range: x").contains("time_zone"));
         assert!(!q("n > 5 and n > \"6.5\"").contains("time_zone"));
         assert_eq!(q("t > now-1d and m: a* and b").matches("time_zone").count(), 3);
+        // (a year is a number too)
+        assert!(q("u >= 2027").contains("time_zone"));
+        // a day after a colon is the same day as one between two others
+        let day = |d: &str| json!({"range": {"t": {"gte": d, "lte": d, "time_zone": "Asia/Tokyo"}}}).to_string();
+        for text in ["t: \"2026-12-31\"", "t:2026-12-31", "t : 2026-12-31"] {
+            assert_eq!(q(text), day("2026-12-31"), "{text}");
+        }
+        assert_eq!(q("t: 2027"), day("2027"));
+        assert!(q("t:2026-12-31 AND m:x").contains(&day("2026-12-31")));
+        assert!(!q("u: \"2026-12-31\" and b").contains("range"));
+        assert!(!q("t: \"2026-12-31T00:00Z\" and b").contains("range"));
+        let of = Around {
+            zone: "Asia/Tokyo",
+            time: "t",
+            made: &[],
+        };
+        for text in [
+            "t:2026-12-31 AND m:x~",
+            "t:2026-12-31 -m:x",
+            "t:2026-12-31T00:00Z",
+            "t:[2026-12-31 TO *]",
+        ] {
+            assert_eq!(read(text, of), None, "{text}");
+        }
     }
 
     #[test]
@@ -526,6 +598,9 @@ mod tests {
             "a and level:",
             "a and \\",
             "level: and",
+            "a -b",
+            "n:[-7 TO 1]",
+            "\"n: -7\"",
         ] {
             assert_eq!(read(text, Around::default()), None, "{text}");
         }
@@ -599,6 +674,15 @@ mod tests {
             ])
         );
         assert_eq!(q("machine.os*: win"), like("machine.os*", "win"));
+        assert_eq!(q("n: -7"), is_("n", "-7"));
+        assert_eq!(
+            q("state:-abc x:-2.5"),
+            all_of(vec![is_("state", "-abc"), is_("x", "-2.5")])
+        );
+        assert_eq!(
+            q("*: * and a: b"),
+            all_of(vec![json!({"match_all": {}}), is_("a", "b")])
+        );
         // what would have a meaning, without it
         assert_eq!(q("a: x\\:y\\* and \\and"), all_of(vec![is_("a", "x:y*"), words("and")]));
         assert_eq!(
@@ -611,7 +695,15 @@ mod tests {
     fn computed_fields_are_compared_as_a_whole() {
         let made = json!([{"name": "speed", "formula": "a", "from": []}]);
         let made: Vec<Computed> = serde_json::from_value(made).unwrap();
-        let q = |text: &str| read(text, Around { made: &made, zone: "" });
+        let q = |text: &str| {
+            read(
+                text,
+                Around {
+                    made: &made,
+                    ..Default::default()
+                },
+            )
+        };
         assert_eq!(q("speed:slow"), Some(json!({"term": {"speed": "slow"}})));
         assert_eq!(q("speed: \"very slow\""), Some(json!({"term": {"speed": "very slow"}})));
         assert_eq!(

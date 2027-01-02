@@ -2,11 +2,12 @@ import type { Field } from './fields.ts'
 import { isNumber } from './panels.ts'
 
 /** How a field is read where it is. */
-type From = 'number' | 'word' | 'date' | 'text'
+type From = 'number' | 'unsigned' | 'word' | 'date' | 'text'
 /** A field that is in no document: it is worked out from the others with a formula. */
 export type Computed = { name: string; formula: string; from: [string, From][]; zone: string; type: string }
 
 const from = (f: Field): From | null => {
+  if (f.type === 'unsigned_long') return 'unsigned'
   if (isNumber(f)) return 'number'
   if (f.type === 'date') return 'date'
   if (/^(text|match_only_text)$/.test(f.type)) return 'text'
@@ -44,7 +45,7 @@ export function decodeComputed(text: string): Computed | null {
     const [name, formula, type, zone = '', ...rest] = all as string[]
     if (!name || !formula || !/^(double|keyword|boolean)$/.test(type ?? '')) return null
     const from: [string, From][] = []
-    for (let i = 0; i + 1 < rest.length; i += 2) if (/^(number|word|date|text)$/.test(rest[i + 1]!)) from.push([rest[i]!, rest[i + 1] as From])
+    for (let i = 0; i + 1 < rest.length; i += 2) if (/^(number|unsigned|word|date|text)$/.test(rest[i + 1]!)) from.push([rest[i]!, rest[i + 1] as From])
     return { name, formula, type: type!, zone, from }
   } catch { return null }
 }

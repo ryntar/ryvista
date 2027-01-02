@@ -34,8 +34,9 @@ const QUIET: Duration = Duration::from_millis(1500);
 const LAST: Duration = Duration::from_secs(10);
 /// A file that is gone is looked for in the whole folder for a minute: names may have changed while the folder was read.
 const SOUGHT: i64 = 60_000;
-/// So many zeros in front of a text are a hole: a program went on at its old place in a file that was emptied.
-const HOLE: usize = 64;
+/// So many zeros inside of a text are a hole, as a computer leaves it that lost its power. In front of a text all are one: a
+/// program went on at its old place in a file that was emptied.
+const HOLE: usize = 8;
 /// And it is remembered for a week.
 const REMEMBERED: i64 = 7 * 86_400_000;
 const PACKED: [&str; 9] = ["gz", "zip", "bz2", "xz", "zst", "lz4", "7z", "tgz", "br"];
@@ -113,7 +114,8 @@ pub struct Place {
     /// Since when nothing came.
     #[serde(skip)]
     still: Option<Instant>,
-    #[serde(skip)]
+    /// What the lines before the place say of those after it: without it these would be other documents after a new start.
+    #[serde(default)]
     lines: Lines,
     #[serde(skip)]
     gone: bool,
@@ -125,6 +127,9 @@ pub struct Place {
     /// What is in the file now is left out: only what comes is read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skip: bool,
+    /// Where it ended when it was to be left out, and could not be read yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<u64>,
     /// It is read from its beginning once it is found: what is known of it is needed for that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     anew: bool,
@@ -137,6 +142,9 @@ pub struct Place {
 pub struct Places {
     /// The files were looked at before: what appears from now on is read from its beginning.
     started: bool,
+    /// The one file that is followed was not there so far: all of it is new when it comes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaited: bool,
     /// Until then the whole folder is searched for what had another name.
     #[serde(skip)]
     search: Option<i64>,
@@ -156,6 +164,9 @@ pub struct Places {
     /// Nobody knows how far these files were read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lost: bool,
+    /// A number for where the database is, when that is known.
+    #[serde(default)]
+    pub home: u64,
 }
 
 /// What fits a pattern.
@@ -332,6 +343,32 @@ pub fn full(text: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// The same path, written in one way: whole, and without what makes no difference.
+pub fn tidy(text: &str) -> String {
+    full(text).map_or_else(
+        |_| text.into(),
+        |path| path.components().collect::<PathBuf>().to_string_lossy().into(),
+    )
+}
+
+/// Whether this is how a text begins, also one with holes in it. `zeros`: how many are in front of it.
+fn is_text(zeros: usize, head: &[u8]) -> bool {
+    // (a hole is long. After a few zeros it is only a text when nothing else in it says that it is none)
+    let odd = |b: &u8| matches!(b, 1..=8 | 14..=26 | 28..=31);
+    if (1..HOLE).contains(&zeros) && head.iter().any(odd) {
+        return false;
+    }
+    if !head.contains(&0) {
+        return true;
+    }
+    let runs: Vec<&[u8]> = head.chunk_by(|a, b| (*a == 0) == (*b == 0)).collect();
+    let last = runs.len() - 1;
+    runs.iter().enumerate().all(|(i, run)| match run[0] {
+        0 => run.len() >= HOLE || i == last,
+        _ => std::str::from_utf8(run).map_or_else(|e| e.error_len().is_none() && i == last, |_| true),
+    })
+}
+
 pub fn packed(name: &str) -> bool {
     let end = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     end.is_some_and(|e| PACKED.contains(&e.as_str()))
@@ -403,6 +440,7 @@ impl Place {
             root: String::new(),
             twins: Vec::new(),
             skip: false,
+            until: None,
             anew: false,
             zeros: 0,
         }
@@ -410,20 +448,27 @@ impl Place {
 
     /// From here on only what comes. A line that is not finished yet belongs to that.
     fn at_end(&mut self) {
-        self.skip = false;
+        let end = self.until.map_or(self.len, |n| n.min(self.len));
         self.again();
         let found = open(&self.path, &self.id).and_then(|mut f| {
-            let at = last_line(&mut f, self.len)?;
+            let at = last_line(&mut f, end)?;
             Ok((at, mark_of(&mut f, at)?))
         });
-        (self.offset, self.mark) = found.unwrap_or((self.len, 0));
+        match found {
+            Ok(at) => {
+                ((self.offset, self.mark), self.skip, self.until) = (at, false, None);
+                self.trouble.clear();
+            }
+            // (it is tried again with the next look, and what came in the meantime is not left out)
+            Err(e) => (self.skip, self.until, self.trouble) = (true, Some(end), told(&e)),
+        }
     }
 
     /// Goes over zeros the file begins with, when something comes after them. False when nothing does so far.
     fn over_zeros(&mut self, file: &mut File) -> io::Result<bool> {
-        let mut begin = [0; HOLE];
+        let mut begin = [0];
         file.seek(SeekFrom::Start(0))?;
-        if file.read(&mut begin)? < HOLE || begin != [0; HOLE] {
+        if file.read(&mut begin)? == 0 || begin != [0] {
             return Ok(true);
         }
         let mut piece = vec![0; PIECE];
@@ -572,7 +617,8 @@ impl Place {
         if self.still.is_none() || self.len != f.len || self.changed != f.changed {
             self.still = Some(Instant::now());
         }
-        if f.len < self.len {
+        // (what was no text may have been the beginning of one)
+        if f.len != self.len {
             self.note.clear();
         }
         (self.path, self.id) = (f.path.clone(), f.id.clone());
@@ -582,7 +628,7 @@ impl Place {
     }
 
     pub fn left(&self) -> u64 {
-        if self.gone || !self.note.is_empty() {
+        if self.gone || self.skip || !self.note.is_empty() {
             return 0;
         }
         self.len.saturating_sub(self.offset)
@@ -600,8 +646,18 @@ impl Place {
             f => f.map_err(wrong)?,
         };
         let first = self.offset == 0;
-        if first && !self.over_zeros(&mut file).map_err(wrong)? {
-            return Ok(None);
+        if first {
+            if !self.over_zeros(&mut file).map_err(wrong)? {
+                return Ok(None);
+            }
+            let mut head = Vec::new();
+            file.seek(SeekFrom::Start(self.offset)).map_err(wrong)?;
+            (&mut file).take(MARK).read_to_end(&mut head).map_err(wrong)?;
+            if !is_text(self.offset as usize, &head) {
+                (self.offset, self.mark) = (0, 0);
+                self.note = "This is no text".into();
+                return Ok(None);
+            }
         }
         let still = self.still.map_or(Duration::ZERO, |t| t.elapsed());
         let before = self.offset.min(MARK);
@@ -623,10 +679,6 @@ impl Place {
                 return Ok(None);
             }
             let bytes = &all[before..];
-            if first && bytes.iter().take(MARK as usize).any(|b| *b == 0) {
-                self.note = "This is no text".into();
-                return Ok(None);
-            }
             let cut = bytes.len() == most;
             let end = match still {
                 _ if cut => End::Open,
@@ -746,6 +798,9 @@ impl Places {
     pub fn look(&mut self, p: &Pattern, from_start: bool, now: i64) -> Result<Look, String> {
         let Seen { mut files, more, links } = p.files()?;
         let fitting = files.len();
+        // (what is no file yet may be a folder by the time it comes: then what is in it was there before)
+        let single = p.single().is_some();
+        let missing = single && files.is_empty() && !self.started;
         // files that had a name that fits are read to their end
         for t in self.files.iter().filter(|t| !t.root.is_empty() && !t.gone) {
             if let Ok(Some(f)) = Found::of(&t.path)
@@ -866,20 +921,20 @@ impl Places {
             }
             let mut t = Place::new(f, 0);
             t.root = root;
-            if !self.started && !from_start {
+            if !self.started && !from_start && !(self.awaited && single) {
                 t.at_end();
             }
             t.now_in(f, now);
             new.push(t);
         }
-        let mut came = !new.is_empty() || !self.started;
+        let mut came = !new.is_empty() || !self.started && !(missing && self.awaited);
         // (the oldest first, as they were written)
         new.sort_by_key(|t| t.changed);
         self.files.extend(new);
         for t in self.files.iter_mut().filter(|t| !t.gone) {
             came |= t.begins();
         }
-        self.started = true;
+        (self.started, self.awaited) = (!missing, missing);
         self.files
             .retain(|t| !t.gone || now - t.missed.unwrap_or(t.seen) < REMEMBERED);
         // (where files come and go all day, those that were gone the longest are forgotten first)
@@ -948,8 +1003,10 @@ impl Places {
         if from_start {
             return self.again();
         }
-        self.started = false;
-        self.files.iter_mut().for_each(|t| (t.skip, t.anew) = (true, false));
+        (self.started, self.awaited) = (false, false);
+        self.files
+            .iter_mut()
+            .for_each(|t| (t.skip, t.until, t.anew) = (true, None, false));
     }
 
     /// Those that are there.
@@ -967,11 +1024,16 @@ impl Places {
             let read = open(&f.path, &f.id).and_then(|x| x.take(64 << 10).read_to_end(&mut head));
             match read {
                 Err(e) => note = told(&e),
-                Ok(_) if head.len() >= HOLE && head[..HOLE] == [0; HOLE] => {
+                Ok(_) if head.iter().all(|b| *b == 0) => {
                     note = "This file begins with a hole, which is left out".into();
                 }
-                Ok(_) if head.iter().take(MARK as usize).any(|b| *b == 0) => note = "This is no text".into(),
                 Ok(n) => {
+                    let zeros = head.iter().take_while(|b| **b == 0).count();
+                    head.drain(..zeros);
+                    if !is_text(zeros, &head[..head.len().min(MARK as usize)]) {
+                        note = "This is no text".into();
+                        continue;
+                    }
                     let end = if (n as u64) < f.len { End::Open } else { End::Last };
                     docs = Lines::default().read(&head, end, &moment(f.changed)).0;
                     docs.truncate(3);
@@ -1618,5 +1680,114 @@ mod tests {
         assert!(Pattern::of("/x/a.log.gz").is_err());
         assert!(Pattern::of("/*/a.log").is_err());
         assert!(Pattern::of("~/a.log").unwrap().folder.is_absolute());
+    }
+
+    /// The texts that are read now, as if nothing came for a while.
+    fn texts(all: &mut Places, p: &Pattern, from_start: bool) -> Vec<String> {
+        all.look(p, from_start, 1).unwrap();
+        let mut got = Vec::new();
+        for t in &mut all.files {
+            t.still = Instant::now().checked_sub(QUIET);
+            while let Some(piece) = t.read().unwrap() {
+                got.extend(
+                    piece
+                        .docs
+                        .iter()
+                        .map(|r| r.doc["message"].as_str().unwrap().to_string()),
+                );
+                t.done(piece);
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn zeros_are_no_end_of_a_text() {
+        let (line, zeros) = ("2027-01-01T10:00:00Z a\n", |n| "\0".repeat(n));
+        for (text, want) in [
+            (format!("{}{line}{line}", zeros(40)), 2),
+            (format!("{}{line}", zeros(1)), 1),
+            (format!("{line}{}{line}", zeros(100)), 2),
+            (format!("{line}{}", zeros(100)), 1),
+        ] {
+            let (f, mut t) = (Folder::new(), Places::default());
+            f.add("a.log", &text);
+            let got = texts(&mut t, &f.pattern("a.log"), true);
+            assert_eq!((got.len(), t.files[0].note.as_str()), (want, ""), "{text:?}");
+            assert!(got.iter().all(|m| m == "2027-01-01T10:00:00Z a"), "{got:?}");
+        }
+        // what is no text is looked at again when more comes, and stays none
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("a.log");
+        f.add("a.log", "\0a\0b\0\n");
+        for _ in 0..2 {
+            assert!(texts(&mut t, &p, true).is_empty());
+            assert_eq!(t.files[0].note, "This is no text");
+            f.add("a.log", "\0c\0d\0\n");
+        }
+        assert!(is_text(0, "ж".as_bytes()) && is_text(0, &"жж".as_bytes()[..3]));
+        assert!(!is_text(0, b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0>\0"));
+    }
+
+    #[test]
+    fn only_what_is_new_of_a_folder_that_comes_later() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let path = f.0.join("logs");
+        let p = || Pattern::of(path.to_str().unwrap()).unwrap();
+        for _ in 0..2 {
+            assert!(texts(&mut t, &p(), false).is_empty());
+            t = anew(&t);
+        }
+        // (and it is not written down each second that there is nothing)
+        assert!(!t.look(&p(), false, 1).unwrap().came);
+        fs::create_dir(f.0.join("new")).unwrap();
+        f.add("new/a.log", "old 1\nold 2\n");
+        f.rename("new", "logs");
+        assert!(texts(&mut t, &p(), false).is_empty());
+        f.add("logs/a.log", "new 1\n");
+        f.add("logs/b.log", "new 2\n");
+        let mut got = texts(&mut t, &p(), false);
+        got.sort();
+        assert_eq!(got, ["new 1", "new 2"]);
+        // a single file that comes later is new as a whole
+        let mut t = Places::default();
+        let p = f.pattern("c.log");
+        assert!(texts(&mut t, &p, false).is_empty());
+        f.add("c.log", "new 3\n");
+        assert_eq!(texts(&mut anew(&t), &p, false), ["new 3"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_what_is_new_of_a_file_that_could_not_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (f, mut t) = (Folder::new(), Places::default());
+        let rights = |n| fs::set_permissions(f.0.join("a.log"), fs::Permissions::from_mode(n)).unwrap();
+        f.add("a.log", "old 1\nold 2\n");
+        rights(0);
+        if File::open(f.0.join("a.log")).is_ok() {
+            return; // (for root there is no such file)
+        }
+        let p = f.pattern("a.log");
+        t.look(&p, false, 1).unwrap();
+        assert_eq!(t.files[0].said(), "Ryvista is not allowed to read this");
+        rights(0o644);
+        f.add("a.log", "new 1\nnew 2\n");
+        let mut t = anew(&t);
+        assert_eq!(texts(&mut t, &p, false), ["new 1", "new 2"]);
+        assert_eq!(t.files[0].said(), "");
+    }
+
+    /// What was read and not written down is read again after a program was killed: as the same documents.
+    #[test]
+    fn the_same_documents_after_a_new_start() {
+        let (f, mut t) = (Folder::new(), Places::default());
+        let p = f.pattern("a.log");
+        f.add("a.log", "2027-01-01T10:00:00Z start\n{\"message\": \"x\"}\n");
+        assert_eq!(texts(&mut t, &p, true).len(), 2);
+        let mut again = anew(&t);
+        f.add("a.log", "foo\nbar\nbaz\n");
+        assert_eq!(texts(&mut t, &p, true), ["foo\nbar\nbaz"]);
+        assert_eq!(texts(&mut again, &p, true), ["foo\nbar\nbaz"]);
     }
 }

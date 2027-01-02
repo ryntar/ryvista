@@ -20,6 +20,8 @@ megabytes of memory, no internet and no server needed. It only reads, unless you
 
 * **Search** an index, a pattern, an alias or a data stream, in the language of Kibana, `level: error and status >= 500`, or in the
   one of Elasticsearch, `level:error AND status:>=500`. Names of fields and their values are suggested as you type.
+  A day as `@timestamp: "2027-01-01"` is that day where you are. In any other field with a date it is the day in UTC: write
+  `created >= "2027-01-01T00:00:00+06:00"` where the hours matter.
 * **Filter** by a click on a value. Every field shows its most frequent values, and of numbers the range, the average and how they
   are spread.
 * **Sort** by any field, and put documents beside each other to see where they differ.
@@ -87,7 +89,7 @@ name = "Errors of the last day"
 view = "https://logs.example.com/#db=logs&index=logs-*&q=level%3Aerror&time=1d"
 ```
 
-A link is shown only to those who may look into its database. A dashboard holds up to 10,000 letters of text, and the table of a search
+A link is shown only to those who may look into its database. A panel of text holds up to 10,000 letters, and the table of a search
 up to 10,000 documents: to see more, narrow the search or save it as a file.
 
 ### From Kibana
@@ -110,11 +112,14 @@ Search for what should not happen, press "Alert", and choose the limit: the form
 would have rung. Ryvista asks the database itself, every 10 seconds to once a day, and tells you once when the limit is passed and once
 when it is over. With `by` it watches each value of a field, up to 100 of them, and tells you of each that passes the limit or comes
 back, also of one that is no longer among the hundred largest; with `less_than` also one that had documents in the last day and has none now, like a service that went silent, and that one rings
-until it is back. When there is nothing to measure any longer, the message says that, and not that it is over. After three checks that
+until it is back. When a field has more than 100 values, `less_than` and formulas look at the 100 with the most documents, and the page says so. When
+you change what an alert measures while it rings, people are told that, and it begins anew. When there is nothing to measure any longer, the message says that, and not that it is over. After three checks that
 failed it tells you that nobody is watching. An alert whose index or field does not exist is marked on the page, and once in the output
 of the program.
 
-A message that does not arrive is sent again for a day, also after a restart, and by mail to each address for itself. What happened in the meantime comes with it, in order and with its time. Names
+A message that does not arrive is sent again for a day, also after a restart, and by mail to each address for itself. What happened in the meantime comes with it, in order and with its time; where there is no room for
+all of it, the newest is told and the number of the others. An address that takes a message and says nothing for a minute gets it once
+more and not again. What goes to a web address has an `id`, which is the same when the same message comes twice. Names
 out of documents are shortened and cannot call a whole channel (`@everyone`) or hide a link.
 
 In the desktop program you set alerts up in the window. They are checked while it is open; on a Mac it stays open when you close its
@@ -212,7 +217,8 @@ through `open_to_all` or the user of the config file. Then there is a page "Mana
 how long data stays, back up and bring back, and manage users and roles. The account of the database decides what is really allowed.
 
 Each change is for one thing with its whole name, never for a pattern. What cannot be undone asks you to type the name first. A backup
-comes back under new names, beside what is there, and without the policy it had: the policy could delete at once what was just brought back.
+comes back under new names, beside what is there, and without the policy it had: the policy could delete at once what was just brought back. A data stream keeps the time its data stays, and
+the database may delete what is older within minutes: the page says so before you begin.
 
 ## In a window of its own
 
@@ -259,7 +265,8 @@ Ryvista starts the `ssh` of your system, with your keys, your settings and the s
 connection breaks, the next request opens a new one. When Ryvista ends, the tunnel ends too.
 
 * Nobody is asked for anything: the key has to be in the agent of ssh or without a passphrase, and you have to have been on the server
-  once, so that its own key is known. Otherwise Ryvista says what ssh said.
+  once, so that its own key is known. Otherwise Ryvista says what ssh said. This goes for a server in between (`ProxyJump`) too. On a
+  server for others the page says only that the database cannot be reached, and the reason is in the output of Ryvista.
 * Other users of your computer cannot use the tunnel. On Windows they can: there it is a port, as with every tunnel of ssh, and with
   an address of numbers and `https` the certificate has to be for `127.0.0.1` too.
 * After a failure it waits before the next try, up to a minute: servers shut out who knocks too often. Saving the database in the
@@ -288,7 +295,7 @@ url = "http://10.0.0.6:9200"
 ```
 
 With a proxy on the same computer, `listen = "127.0.0.1:5602"` is enough, and **`url` is needed there too**: it is how Ryvista knows
-that other people come. Without it Ryvista is for the one who sits at this computer, may ask for no sign-in, and refuses requests
+that other people come. Where several run on one host, each needs its own, or signing in to one signs you out of the other. Without it Ryvista is for the one who sits at this computer, may ask for no sign-in, and refuses requests
 that came through a proxy. It knows them by the headers that proxies add; one that adds none cannot be recognised, so always set `url`.
 
 A database entry can have `user` with `password_file`, or `api_key_file`. Then everyone who opens the page reads with that

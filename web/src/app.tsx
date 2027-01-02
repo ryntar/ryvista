@@ -141,7 +141,7 @@ export function App() {
       </header>
       {setup && setup.lost.length > 0 && !told && <div class="banner lost row" role="alert"><span>{setup.lost.map(t => <span key={t}>{t} </span>)}</span><span class="space" /><button class="link" onClick={() => setTold(true)}>All right</button></div>}
       {updates?.ready && notUpdated && <NotUpdated version={updates.ready} why={notUpdated} onClose={() => setNotUpdated('')} />}
-      <Safe at={`${page} ${db} ${visit}`}>{own && !setup?.databases.length ? <main class="center"><div class="card"><DatabaseForm key={own[0]?.name} {...(own[0] && { old: own[0] })} onDone={listed} /></div></main>
+      <Safe at={`${page} ${db} ${visit}`}>{own && !setup?.databases.length ? <main class="center"><div class="card"><DatabaseForm key={own[0]?.name} {...(own[0] && { old: own[0] })} own={own} onDone={listed} /></div></main>
         : open && page === 'alerts' ? (alerts ? <Alerts list={alerts} onChange={askAlerts} change={change} /> : <main class="center"><p class="soft">{setup.alerts ? 'Loading…' : 'There are no alerts here.'}</p></main>)
         : open && page === 'files' ? (follows ? <LogFiles list={follows} db={db} own={own} databases={setup.databases} onChange={askFollows} onAllowed={allowed} change={change} /> : <main class="center"><p class="soft">{setup.follows ? 'Loading…' : 'No files are followed here.'}</p></main>)
         : error ? <main class="center"><div class="card message" role="alert"><h1>{db ? `No connection to ${db}` : 'Something is wrong'}</h1><p>{error}</p><button class="primary" onClick={() => (setup ? again() : location.reload())}>Try again</button></div></main>
@@ -276,7 +276,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
       if (w) setNote(w)
       if (!found.length && time) {
         // nothing here: say where the documents are
-        const any = await api.search(db, { scope: scope(view, time, now, 0), size: 1 }, stop.signal).catch(() => null)
+        const any = await api.search(db, { scope: scope(view, time, now, null), size: 1 }, stop.signal).catch(() => null)
         if (any?.pit_id) api.close(db, any.pit_id)
         const hit = any?.hits?.hits?.[0]
         if (hit && !stop.signal.aborted) setNewest(timeOf(hit))
@@ -346,6 +346,7 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
     let timer = 0
     let looks = 0
     let drawn = 0
+    let drawing = false
     let wait = EVERY
     const look = async () => {
       if (document.visibilityState === 'visible') {
@@ -368,9 +369,11 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
           if (stop.signal.aborted) return
           setLive({ count: follower.count, behind: follower.behind })
           // the chart is dearer than a look: every 6 seconds when something came, else every 30
-          if (looks % 3 === 0 && (drawn !== follower.count || looks % 15 === 0)) {
-            await draw(stop.signal)
-            drawn = follower.count
+          // (new rows do not wait for it, and come also when it fails)
+          if (!drawing && looks % 3 === 0 && (drawn !== follower.count || looks % 15 === 0)) {
+            drawing = true
+            const upTo = follower.count
+            draw(stop.signal).then(() => { drawn = upTo }, e => { if (!stop.signal.aborted) setUndrawn((e as Error).message) }).finally(() => { drawing = false })
           }
           looks++
           wait = EVERY
@@ -401,13 +404,13 @@ function Explore({ setup, view, change, onSignIn, list, time }: { setup: Setup; 
   near.current = async (hit, signal) => {
     const at = timeOf(hit)
     const plain = { ...view, query: '', filters: [] }
-    const ask = async (from: number, to: number | undefined, oldest_first: boolean) => {
+    const ask = async (from: number | null, to: number | undefined, oldest_first: boolean) => {
       const { to: _, ...rest } = { ...scope(plain, time, at, from, to).time! }
       const r = await api.search(db, { scope: { ...scope(plain, null, at), time: to === undefined ? rest : { ...rest, to } }, size: AROUND, oldest_first }, signal)
       if (r.pit_id) api.close(db, r.pit_id)
       return r.hits?.hits ?? []
     }
-    const [before, after] = await Promise.all([ask(0, at + 1, false), ask(at, undefined, true)])
+    const [before, after] = await Promise.all([ask(null, at + 1, false), ask(at, undefined, true)])
     return merge(merge([hit], before, 2 * AROUND), after, 3 * AROUND)
   }
   const onAround = useCallback((hit: Hit, signal: AbortSignal) => near.current(hit, signal), [])

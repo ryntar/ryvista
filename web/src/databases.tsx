@@ -1,4 +1,5 @@
 import type { ComponentChildren } from 'preact'
+import { nameFor } from './dbname.ts'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { api, Refused, type Own } from './api.ts'
 import { beside } from './dialog.ts'
@@ -7,7 +8,7 @@ import { Sure } from './sure.tsx'
 type Done = (name: string) => void
 
 /** The address, a name for it, and a certificate when it has its own. */
-export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Done; onCancel?: () => void }) {
+export function DatabaseForm({ old, own, onDone, onCancel }: { old?: Own; own: Own[]; onDone: Done; onCancel?: () => void }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [needed, setNeeded] = useState('')
@@ -31,8 +32,7 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
     const text = (name: string) => String(form.get(name) ?? '').trim()
     const url = text('url').includes('://') ? text('url') : `http://${text('url')}`
     const ssh = text('ssh')
-    // (behind most servers it is localhost:9200)
-    const name = text('name') || ssh.replace(/^(ssh:\/\/)?([^@]*@)?/, '') || url.replace(/^.*:\/\//, '').replace(/\/+$/, '')
+    const name = text('name') || nameFor(url, ssh, own.filter(d => d !== old).map(d => d.name))
     void run(api.putDatabase({ ...(old && { old: old.name }), name, url, ssh, ca_cert: text('ca_cert'), manage: form.get('manage') === 'on' }), name)
   }
   return (
@@ -40,7 +40,7 @@ export function DatabaseForm({ old, onDone, onCancel }: { old?: Own; onDone: Don
       <h1>{old ? `Change ${old.name}` : 'Add a database'}</h1>
       {!old && <p class="soft">Elasticsearch 7.10 or later, or Ryntar.</p>}
       <label>Address <input name="url" defaultValue={old?.url ?? 'http://localhost:9200'} spellcheck={false} autocapitalize="off" autocomplete="off" required autofocus /></label>
-      <label>Name <input name="name" defaultValue={old?.name} placeholder="the address, when left empty" maxLength={100} autocomplete="off" /></label>
+      <label>Name <input name="name" defaultValue={old?.name} placeholder="the server or the address, when left empty" maxLength={100} autocomplete="off" /></label>
       <details open={!!old?.ssh}><summary>It is reached through a server, by SSH</summary>
         <label>Server <input name="ssh" defaultValue={old?.ssh} placeholder="user@server" spellcheck={false} autocapitalize="off" autocomplete="off" /></label>
         <p class="soft small">The address above is then as that server sees it, often http://localhost:9200. Ryvista starts the ssh of this computer with your keys and settings. If you have never been on that server, open it once in a terminal.</p>
@@ -79,7 +79,7 @@ function Dialog({ own, onDone, onClose, below }: { own: Own[]; onDone: Done; onC
   return (
     <dialog ref={dialog} onClose={onClose} {...beside}>
       <div class="databases">
-        {form ? <DatabaseForm {...form} onDone={onDone} onCancel={() => setForm(null)} /> : <>
+        {form ? <DatabaseForm {...form} own={own} onDone={onDone} onCancel={() => setForm(null)} /> : <>
           <h1>Databases</h1>
           <ul>{own.map(d => (
             <li key={d.name}>

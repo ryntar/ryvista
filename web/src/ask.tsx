@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState } from 'preact/hooks'
 import { api, scope } from './api.ts'
 import type { Field } from './fields.ts'
 import { IndexList, Popover, TimePicker } from './pickers.tsx'
-import { beginning, fieldsLike, quoted, wantedAt, type Wanted } from './suggest.ts'
+import { isNumber } from './panels.ts'
+import { fieldsLike, looking, quoted, wantedAt, type Wanted } from './suggest.ts'
 import { words, type Filter, type View } from './view.ts'
 
 export type Patch = Partial<View> | ((v: View) => Partial<View>)
@@ -78,7 +79,7 @@ function QueryInput(p: Props & { text: string; onText: (t: string) => void; onSe
     const { field, text } = w
     const timer = setTimeout(async () => {
       // the most frequent values of what is looked at now, without the query that is being written
-      const starts = text && /^(keyword|constant_keyword|wildcard|text|match_only_text)$/.test(field.type) ? beginning(field.exact!, text) : ''
+      const starts = isNumber(field) ? '' : looking(field, text)
       const top = await api.values(p.view.db, scope({ ...p.view, query: starts }, p.time, Date.now()), field.exact!, stop.signal).catch(() => null)
       if (stop.signal.aborted || !top) return
       const all = (top.aggregations?.values?.buckets ?? []).map(b => [String(b.key_as_string ?? b.key), b.doc_count] as const)

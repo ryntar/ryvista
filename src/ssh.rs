@@ -5,12 +5,14 @@ use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::{
+    fmt,
     io::ErrorKind,
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -29,30 +31,69 @@ const AGAIN_MOST: Duration = Duration::from_secs(60);
 /// What ssh says is kept up to here.
 const SAID: usize = 4 << 10;
 
-/// The server as `ssh` is told: a name of its settings, `user@server`, or `ssh://user@server:2222`.
-pub fn server(text: &str) -> Result<String, String> {
-    let text = text.trim();
-    let plain = |c: char| c.is_alphanumeric() || "._-@:/[]%+".contains(c);
-    // (what begins with a dash would be an option of ssh, and that can start programs)
-    if text.is_empty() || text.len() > 255 || text.starts_with('-') || !text.chars().all(plain) {
-        return Err(format!(
-            "{text:?} is no server for ssh, write user@server or user@server:2222"
-        ));
+/// The server as people write it: a name of the settings of ssh, `user@server`, or `user@server:2222`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    /// As ssh takes it, without the port: `me@web`, `me@::1`.
+    to: String,
+    port: Option<u16>,
+}
+
+impl Server {
+    pub fn read(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        Self::parts(text.strip_prefix("ssh://").unwrap_or(text)).ok_or_else(|| {
+            // (what stands before the @ is not repeated when it may be a password)
+            let text = text
+                .rsplit_once('@')
+                .filter(|x| x.0.contains(':'))
+                .map_or(text, |x| x.1);
+            format!("{text:?} is no server for ssh, write user@server or user@server:2222")
+        })
     }
-    let bare = text.strip_prefix("ssh://").unwrap_or(text);
-    let host = bare.rsplit_once('@').map_or(bare, |x| x.1);
-    if host.is_empty() || host.starts_with('-') || bare.starts_with(['-', '@']) || bare.contains('/') {
-        return Err(format!(
-            "{text:?} is no server for ssh, write user@server or user@server:2222"
-        ));
+
+    fn parts(text: &str) -> Option<Self> {
+        let (user, host) = text.rsplit_once('@').map_or((None, text), |(u, h)| (Some(u), h));
+        // (an address of IPv6 has colons itself: with a port it stands in brackets)
+        let (host, port) = match host.strip_prefix('[') {
+            Some(rest) => {
+                let (host, after) = rest.split_once(']').filter(|x| x.0.contains(':'))?;
+                let port = if after.is_empty() {
+                    None
+                } else {
+                    Some(after.strip_prefix(':')?)
+                };
+                (host, port)
+            }
+            None if host.matches(':').count() > 1 => (host, None),
+            None => host.split_once(':').map_or((host, None), |(h, p)| (h, Some(p))),
+        };
+        let port = match port {
+            Some(p) => Some(
+                p.parse()
+                    .ok()
+                    .filter(|n| *n > 0 && p.bytes().all(|b| b.is_ascii_digit()))?,
+            ),
+            None => None,
+        };
+        // (what begins with a dash would be an option of ssh, and that can start programs)
+        let plain = |t: &str, more: &str| {
+            !t.is_empty() && !t.starts_with('-') && t.chars().all(|c| c.is_alphanumeric() || more.contains(c))
+        };
+        let fits = text.len() <= 255 && plain(host, "._-%+:") && user.is_none_or(|u| plain(u, "._-@%+"));
+        let to = user.map_or(host.into(), |u| format!("{u}@{host}"));
+        fits.then_some(Self { to, port })
     }
-    // (ssh takes a port only in this form; more than one colon is an address of IPv6)
-    let port = (host.split_once(':')).is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    Ok(if port || host.contains("]:") {
-        format!("ssh://{bare}")
-    } else {
-        text.to_string()
-    })
+}
+
+/// What one writes in a terminal to get there.
+impl fmt::Display for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.port {
+            Some(port) => write!(f, "ssh -p {port} {}", self.to),
+            None => write!(f, "ssh {}", self.to),
+        }
+    }
 }
 
 /// The end of a tunnel on this computer: a socket in a folder of its own, where no other user gets in and no other program
@@ -87,13 +128,22 @@ impl End {
     async fn ready(&self, _: &Mutex<Said>) -> bool {
         tokio::net::UnixStream::connect(&self.socket).await.is_ok()
     }
+
+    /// Whoever tidies up the folder for temporary files may take it away while ssh goes on.
+    fn there(&self) -> bool {
+        self.socket.symlink_metadata().is_ok()
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_dir(&self.folder);
+    }
 }
 
 #[cfg(unix)]
 impl Drop for End {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket);
-        let _ = std::fs::remove_dir(&self.folder);
+        self.remove();
     }
 }
 
@@ -119,14 +169,36 @@ impl End {
     async fn ready(&self, said: &Mutex<Said>) -> bool {
         said.lock().unwrap().listens.contains(&self.port.port())
     }
+
+    fn there(&self) -> bool {
+        true
+    }
+
+    fn remove(&self) {}
 }
 
-/// A running ssh. It ends when this is dropped.
+/// A running ssh. It ends when this is dropped: who waits for an answer that comes through it keeps it.
 pub struct Tunnel {
-    child: Child,
-    _guard: Option<Child>,
-    at: End,
+    ssh: Arc<Mutex<Ssh>>,
+    at: Arc<End>,
     said: Arc<Mutex<Said>>,
+    server: Server,
+    /// Waits for the end of ssh.
+    waits: AbortHandle,
+}
+
+struct Ssh {
+    child: Child,
+    guard: Option<Child>,
+    ended: bool,
+}
+
+impl Ssh {
+    /// Its number may soon be that of another program: nobody may remember it any longer.
+    fn is_over(&mut self, at: &End) {
+        (self.ended, self.guard) = (true, None);
+        at.remove();
+    }
 }
 
 #[derive(Default)]
@@ -162,14 +234,33 @@ impl Said {
         self.at = Some(Instant::now());
     }
 
-    fn last(&self) -> Option<&str> {
-        self.text.lines().map(str::trim).rfind(|l| !l.is_empty())
+    /// Why there is no connection. Behind another server the last line says only that the connection was closed, and the
+    /// reason stands before it.
+    fn why(&self) -> Option<String> {
+        let lines: Vec<&str> = self.text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let known = (KNOWN.iter()).find_map(|(said, _)| lines.iter().rfind(|l| l.contains(said)));
+        match known {
+            Some(line) => Some(line.to_string()),
+            None => (!lines.is_empty()).then(|| lines[lines.len().saturating_sub(3)..].join(" ")),
+        }
     }
 }
 
+/// What ssh says, and what helps.
+const KNOWN: [(&str, &str); 2] = [
+    (
+        "Host key verification failed",
+        "This computer does not know the server yet, or its key has changed. Open it once in a terminal and answer the question",
+    ),
+    (
+        "Permission denied",
+        "ssh needs a key it can use without asking: in its agent, or one without a passphrase. Try it in a terminal",
+    ),
+];
+
 /// What is known of the tunnel of a database. `T` is made for each new one.
 pub struct Way<T> {
-    server: String,
+    server: Server,
     /// The database as the server sees it, `localhost:9200`.
     to: String,
     now: Arc<tokio::sync::Mutex<Now<T>>>,
@@ -180,13 +271,13 @@ pub struct Way<T> {
 
 enum Now<T> {
     None,
-    Open(Box<Tunnel>, Arc<T>),
+    Open(Arc<Tunnel>, Arc<T>),
     /// When, why, and how long nobody tries again.
     Failed(Instant, String, Duration),
 }
 
 impl<T: Send + Sync + 'static> Way<T> {
-    pub fn new(server: String, to: String) -> Self {
+    pub fn new(server: Server, to: String) -> Self {
         Self {
             server,
             to,
@@ -196,15 +287,18 @@ impl<T: Send + Sync + 'static> Way<T> {
         }
     }
 
-    /// What was made for the open tunnel. Opens one when there is none, or when the last one broke. That is no matter of the
-    /// request that came first: it may be given up, and the next one finds what came of it.
-    pub async fn open(&self, make: impl FnOnce(&End) -> Result<T, String> + Send + 'static) -> Result<Arc<T>, String> {
+    /// The open tunnel, and what was made for it. Opens one when there is none, or when the last one broke. That is no matter
+    /// of the request that came first: it may be given up, and the next one finds what came of it.
+    pub async fn open(
+        &self,
+        make: impl FnOnce(&End) -> Result<T, String> + Send + 'static,
+    ) -> Result<(Arc<Tunnel>, Arc<T>), String> {
         let mut now = self.now.clone().lock_owned().await;
         let mut wait = AGAIN;
-        match &mut *now {
+        match &*now {
             Now::Open(t, made) => {
-                if t.runs() {
-                    return Ok(made.clone());
+                if t.runs() && t.at.there() {
+                    return Ok((t.clone(), made.clone()));
                 }
             }
             Now::Failed(at, why, wait) if at.elapsed() < *wait => return Err(why.clone()),
@@ -215,14 +309,14 @@ impl<T: Send + Sync + 'static> Way<T> {
         let (server, to, closed) = (self.server.clone(), self.to.clone(), self.closed.clone());
         let task = tokio::spawn(async move {
             let opened = match Tunnel::open(&server, &to).await {
-                Ok(t) => make(&t.at).map(|made| (t, Arc::new(made))),
+                Ok(t) => make(&t.at).map(|made| (Arc::new(t), Arc::new(made))),
                 Err(e) => Err(e),
             };
             match opened {
                 Ok(_) if closed.load(Ordering::SeqCst) => Err("Ryvista ends".into()),
                 Ok((t, made)) => {
-                    *now = Now::Open(t.into(), made.clone());
-                    Ok(made)
+                    *now = Now::Open(t.clone(), made.clone());
+                    Ok((t, made))
                 }
                 Err(e) => {
                     *now = Now::Failed(Instant::now(), e.clone(), wait);
@@ -235,20 +329,6 @@ impl<T: Send + Sync + 'static> Way<T> {
             .unwrap_or_else(|_| Err("This database was changed or closed".into()))
     }
 
-    /// What ssh said of a request that got no answer: whether the server reaches the database is only known to it.
-    pub async fn said(&self) -> Option<String> {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut now = self.now.lock().await;
-        let Now::Open(t, _) = &mut *now else { return None };
-        let ended = !t.runs();
-        let said = t.said.lock().unwrap();
-        let fresh = said.at.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-        // (it also speaks of other things, like the tunnels of its own settings)
-        said.last()
-            .filter(|l| fresh && (ended || l.contains("open failed")))
-            .map(|l| format!("{}: {l}", self.server))
-    }
-
     /// The end of the program.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
@@ -256,6 +336,9 @@ impl<T: Send + Sync + 'static> Way<T> {
             task.abort();
         }
         if let Ok(mut now) = self.now.try_lock() {
+            if let Now::Open(t, _) = &*now {
+                t.end();
+            }
             *now = Now::None;
         }
     }
@@ -274,12 +357,61 @@ impl<T> Drop for Way<T> {
 static OLD: AtomicBool = AtomicBool::new(false);
 const FORKS: &str = "ForkAfterAuthentication=no";
 
+/// Waits for the end of ssh, whether anyone asks for the database or not.
+async fn wait(ssh: Weak<Mutex<Ssh>>, at: Arc<End>) {
+    std::future::poll_fn(|cx| {
+        let Some(ssh) = ssh.upgrade() else {
+            return Poll::Ready(());
+        };
+        let mut ssh = ssh.lock().unwrap();
+        // (what it waits with is kept in the child, and not in this future)
+        if std::pin::pin!(ssh.child.wait()).poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        ssh.is_over(&at);
+        Poll::Ready(())
+    })
+    .await;
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.waits.abort();
+        self.at.remove();
+    }
+}
+
 impl Tunnel {
-    fn runs(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    fn runs(&self) -> bool {
+        let mut ssh = self.ssh.lock().unwrap();
+        if !ssh.ended && !matches!(ssh.child.try_wait(), Ok(None)) {
+            ssh.is_over(&self.at);
+        }
+        !ssh.ended
     }
 
-    async fn open(server: &str, to: &str) -> Result<Self, String> {
+    /// Also when someone still waits for an answer.
+    fn end(&self) {
+        let _ = self.ssh.lock().unwrap().child.start_kill();
+        self.at.remove();
+    }
+
+    /// What ssh said of a request that got no answer: whether the server reaches the database is only known to it.
+    pub async fn said(&self) -> Option<String> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ended = !self.runs();
+        let said = self.said.lock().unwrap();
+        let fresh = said.at.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        // (it also speaks of other things, like the tunnels of its own settings)
+        let failed = || said.text.lines().map(str::trim).rfind(|l| l.contains("open failed"));
+        let text = match ended {
+            true => said.why(),
+            false => failed().map(Into::into),
+        };
+        text.filter(|_| fresh).map(|l| format!("{}: {l}", self.server))
+    }
+
+    async fn open(server: &Server, to: &str) -> Result<Self, String> {
         let knows = !OLD.load(Ordering::Relaxed);
         let opened = Self::start(server, to, knows).await;
         match &opened {
@@ -291,8 +423,8 @@ impl Tunnel {
         }
     }
 
-    async fn start(server: &str, to: &str, knows: bool) -> Result<Self, String> {
-        let at = End::new().await?;
+    async fn start(server: &Server, to: &str, knows: bool) -> Result<Self, String> {
+        let at = Arc::new(End::new().await?);
         let mut command = Command::new("ssh");
         command.args(["-N", "-T", "-L", &at.forward(to)]);
         for option in [
@@ -319,12 +451,19 @@ impl Tunnel {
             // (else it would go on by itself, without this program)
             command.args(["-o", FORKS]);
         }
-        command.args(["--", server]);
+        if let Some(port) = server.port {
+            command.args(["-p", &port.to_string()]);
+        }
+        command.args(["--", &server.to]);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         command.kill_on_drop(true);
+        // (what stands above does not reach the ssh that goes to a server in between. In a session of its own no one finds the
+        // terminal of this program, and no window opens either)
+        command.env("SSH_ASKPASS_REQUIRE", "never").env_remove("SSH_ASKPASS");
+        alone(&mut command);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // (CREATE_NO_WINDOW)
         let mut child = command.spawn().map_err(|e| match e.kind() {
@@ -335,11 +474,17 @@ impl Tunnel {
         })?;
         let said = Arc::new(Mutex::new(Said::default()));
         let mut listening = tokio::spawn(listen(child.stderr.take().expect("it was asked for"), said.clone()));
-        let mut tunnel = Self {
-            _guard: guard(&child, &at),
+        let ssh = Arc::new(Mutex::new(Ssh {
+            guard: guard(&child, &at),
             child,
+            ended: false,
+        }));
+        let tunnel = Self {
+            waits: tokio::spawn(wait(Arc::downgrade(&ssh), at.clone())).abort_handle(),
+            ssh,
             at,
             said,
+            server: server.clone(),
         };
         let end = Instant::now() + OPEN;
         loop {
@@ -350,18 +495,18 @@ impl Tunnel {
                 if knows && unknown(&said.text) {
                     return Err(said.text.clone());
                 }
-                return Err(explain(server, said.last().unwrap_or("ssh ended and did not say why")));
+                return Err(explain(
+                    server,
+                    &said.why().unwrap_or("it ended and did not say why".into()),
+                ));
             }
             if tunnel.at.ready(&tunnel.said).await && tunnel.runs() {
                 return Ok(tunnel);
             }
             if Instant::now() > end {
                 let said = tunnel.said.lock().unwrap();
-                let why = said.last().map(|l| format!(": {l}")).unwrap_or_default();
-                return Err(format!(
-                    "ssh {server}: no connection after {} seconds{why}",
-                    OPEN.as_secs()
-                ));
+                let why = said.why().map(|l| format!(": {l}")).unwrap_or_default();
+                return Err(format!("{server}: no connection after {} seconds{why}", OPEN.as_secs()));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -389,22 +534,31 @@ fn unknown(said: &str) -> bool {
         .contains("bad configuration option: forkafterauthentication")
 }
 
-fn explain(server: &str, said: &str) -> String {
-    let what = if said.contains("Host key verification failed") {
-        "This computer does not know the server yet, or its key has changed. Open it once in a terminal and answer the question"
-    } else if said.contains("Permission denied") {
-        "ssh needs a key it can use without asking: in its agent, or one without a passphrase. Try it in a terminal"
-    } else {
-        return format!("ssh {server}: {said}");
-    };
-    format!("ssh {server}: {said} {what}: ssh {server}")
+fn explain(server: &Server, said: &str) -> String {
+    match KNOWN.iter().find(|(known, _)| said.contains(known)) {
+        Some((_, what)) => format!("{server}: {said} {what}: {server}"),
+        None => format!("{server}: {said}"),
+    }
 }
+
+/// Begins the program in a session of its own, which has no terminal.
+#[cfg(unix)]
+fn alone(command: &mut Command) {
+    // SAFETY: between fork and exec this asks the system for one thing, and touches no memory
+    unsafe { command.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into)) };
+}
+
+#[cfg(not(unix))]
+fn alone(_: &mut Command) {}
 
 /// Nothing can be done any more when this program is killed, and ssh would go on for ever. So a small process waits for the
 /// end of its input, which comes with the end of this program however that happens.
 #[cfg(unix)]
 fn guard(of: &Child, at: &End) -> Option<Child> {
-    Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    // (Ctrl+C in the terminal ends everything that runs there, and this has to be the last)
+    alone(&mut command);
+    command
         .args([
             "-c",
             "read _; kill \"$0\"; rm -f \"$1/s\"; rmdir \"$1\"",
@@ -419,9 +573,51 @@ fn guard(of: &Child, at: &End) -> Option<Child> {
         .ok()
 }
 
-#[cfg(not(unix))]
-fn guard(_: &Child, _: &End) -> Option<Child> {
+/// Windows ends what belongs to a job with the last one who holds the job, and that is this program.
+#[cfg(windows)]
+fn guard(of: &Child, _: &End) -> Option<Child> {
+    static JOB: std::sync::OnceLock<Option<std::os::windows::io::OwnedHandle>> = std::sync::OnceLock::new();
+    if let Some(job) = JOB.get_or_init(job) {
+        belongs(of, job);
+    }
     None
+}
+
+#[cfg(windows)]
+fn job() -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: the handle is looked at before it is used, and what is written is as long as it says
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let done = SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        );
+        (done != 0).then_some(job)
+    }
+}
+
+#[cfg(windows)]
+fn belongs(child: &Child, job: &std::os::windows::io::OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    let Some(process) = child.raw_handle() else {
+        return false;
+    };
+    // SAFETY: both handles are open as long as their owners are borrowed
+    unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) != 0 }
 }
 
 #[cfg(test)]
@@ -431,14 +627,17 @@ mod tests {
     #[test]
     fn servers() {
         for (text, to) in [
-            (" web ", "web"),
-            ("me@web.example.com", "me@web.example.com"),
-            ("me@web:2222", "ssh://me@web:2222"),
-            ("ssh://me@web:2222", "ssh://me@web:2222"),
-            ("me@[::1]:2222", "ssh://me@[::1]:2222"),
-            ("me@fe80::1%en0", "me@fe80::1%en0"),
+            (" web ", "ssh web"),
+            ("me@web.example.com", "ssh me@web.example.com"),
+            ("me@web:2222", "ssh -p 2222 me@web"),
+            ("ssh://me@web:2222", "ssh -p 2222 me@web"),
+            ("me@corp.example@web", "ssh me@corp.example@web"),
+            // (ssh itself takes no brackets)
+            ("me@[::1]:2222", "ssh -p 2222 me@::1"),
+            ("me@[::1]", "ssh me@::1"),
+            ("me@fe80::1%en0", "ssh me@fe80::1%en0"),
         ] {
-            assert_eq!(server(text).as_deref(), Ok(to));
+            assert_eq!(Server::read(text).unwrap().to_string(), to);
         }
         for text in [
             "",
@@ -453,18 +652,66 @@ mod tests {
             "@",
             "me@",
             "a\nb",
+            "me@web:",
+            "me@web:0",
+            "me@web:+22",
+            "me@web:99999",
+            "me@[::1",
+            "me@[::1]2222",
+            "me@[web]:22",
+            "@web",
         ] {
-            assert!(server(text).is_err(), "{text:?}");
+            assert!(Server::read(text).is_err(), "{text:?}");
         }
+        let e = Server::read("me:geheim@web").unwrap_err();
+        assert!(e.contains("web") && !e.contains("geheim"), "{e}");
     }
 
     #[test]
     fn last_words() {
-        let mut s = Said::default();
-        assert_eq!(s.last(), None);
-        s.text = "Welcome\r\nPermission denied (publickey).\r\n\r\n".into();
-        assert_eq!(s.last(), Some("Permission denied (publickey)."));
-        assert!(explain("web", s.last().unwrap()).contains("terminal: ssh web"));
+        let web = Server::read("me@web:2222").unwrap();
+        let why = |text: &str| {
+            let s = Said {
+                text: text.into(),
+                ..Said::default()
+            };
+            s.why().map(|w| explain(&web, &w))
+        };
+        assert_eq!(why("\r\n"), None);
+        // (behind another server the reason is not in the last line)
+        let closed = "Connection closed by UNKNOWN port 65535\r\n";
+        for (said, what) in [
+            ("me@web: Permission denied (publickey).", "needs a key"),
+            ("Host key verification failed.", "does not know the server"),
+        ] {
+            let text = why(&format!("Welcome\r\n{said}\r\n{closed}\r\n")).unwrap();
+            assert!(text.contains(said) && text.contains(what), "{text}");
+            assert!(text.ends_with(": ssh -p 2222 me@web"), "{text}");
+        }
+        let text = why(&format!("a\nkex_exchange: no\nsecond\n{closed}")).unwrap();
+        assert!(
+            text.contains("no second Connection closed") && !text.contains("a kex"),
+            "{text}"
+        );
+    }
+
+    /// The system ends what belongs to a job with the one who holds it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn nothing_is_left_on_windows() {
+        let job = job().unwrap();
+        let mut long = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(belongs(&long, &job));
+        assert!(long.try_wait().unwrap().is_none());
+        drop(job);
+        tokio::time::timeout(Duration::from_secs(5), long.wait())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -491,6 +738,6 @@ mod tests {
         listen(text.as_bytes(), said.clone()).await;
         let said = said.lock().unwrap();
         assert_eq!(said.listens, [5001]);
-        assert!(said.last().unwrap().ends_with("port: 5695"));
+        assert!(said.why().unwrap().ends_with("port: 5695"));
     }
 }

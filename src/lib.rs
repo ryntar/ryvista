@@ -39,14 +39,13 @@ fn random() -> String {
 
 pub fn app(c: &config::Config) -> Result<App, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let databases: Vec<_> = (c.databases.iter())
-        .map(|d| Db::new(d).map(Arc::new))
-        .collect::<Result<_, _>>()?;
     let public = c.url.as_deref().and_then(|u| reqwest::Url::parse(u).ok());
     let host = public.as_ref().and_then(|u| u.host_str());
     // (an address of its own means that other people open it, through a proxy on this computer)
     let here = c.listen.ip().is_loopback();
     let local = here && host.is_none_or(|h| LOCAL.contains(&h));
+    let of = |d| Db::new(d).map(|db| Arc::new(if local { db } else { db.for_others() }));
+    let databases: Vec<_> = c.databases.iter().map(of).collect::<Result<_, _>>()?;
     if !local && !c.open_to_all {
         // (a user of the config file, like a database without users, lets everyone in)
         if let Some(d) = databases.iter().find(|d| d.fixed.is_some()) {
@@ -70,6 +69,7 @@ pub fn app(c: &config::Config) -> Result<App, String> {
         local,
         hosts,
         secure,
+        port: public.as_ref().and_then(|u| u.port_or_known_default()),
         open: local || c.open_to_all,
         console: c.console,
         links: c.links.clone(),
@@ -83,7 +83,11 @@ pub fn app(c: &config::Config) -> Result<App, String> {
             c.url.clone(),
             c.state.as_ref().map(|p| p.with_extension("alerts")),
         )?,
-        follows: Follows::fixed(c.follows.clone(), c.state.clone())?,
+        follows: {
+            let home = |d: &config::Database| (d.name.clone(), follow::home(&d.url, d.ssh.as_deref()));
+            let homes = c.databases.iter().map(home).collect();
+            Follows::fixed(c.follows.clone(), c.state.clone(), homes)?
+        },
     })
 }
 
@@ -98,6 +102,7 @@ pub fn desktop(own: Own, alerts: Alerts, follows: Follows) -> App {
         local: true,
         hosts: Some(LOCAL.map(String::from).into()),
         secure: false,
+        port: None,
         open: true,
         console: true,
         links: Vec::new(),
@@ -108,7 +113,7 @@ pub fn desktop(own: Own, alerts: Alerts, follows: Follows) -> App {
         alerts,
         follows,
     };
-    app.reopen();
+    app.reopen(None);
     app
 }
 

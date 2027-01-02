@@ -201,7 +201,12 @@ fn target(mut table: toml::Table) -> Result<Target, String> {
         if let Some(path) = table.remove(&format!("{secret}_file")) {
             let path = path.as_str().ok_or(format!("{secret}_file is no path"))?;
             let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            table.insert(secret.into(), text.trim().into());
+            // (a password may have spaces at its ends, and an editor leaves only the end of the line)
+            let text = match secret {
+                "password" => text.trim_end_matches(['\r', '\n']),
+                _ => text.trim(),
+            };
+            table.insert(secret.into(), text.into());
         }
     }
     let given = serde_json::to_value(&table).map_err(|e| e.to_string())?;
@@ -325,13 +330,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     for text in given {
         let (name, address) = match text.split_once('=') {
             Some((n, a)) if !n.contains("://") => (n.to_string(), a.to_string()),
-            _ => (
-                text.split_once("://")
-                    .map_or(text.as_str(), |x| x.1)
-                    .trim_end_matches('/')
-                    .to_string(),
-                text,
-            ),
+            _ => {
+                let name = text.split_once("://").map_or(text.as_str(), |x| x.1);
+                // (a password in it would be refused, and must not be in what is said about that)
+                let name = name.rsplit_once('@').map_or(name, |x| x.1);
+                (name.trim_end_matches('/').to_string(), text)
+            }
         };
         let (user, password_file, api_key_file) = (None, None, None);
         databases.push(Database {
@@ -405,10 +409,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         if !names.contains(&f.db) {
             return Err(wrong(format!("there is no database {:?}", f.db)));
         }
-        if follows
-            .iter()
-            .any(|x| (&x.db, &x.path, &x.index) == (&f.db, &f.path, &f.index))
-        {
+        if follows.iter().any(|x| x.key() == f.key()) {
             return Err(wrong("it is there twice".into()));
         }
         follows.push(f);
@@ -444,7 +445,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
 
 /// The address people open, as scheme, host and port and nothing else: links in messages are made with it.
 fn origin(text: &str) -> Result<String, String> {
-    let u = reqwest::Url::parse(text).map_err(|e| format!("--url {text}: {e}"))?;
+    let u = reqwest::Url::parse(text).map_err(|e| format!("--url: {e}, write it as https://logs.example.com"))?;
     let user = !u.username().is_empty() || u.password().is_some();
     if user || u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
         // (not repeated: there may be a password in it)
@@ -475,7 +476,8 @@ pub(crate) fn check(d: &mut Database) -> Result<(), String> {
         return Err(format!("{name}: set user with password_file, or api_key_file alone"));
     }
     if let Some(s) = &mut d.ssh {
-        *s = ssh::server(s).map_err(|e| format!("{name}: {e}"))?;
+        ssh::Server::read(s).map_err(|e| format!("{name}: {e}"))?;
+        *s = s.trim().into();
     }
     d.url = url.as_str().trim_end_matches('/').to_string();
     Ok(())
@@ -651,5 +653,34 @@ mod tests {
             let e = run(args).unwrap_err();
             assert!(e.contains(part), "{args:?}: {e}");
         }
+    }
+
+    #[test]
+    fn no_password_is_repeated() {
+        for args in [
+            &["--url", "https://ann:geheim@h:99999"][..],
+            &["--url", "ftp://ann:geheim@h"],
+            &["http://ann:geheim@h:9200"],
+            &["http://ann:geheim@h:99999"],
+            &["http://ann:ge@heim@h:9200"],
+            &["--ssh", "ann:geheim@h", "http://a"],
+        ] {
+            let e = run(args).unwrap_err();
+            assert!(!e.contains("heim"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_password_keeps_its_spaces() {
+        let secret = std::env::temp_dir().join(format!("ryvista-mail-{}", std::process::id()));
+        fs::write(&secret, " pa ss \r\n").unwrap();
+        let mail = format!(
+            "[[send]]\nname = 'm'\nkind = 'mail'\nserver = 's'\nport = 25\nsecurity = 'tls'\nuser = 'u'\n\
+             from = 'a@b.c'\nto = 'a@b.c'\npassword_file = '{}'\n",
+            secret.display()
+        );
+        let c = file(&mail).unwrap();
+        fs::remove_file(secret).unwrap();
+        assert!(matches!(&c.targets[0].way, crate::send::Way::Mail { password, .. } if password == " pa ss "));
     }
 }

@@ -36,6 +36,9 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [build-dependencies]
 flate2 = "1"
 

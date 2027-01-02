@@ -66,6 +66,8 @@ pub struct App {
     pub hosts: Option<Vec<String>>,
     /// The page is reached by HTTPS.
     pub secure: bool,
+    /// The port people open, where it is known.
+    pub port: Option<u16>,
     /// Databases that need no password may be served: to this computer only, or because the owner said so.
     pub open: bool,
     /// People may write requests themselves.
@@ -185,7 +187,7 @@ pub struct Guesses {
 #[derive(Clone)]
 struct Guess {
     wrong: u32,
-    last: Instant,
+    last: tokio::time::Instant,
     /// Those that wait for this name.
     waiting: Arc<Semaphore>,
 }
@@ -223,7 +225,10 @@ impl Guesses {
             let text = "Very many passwords are being tried for this name. Try it again in a moment";
             return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, text));
         };
-        tokio::time::sleep(Self::pause(g.wrong)).await;
+        let since = g.last.elapsed();
+        if since < FORGOTTEN {
+            tokio::time::sleep(Self::pause(g.wrong).saturating_sub(since)).await;
+        }
         Ok(Some(place))
     }
 
@@ -244,13 +249,13 @@ impl Guesses {
         }
         let g = all.entry(number).or_insert_with(|| Guess {
             wrong: 0,
-            last: Instant::now(),
+            last: tokio::time::Instant::now(),
             waiting: Arc::new(Semaphore::new(PLACES)),
         });
         if g.last.elapsed() > FORGOTTEN {
             g.wrong = 0;
         }
-        (g.wrong, g.last) = (g.wrong.saturating_add(1), Instant::now());
+        (g.wrong, g.last) = (g.wrong.saturating_add(1), tokio::time::Instant::now());
         // (the first, the second, the fourth … : the log does not grow with every guess)
         if g.wrong.is_power_of_two() {
             let (db, name) = (&who.0, who.1.chars().take(100).collect::<String>());
@@ -577,10 +582,14 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 impl App {
     /// Connects to the databases of the list as it is now. One that cannot be (its certificate file is gone) is left out.
-    pub fn reopen(&self) {
+    /// Those that stayed as they were keep their connections, except the one that was `saved`: that one is tried at once.
+    pub fn reopen(&self, saved: Option<&str>) {
         if let Some(own) = &self.own {
+            let mut open = self.databases.write().unwrap();
+            let same = |d: &Database| open.iter().find(|x| *x.of == *d && Some(&*x.name) != saved).cloned();
             let all = own.databases().into_iter();
-            *self.databases.write().unwrap() = all.filter_map(|d| Db::new(&d).ok().map(Arc::new)).collect();
+            let all = all.filter_map(|d| same(&d).or_else(|| Db::new(&d).ok().map(Arc::new)));
+            *open = all.collect();
         }
     }
 
@@ -615,17 +624,21 @@ impl App {
         cookie(headers, self.cookie.get()?)
     }
 
-    /// Gives the cookie its name, when it is known where the page is served.
+    /// Gives the cookie its name, when it is known where the page is served. The port people open counts: in containers
+    /// every program may have the same one inside.
     pub fn served_at(&self, port: u16) {
+        let port = self.port.unwrap_or(port);
         // (with this beginning a browser takes it only from this very host, and only by HTTPS)
         let host = if self.secure { "__Host-" } else { "" };
         self.cookie.get_or_init(|| format!("{host}ryvista-{port}"));
     }
 
     /// What people have to know about the files of this program.
-    fn lost(&self) -> Vec<&String> {
+    fn lost(&self) -> Vec<String> {
         let own = self.own.iter().flat_map(|o| &o.lost);
-        own.chain(&self.alerts.lost).chain(&self.follows.lost).collect()
+        let all = own.chain(&self.alerts.lost).chain(&self.follows.lost).cloned();
+        let now = [self.alerts.trouble.text(), self.follows.trouble.text()];
+        all.chain(now.into_iter().flatten()).collect()
     }
 
     /// The database and the login for a request that reads from it.
@@ -717,6 +730,7 @@ async fn info(State(app): Shared, Path(name): Path<String>, headers: HeaderMap) 
             StatusCode::BAD_GATEWAY,
             "The database refuses the user of the config file",
         )),
+        Err(e) if e.status == StatusCode::FORBIDDEN && !signed_in && !app.open => Ok(Json(json!({"state": "sign_in"}))),
         // (a user may read indices without being allowed to ask for the version)
         Err(e) if e.status == StatusCode::FORBIDDEN => Ok(Json(
             json!({"state": "ready", "signed_in": signed_in, "manage": changes, "links": links}),
@@ -874,7 +888,7 @@ async fn put_database(State(app): Shared, Body(p): Body<Put>) -> Result<Json<Val
         // (the password was for the address as it was)
         app.sessions.forget(&name);
     }
-    app.reopen();
+    app.reopen(Some(&name));
     Ok(Json(json!({})))
 }
 
@@ -902,7 +916,7 @@ async fn remove_database(State(app): Shared, Body(r): Body<Gone>) -> Result<Json
     app.follows.remove_database(&r.name)?;
     own.remove(&r.name)?;
     app.sessions.forget(&r.name);
-    app.reopen();
+    app.reopen(None);
     Ok(Json(json!({})))
 }
 
@@ -1219,4 +1233,53 @@ struct Close {
 async fn close(Reader { db, auth }: Reader, Body(r): Body<Close>) -> Answer {
     db.pass(auth.as_ref(), Method::DELETE, "/_pit", Some(json!({"id": r.pit})))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Who knows the password does not wait for what others tried long ago.
+    #[tokio::test(start_paused = true)]
+    async fn old_guesses_hold_nobody_up() {
+        let g = Guesses::default();
+        let ann = ("db".to_string(), "ann".to_string());
+        let waits = async || {
+            let began = tokio::time::Instant::now();
+            drop(g.turn(g.number(&ann, false)).await.unwrap());
+            began.elapsed().as_secs()
+        };
+        (0..8).for_each(|_| g.wrong(&ann, false));
+        assert_eq!(waits().await, 10);
+        assert_eq!(waits().await, 0);
+        g.wrong(&ann, false);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(waits().await, 6);
+        g.wrong(&ann, false);
+        tokio::time::advance(FORGOTTEN).await;
+        assert_eq!(waits().await, 0);
+    }
+
+    /// A change of one database leaves the connections of the others alone, and the one that was saved is tried at once.
+    #[tokio::test]
+    async fn the_other_databases_stay_as_they_are() {
+        let folder = std::env::temp_dir().join(format!("ryvista-list-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let own = Own::read(folder.join("desktop.json"), folder.clone()).unwrap();
+        let alerts = Alerts::read(folder.join("alerts.json")).unwrap();
+        let follows = Follows::read(folder.join("follow.json"), folder.join("places.json")).unwrap();
+        let app = Arc::new(crate::desktop(own, alerts, follows));
+        let save = async |name: &str, old: Option<&str>| {
+            let p = json!({"old": old, "name": name, "url": "http://localhost:1", "ssh": "me@web"});
+            let p = serde_json::from_value(p).unwrap();
+            let _ = put_database(State(app.clone()), Body(p)).await.unwrap();
+            app.db(name).unwrap()
+        };
+        let a = save("a", None).await;
+        let b = save("b", None).await;
+        assert!(Arc::ptr_eq(&a, &app.db("a").unwrap()));
+        assert!(!Arc::ptr_eq(&a, &save("a", Some("a")).await));
+        assert!(Arc::ptr_eq(&b, &app.db("b").unwrap()));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

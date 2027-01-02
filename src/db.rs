@@ -39,6 +39,8 @@ const STALLED: Duration = Duration::from_secs(20);
 #[derive(Clone)]
 pub struct Db {
     pub name: String,
+    /// What it was made of.
+    pub of: Arc<Database>,
     way: Arc<Way>,
     /// The user of the config file: everyone reads as this one.
     pub fixed: Option<HeaderValue>,
@@ -50,6 +52,9 @@ pub struct Db {
     pub manage: bool,
     /// So long it has to begin with its answer.
     within: Option<Duration>,
+    /// Why it cannot be reached is written in the log and not told on the page: the names of servers and of accounts on them
+    /// are no matter of everyone who opens it. What was written last is not written again.
+    quiet: Option<Arc<Mutex<String>>>,
 }
 
 enum Way {
@@ -62,6 +67,16 @@ struct Client {
     http: reqwest::Client,
     url: String,
 }
+
+/// A client, and the tunnel it needs for as long as an answer comes.
+#[derive(Clone)]
+struct Line {
+    client: Arc<Client>,
+    tunnel: Option<Arc<ssh::Tunnel>>,
+}
+
+/// What an answer holds on to until it is passed on.
+type Held = (Turn, Line);
 
 #[derive(Clone)]
 struct Settings {
@@ -252,13 +267,14 @@ impl Db {
         let straight = settings.client(None)?;
         let way = match (&d.ssh, host, port) {
             (Some(server), Some(host), Some(port)) => {
-                let way = ssh::Way::new(server.clone(), format!("{host}:{port}"));
+                let way = ssh::Way::new(ssh::Server::read(server)?, format!("{host}:{port}"));
                 Way::Through((settings, way).into())
             }
             _ => Way::Straight(straight.into()),
         };
         Ok(Self {
             name: d.name.clone(),
+            of: d.clone().into(),
             way: way.into(),
             fixed,
             turns: Turns::new().into(),
@@ -270,7 +286,30 @@ impl Db {
             working: false,
             manage: d.manage,
             within: None,
+            quiet: None,
         })
+    }
+
+    /// The same database, for a page that others open too.
+    pub fn for_others(self) -> Self {
+        Self {
+            quiet: Some(Arc::default()),
+            ..self
+        }
+    }
+
+    /// An error of the way to the database, as the page gets it.
+    fn lost(&self, status: StatusCode, what: &str, why: &str) -> Error {
+        let text = format!("{} {what}: {why}", self.name);
+        let Some(last) = &self.quiet else {
+            return Error::new(status, text);
+        };
+        let mut last = last.lock().unwrap();
+        if *last != text {
+            eprintln!("ryvista: {text}");
+            *last = text;
+        }
+        Error::new(status, format!("{} {what}. The log of Ryvista says why", self.name))
     }
 
     /// The same database, asked by this program itself.
@@ -290,16 +329,18 @@ impl Db {
         }
     }
 
-    async fn client(&self) -> Result<Arc<Client>, Error> {
-        match &*self.way {
-            Way::Straight(c) => Ok(c.clone()),
+    async fn line(&self) -> Result<Line, Error> {
+        let (client, tunnel) = match &*self.way {
+            Way::Straight(c) => (c.clone(), None),
             Way::Through(t) => {
                 let (settings, way) = &**t;
-                let failed = |e| Error::new(StatusCode::BAD_GATEWAY, format!("{} cannot be reached: {e}", self.name));
+                let failed = |e: String| self.lost(StatusCode::BAD_GATEWAY, "cannot be reached", &e);
                 let settings = settings.clone();
-                way.open(move |at| settings.client(Some(at))).await.map_err(failed)
+                let open = way.open(move |at| settings.client(Some(at))).await;
+                open.map(|(t, c)| (c, Some(t))).map_err(failed)?
             }
-        }
+        };
+        Ok(Line { client, tunnel })
     }
 
     /// Ends what runs for this database beside this program.
@@ -315,16 +356,15 @@ impl Db {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<(reqwest::Response, Turn), Error> {
+    ) -> Result<(reqwest::Response, Held), Error> {
         let Some(turn) = self.turns.next(auth, self.working).await else {
             let text = format!("{} has too much to do right now. Try it again in a moment", self.name);
             return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, text));
         };
-        let client = self.client().await?;
+        let line = self.line().await?;
         // (the header tells an administrator of the database whose searches these are)
-        let mut r = client
-            .http
-            .request(method, format!("{}{path}", client.url))
+        let mut r = (line.client.http)
+            .request(method, format!("{}{path}", line.client.url))
             .header("x-opaque-id", "ryvista");
         if let Some(auth) = self.fixed.as_ref().or(auth) {
             r = r.header(header::AUTHORIZATION, auth);
@@ -334,7 +374,12 @@ impl Db {
         }
         let sent = timeout(self.within.unwrap_or(Duration::MAX), r.send()).await;
         let e = match sent {
-            Ok(Ok(answer)) => return Ok((answer, turn)),
+            Ok(Ok(answer)) => {
+                if let Some(last) = &self.quiet {
+                    last.lock().unwrap().clear();
+                }
+                return Ok((answer, (turn, line)));
+            }
             Ok(Err(e)) => e,
             Err(_) => {
                 let text = format!("This took longer than {SECONDS} seconds, and was given up");
@@ -346,16 +391,13 @@ impl Db {
         } else {
             why(&e)
         };
-        if let Way::Through(t) = &*self.way
+        if let Some(t) = &line.tunnel
             && !e.is_timeout()
-            && let Some(said) = t.1.said().await
+            && let Some(said) = t.said().await
         {
             text = said;
         }
-        Err(Error::new(
-            StatusCode::BAD_GATEWAY,
-            format!("{} does not answer: {text}", self.name),
-        ))
+        Err(self.lost(StatusCode::BAD_GATEWAY, "does not answer", &text))
     }
 
     async fn send(
@@ -364,11 +406,11 @@ impl Db {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
-    ) -> Result<(reqwest::Response, Turn), Error> {
-        let (answer, turn) = self.request(auth, method, path, body).await?;
+    ) -> Result<(reqwest::Response, Held), Error> {
+        let (answer, held) = self.request(auth, method, path, body).await?;
         let status = answer.status();
         if status.is_success() {
-            return Ok((answer, turn));
+            return Ok((answer, held));
         }
         let text = small(answer).await.unwrap_or_default();
         let message = match status {
@@ -403,15 +445,26 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Vec<u8>, Error> {
-        let (answer, _turn) = self.send(auth, method, path, body.map(text)).await?;
+        let (answer, _held) = self.send(auth, method, path, body.map(text)).await?;
         upto(answer, 16 * SMALL).await
     }
 
     /// Sends many documents at once.
     pub async fn write(&self, auth: Option<&HeaderValue>, path: &str, lines: Vec<u8>) -> Result<Value, Error> {
-        let (answer, _turn) = self.send(auth, Method::POST, path, Some(lines)).await?;
-        // (it says something of each document that it did not take)
-        serde_json::from_slice(&upto(answer, 16 * SMALL).await?).map_err(|_| {
+        let (answer, _held) = self.send(auth, Method::POST, path, Some(lines)).await?;
+        // (it says something of each document that it did not take, with all that stands in it. And when this answer is not read
+        // to its end, nobody knows what was written)
+        let mut short = Short::default();
+        let mut stream = answer.bytes_stream();
+        while let Some(piece) = stream.next().await {
+            let piece = piece.map_err(|e| Error::new(StatusCode::BAD_GATEWAY, why(&e)))?;
+            piece.iter().for_each(|b| short.push(*b));
+            if short.out.len() > 128 * SMALL {
+                let text = "The database answered with more than expected. Some of the documents may be written";
+                return Err(Error::new(StatusCode::BAD_GATEWAY, text));
+            }
+        }
+        serde_json::from_slice(&short.out).map_err(|_| {
             Error::new(
                 StatusCode::BAD_GATEWAY,
                 "The database gave no answer about the documents",
@@ -427,7 +480,7 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        let (answer, _turn) = self.send(auth, method, path, body.map(text)).await?;
+        let (answer, _held) = self.send(auth, method, path, body.map(text)).await?;
         let bytes = small(answer).await?;
         serde_json::from_slice(&bytes).map_err(|_| {
             Error::new(
@@ -446,9 +499,9 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Response, Error> {
-        let (answer, turn) = self.send(auth, method, path, body.map(text)).await?;
+        let (answer, held) = self.send(auth, method, path, body.map(text)).await?;
         let said = warnings(answer.headers());
-        let mut out = ([(header::CONTENT_TYPE, "application/json")], passed(answer, turn)).into_response();
+        let mut out = ([(header::CONTENT_TYPE, "application/json")], passed(answer, held)).into_response();
         if let Some(said) = said {
             out.headers_mut().insert("x-warning", said);
         }
@@ -463,7 +516,7 @@ impl Db {
         path: &str,
         body: Option<Value>,
     ) -> Result<Response, Error> {
-        let (answer, turn) = self.request(auth, method, path, body.map(text)).await?;
+        let (answer, held) = self.request(auth, method, path, body.map(text)).await?;
         let status = answer.status();
         if status == StatusCode::UNAUTHORIZED {
             return Err(Error::new(status, "Sign in to this database"));
@@ -475,7 +528,7 @@ impl Db {
             ),
             (HeaderName::from_static("x-status"), status.as_u16().into()),
         ];
-        Ok((head, passed(answer, turn)).into_response())
+        Ok((head, passed(answer, held)).into_response())
     }
 }
 
@@ -484,11 +537,11 @@ fn text(body: Value) -> Vec<u8> {
 }
 
 /// The answer piece by piece. A task of its own takes it from the database, so that a page which stops reading cannot keep
-/// the place of others for ever.
-fn passed(answer: reqwest::Response, turn: Turn) -> Body {
+/// the place of others for ever. `held` is free when that is over.
+fn passed(answer: reqwest::Response, held: impl Send + 'static) -> Body {
     let (to, from) = mpsc::channel(1);
     tokio::spawn(async move {
-        let _turn = turn;
+        let _held = held;
         let mut left = ANSWER;
         let mut pieces = answer.bytes_stream();
         // (the next piece is asked for when the one before was taken: nothing piles up here)
@@ -535,6 +588,56 @@ fn warnings(headers: &HeaderMap) -> Option<HeaderValue> {
 
 async fn small(answer: reqwest::Response) -> Result<Vec<u8>, Error> {
     upto(answer, SMALL).await
+}
+
+/// JSON as it comes, with each text in it cut after so many bytes.
+#[derive(Default)]
+struct Short {
+    out: Vec<u8>,
+    /// Inside of a text, and how much of that was kept.
+    text: bool,
+    kept: usize,
+    cut: bool,
+    /// What belongs together: a letter with a backslash, and the second half of a pair.
+    unit: Vec<u8>,
+    half: bool,
+}
+
+impl Short {
+    const TEXT: usize = 700;
+
+    fn push(&mut self, b: u8) {
+        if !self.text {
+            self.out.push(b);
+            (self.text, self.kept, self.cut, self.half) = (b == b'"', 0, false, false);
+            return;
+        }
+        self.unit.push(b);
+        let whole = match self.unit[..] {
+            [b'\\'] => false,
+            [b'\\', b'u', ..] => self.unit.len() == 6,
+            _ => true,
+        };
+        if !whole {
+            return;
+        }
+        if self.unit == b"\"" {
+            self.text = false;
+            self.out.push(b'"');
+        } else {
+            let inside = b & 0xC0 == 0x80;
+            self.cut |= self.kept >= Self::TEXT && !self.half && !inside;
+            if !self.cut {
+                self.out.extend_from_slice(&self.unit);
+                self.kept += self.unit.len();
+                self.half = matches!(
+                    self.unit[..],
+                    [_, b'u', b'd' | b'D', b'8' | b'9' | b'a' | b'b' | b'A' | b'B', ..]
+                );
+            }
+        }
+        self.unit.clear();
+    }
 }
 
 pub async fn upto(answer: reqwest::Response, most: usize) -> Result<Vec<u8>, Error> {
@@ -663,6 +766,39 @@ mod tests {
             assert_eq!((end.is_some(), got < 500), (stalled, stalled), "{got}");
             tokio::task::yield_now().await;
             assert_eq!(turns.people.available_permits(), AT_ONCE);
+        }
+    }
+
+    /// An answer about documents that were not taken may have all of them in it.
+    #[test]
+    fn long_reasons_are_cut() {
+        for text in [
+            "ж".repeat(9000),
+            "\u{1f600}".repeat(9000),
+            "\"\\\n\u{1}".repeat(9000),
+            "x".into(),
+        ] {
+            let whole =
+                json!({"errors": true, "items": [{"create": {"error": {"reason": text, "type": "a"}}}, {"n": 1}]});
+            let plain = whole.to_string();
+            // (Java writes letters outside of the first plane as two halves)
+            let pairs = plain.replace('\u{1f600}', "\\ud83d\\uDE00");
+            for answer in [plain, pairs] {
+                let mut short = Short::default();
+                answer.bytes().for_each(|b| short.push(b));
+                let mut v: Value = serde_json::from_slice(&short.out).unwrap();
+                let kept = v["items"][0]["create"]["error"]["reason"].take();
+                let kept = kept.as_str().unwrap();
+                assert!(
+                    text.starts_with(kept) && (kept == text || (100..800).contains(&kept.len())),
+                    "{kept}"
+                );
+                assert!(short.out.len() < 1000);
+                assert_eq!(
+                    (&v["items"][1]["n"], &v["items"][0]["create"]["error"]["type"]),
+                    (&json!(1), &json!("a"))
+                );
+            }
         }
     }
 }

@@ -18,6 +18,8 @@ use crate::{
 
 const TELEGRAM: &str = "https://api.telegram.org";
 const WAIT: Duration = Duration::from_secs(20);
+/// So long someone may think about a message that was sent already.
+const ANSWER: Duration = Duration::from_secs(60);
 /// The longest answer that is read, when a message was not taken.
 const SAID: usize = 64 << 10;
 
@@ -191,7 +193,8 @@ fn mailboxes(text: &str) -> Result<Vec<Mailbox>, String> {
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(WAIT)
+        .connect_timeout(WAIT)
+        .timeout(ANSWER)
         .build()
         .expect("a client")
 });
@@ -200,7 +203,22 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 const LETTERS: usize = 4_000;
 const DISCORD: usize = 1_900;
 
-/// Title, text and link within so many letters. The text gives way.
+/// A message that did not arrive.
+#[derive(Debug)]
+pub struct Failed {
+    pub text: String,
+    /// It was sent, and nobody said anything about it: it may be there all the same.
+    pub unsure: bool,
+}
+
+impl From<String> for Failed {
+    fn from(text: String) -> Self {
+        Self { text, unsure: false }
+    }
+}
+
+/// Title, text and link within so many letters. The text gives way: of several lines, each of which is something that happened,
+/// the first ones, as the last one says how it is now.
 fn fitted(title: &str, text: &str, link: &str, most: usize) -> String {
     let long = |t: &str| t.encode_utf16().count();
     let cut = |t: &str, most: usize| {
@@ -218,8 +236,15 @@ fn fitted(title: &str, text: &str, link: &str, most: usize) -> String {
         out + "…"
     };
     let link = if long(link) > most / 2 { "" } else { link };
-    let text = cut(&format!("{title}\n{text}"), most - long(link));
-    text + link
+    let most = most - long(link);
+    let whole = format!("{title}\n{text}");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let without = |n: usize| match n {
+        0 => whole.clone(),
+        _ => format!("{title}\n(there were {n} more before)\n{}", lines[n..].join("\n")),
+    };
+    let fits = (0..lines.len()).map(without).find(|t| long(t) <= most);
+    fits.unwrap_or_else(|| cut(&without(lines.len() - 1), most)) + link
 }
 
 /// Words out of documents call nobody, and lead nowhere under another name: `@everyone`, `[text](address)`.
@@ -240,19 +265,19 @@ fn harmless(text: &str) -> String {
 }
 
 /// What goes to a web address. Slack and Mattermost read `text`, Discord reads `content`.
-fn web(n: &Notice, link: &str) -> Value {
+fn web(n: &Notice, link: &str, id: &str) -> Value {
     let (title, text) = (harmless(&n.title), harmless(&n.text));
     let escaped = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     json!({
         "text": fitted(&escaped(&title), &escaped(&text), &escaped(link), LETTERS),
         "content": fitted(&title, &text, link, DISCORD),
         "allowed_mentions": {"parse": []},
-        "title": n.title, "message": n.text, "link": n.link, "at": moment(n.at),
+        "title": n.title, "message": n.text, "link": n.link, "at": moment(n.at), "id": id,
     })
 }
 
-/// `to`: one of its boxes. Errors never have a token or an address with one in them.
-pub async fn send(target: &Target, to: &str, n: &Notice) -> Result<(), String> {
+/// `to`: one of its boxes. `id`: the same when the same is sent again. Errors never have a token or an address with one in them.
+pub async fn send(target: &Target, to: &str, n: &Notice, id: &str) -> Result<(), Failed> {
     let link = n.link.as_ref().map(|l| format!("\n{l}")).unwrap_or_default();
     match &target.way {
         Way::Telegram { token, chat, server } => {
@@ -262,7 +287,7 @@ pub async fn send(target: &Target, to: &str, n: &Notice) -> Result<(), String> {
             let body = json!({"chat_id": chat.trim(), "text": text, "link_preview_options": {"is_disabled": true}});
             post(&url, &body).await
         }
-        Way::Web { url } => post(url, &web(n, &link)).await,
+        Way::Web { url } => post(url, &web(n, &link, id)).await,
         Way::Mail {
             server,
             port,
@@ -292,20 +317,19 @@ pub async fn send(target: &Target, to: &str, n: &Notice) -> Result<(), String> {
                 way = way.credentials(Credentials::new(user.clone(), password.clone()));
             }
             let sent = tokio::time::timeout(2 * WAIT, way.build().send(mail)).await;
-            sent.map_err(|_| "the mail server took too long".to_string())?
-                .map(drop)
-                .map_err(|e| why(&e))
+            let sent = sent.map_err(|_| "the mail server took too long".to_string())?;
+            sent.map(drop).map_err(|e| why(&e).into())
         }
     }
 }
 
-async fn post(url: &str, body: &Value) -> Result<(), String> {
-    let answer = HTTP.post(url).json(body).send().await.map_err(|e| {
-        if e.is_timeout() {
-            "it took too long".to_string()
-        } else {
-            why(&e.without_url())
-        }
+async fn post(url: &str, body: &Value) -> Result<(), Failed> {
+    let answer = HTTP.post(url).json(body).send().await.map_err(|e| Failed {
+        unsure: e.is_timeout() && !e.is_connect(),
+        text: match e.is_timeout() {
+            true => "it took too long".into(),
+            false => why(&e.without_url()),
+        },
     })?;
     let status = answer.status();
     if status.is_success() {
@@ -316,7 +340,8 @@ async fn post(url: &str, body: &Value) -> Result<(), String> {
     let said = serde_json::from_slice::<Value>(&text)
         .ok()
         .and_then(|v| v["description"].as_str().map(String::from));
-    Err(said.map_or(format!("it answered {status}"), |s| s.chars().take(300).collect()))
+    let text = said.map_or(format!("it answered {status}"), |s| s.chars().take(300).collect());
+    Err(text.into())
 }
 
 #[cfg(test)]
@@ -362,7 +387,7 @@ mod tests {
             "a & b".into(),
             "<!channel> @everyone @here ann@x.example [log in](http://evil.example) <http://evil.example|ok>".into(),
         );
-        let v = web(&n, "\nhttps://a.example/#q=1&b=2");
+        let v = web(&n, "\nhttps://a.example/#q=1&b=2", "7");
         let (text, content) = (v["text"].as_str().unwrap(), v["content"].as_str().unwrap());
         for t in [text, content] {
             assert!(
@@ -376,13 +401,28 @@ mod tests {
         );
         assert!(content.ends_with("\nhttps://a.example/#q=1&b=2"), "{content}");
         assert_eq!(v["allowed_mentions"]["parse"], json!([]));
-        assert_eq!(v["message"], n.text);
+        assert_eq!((&v["message"], &v["id"]), (&json!(n.text), &json!("7")));
+    }
+
+    /// After a while without a connection people have to read how it is now.
+    #[test]
+    fn of_many_events_the_last_ones_are_told() {
+        let events = ["a".repeat(1500), "b".repeat(1500), "c".repeat(900)];
+        let n = Notice::new("t".into(), events.join("\n"));
+        let v = web(&n, "", "");
+        let (text, content) = (v["text"].as_str().unwrap(), v["content"].as_str().unwrap());
+        assert_eq!(text, format!("t\n{}", n.text));
+        assert_eq!(content, format!("t\n(there were 2 more before)\n{}", events[2]));
+        let long = Notice::new("t".into(), format!("a\n{}", "b".repeat(5000)));
+        let v = web(&long, "", "");
+        let content = v["content"].as_str().unwrap();
+        assert!(content.starts_with("t\n(there were 1 more before)\nbbb") && content.ends_with("b…"));
     }
 
     #[test]
     fn long_messages_are_cut_and_keep_their_link() {
         let n = Notice::new("t".into(), "😀".repeat(5000));
-        let v = web(&n, "\nhttps://a.example/");
+        let v = web(&n, "\nhttps://a.example/", "");
         for (name, most) in [("text", LETTERS), ("content", DISCORD)] {
             let t = v[name].as_str().unwrap();
             let long = t.encode_utf16().count();

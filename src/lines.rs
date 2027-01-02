@@ -7,6 +7,7 @@ use jiff::{
     civil::{Date, DateTime, Time},
     tz::TimeZone,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
 
 /// A document that grows longer than this is cut: a file without an end to it must not become one.
@@ -15,7 +16,8 @@ const LONGEST: usize = 100_000;
 pub const DOCS: usize = 1000;
 
 /// What is known of a file from the lines before.
-#[derive(Clone, Default, Debug)]
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
 pub struct Lines {
     /// Lines begin with a time: one without it belongs to the line before.
     timed: bool,
@@ -40,6 +42,15 @@ pub struct Record {
     pub raw: Option<String>,
 }
 
+/// The field that says which file a line came from. Nobody but Ryvista writes it: a database takes `ryvista.file` in a line for
+/// the same one.
+const FROM: &str = "ryvista";
+
+fn of_ours(key: &str) -> bool {
+    key.strip_prefix(FROM)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 impl Record {
     /// The document as it is sent, with `from` in it. A number with more digits than a program can count with stays as it was
     /// written.
@@ -53,12 +64,14 @@ impl Record {
         let whole = whole.map(|t| with_long_numbers_as_text(t));
         if let Some(mut all) = whole.and_then(|t| serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(&t).ok()) {
             let raw = |v: &Value| serde_json::value::to_raw_value(v).expect("plain data");
+            all.retain(|key, _| !of_ours(key));
             all.insert("@timestamp".into(), raw(&self.doc["@timestamp"]));
-            all.insert("ryvista".into(), raw(from));
+            all.insert(FROM.into(), raw(from));
             return serde_json::to_vec(&all).expect("plain data");
         }
         let mut doc = self.doc.clone();
-        doc.insert("ryvista".into(), from.clone());
+        doc.retain(|key, _| !of_ours(key));
+        doc.insert(FROM.into(), from.clone());
         serde_json::to_vec(&doc).expect("plain data")
     }
 }
@@ -447,7 +460,8 @@ impl Cursor<'_> {
                 // (a number that stands apart may be anything)
                 (!apart && !after.starts_with(|c: char| c.is_ascii_digit())).then_some(0)
             });
-            if let Some(m) = m {
+            // (no clock is further from UTC)
+            if let Some(m) = m.filter(|m| h <= 18 && *m <= 59) {
                 let all = i64::from(h * 60 + m);
                 return Some(if minus { -all } else { all });
             }
@@ -644,6 +658,19 @@ mod tests {
     }
 
     #[test]
+    fn no_line_says_which_file_it_is_from() {
+        for more in ["", ",\"long\":12345678901234567890"] {
+            let text = format!(
+                "{{\"msg\":\"x\",\"ryvista.file\":\"/b\",\"ryvista.source\":\"o\",\"ryvista\":{{\"file\":\"/c\"}},\"ryvistas\":1{more}}}"
+            );
+            let sent = docs(&text)[0].text(&json!({"file": "/a"}));
+            let sent: Map<String, Value> = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(sent["ryvista"], json!({"file": "/a"}));
+            assert!(sent.contains_key("ryvistas") && !sent.keys().any(|k| k.starts_with("ryvista.")));
+        }
+    }
+
+    #[test]
     fn the_same_as_in_the_page() {
         let cases: Vec<Value> = serde_json::from_str(include_str!("../web/src/lines.json")).unwrap();
         for c in cases {
@@ -714,6 +741,18 @@ mod tests {
         assert_eq!(got[2].doc["@timestamp"], NOW);
         assert_eq!(got[3].doc["@timestamp"], "2026-01-02T03:11:12.500Z");
         assert_eq!(got[4].doc["@timestamp"], "soon");
+    }
+
+    #[test]
+    fn no_clock_shows_such_a_time() {
+        assert!(date_of("2027-01-01T10:00:00+05:30").is_some());
+        for bad in [
+            "2027-01-01T10:00:00+99:99",
+            "2027-01-01T10:00:00-05:60",
+            "2027-01-01T10:00:99Z",
+        ] {
+            assert_eq!(date_of(bad), None, "{bad}");
+        }
     }
 
     #[test]

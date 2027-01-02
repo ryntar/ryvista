@@ -8,7 +8,7 @@ const MOST = 1000
 export type Drawn =
   /** `lines`: how many there would be. `measure`: what they show, when each is a value of `field`. */
   | { kind: 'time'; times: number[]; step: number; series: { name: string; values: (number | null)[] }[]; lines: number; measure?: string; field?: string }
-  | { kind: 'bars'; field: string; measure: string; bars: { name: string; n: number }[] }
+  | { kind: 'bars'; field: string; measure: string; bars: { name: string; n: number | null }[] }
 
 const number = (v: unknown) => (typeof v === 'number' ? v : typeof v === 'bigint' ? Number(v) : null)
 
@@ -22,8 +22,8 @@ export function drawn({ columns = [], values = [] }: Answer): Drawn | null {
   if (dates.length === 1 && names.length < 2) return overTime(columns, values, dates[0]!, numbers, names[0])
   if (!dates.length && names.length === 1 && values.length <= 50) {
     const n = numbers[0]!
-    const bars = values.map(v => ({ name: show(v[names[0]!]), n: number(v[n]) ?? 0 }))
-    if (new Set(bars.map(b => b.name)).size === bars.length && bars.every(b => b.n >= 0)) return { kind: 'bars', field: columns[names[0]!]!.name, measure: columns[n]!.name, bars }
+    const bars = values.map(v => ({ name: show(v[names[0]!]), n: number(v[n]) }))
+    if (new Set(bars.map(b => b.name)).size === bars.length && bars.every(b => b.n === null || b.n >= 0) && bars.some(b => b.n !== null)) return { kind: 'bars', field: columns[names[0]!]!.name, measure: columns[n]!.name, bars }
   }
   return null
 }
@@ -55,11 +55,15 @@ function overTime(columns: { name: string }[], rows: unknown[][], date: number, 
   return { kind: 'time', times, step, series: series.slice(0, SERIES), lines: series.length, ...(name !== undefined && { measure: columns[numbers[0]!]!.name, field: columns[name]!.name }) }
 }
 
-/** The indices a question is about. */
+/** Whether a question makes its rows itself, and so has no time to ask for. */
+export const without = (query: string) => /^\s*(ROW|SHOW)\s/i.test(query)
+
+/** The indices a question is about. Empty: none, or nobody can tell. */
 export function indexOf(query: string): string {
   const plain = query.replace(/"""[^]*?"""|"(?:\\.|[^"\\])*"|\/\/.*|\/\*[^]*?\*\//g, t => (t[0] === '/' ? ' ' : t))
-  const found = /^\s*(?:FROM|TS)\s+([^|]+)/i.exec(plain)
-  return found ? found[1]!.replace(/\s+METADATA\s[^]*$/i, '').replace(/["\s]/g, '') : ''
+  const found = /^\s*(?:SET\s(?:"""[^]*?"""|"(?:\\.|[^"\\])*"|[^";])*;\s*)*(?:FROM|TS)\s+([^|]+)/i.exec(plain)
+  // (a question inside of it may be about others)
+  return found && !found[1]!.includes('(') ? found[1]!.replace(/\s+METADATA\s[^]*$/i, '').replace(/["\s]/g, '') : ''
 }
 
 /** Rows in the order of a column. What is missing stands last in both directions. */

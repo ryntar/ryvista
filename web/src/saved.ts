@@ -21,11 +21,19 @@ export async function useFile(kept: Saved[] | null) {
 
 export const saved = (): Saved[] => own ?? here()
 
-async function put(all: Saved[]) {
-  if (own) { await api.putSaved(all); own = all; return }
-  try { localStorage.setItem(KEY, JSON.stringify(all)) } catch { throw new Error('This browser does not let pages keep anything') }
+let last: Promise<unknown> = Promise.resolve()
+/** One change after another: each begins with what the one before it has left. */
+function put(change: (all: Saved[]) => Saved[]): Promise<void> {
+  const next = last.then(async () => {
+    const all = change(saved())
+    if (own) { await api.putSaved(all); own = all; return }
+    try { localStorage.setItem(KEY, JSON.stringify(all)) } catch { throw new Error('This browser does not let pages keep anything') }
+  })
+  // (one that failed does not hold up those after it)
+  last = next.catch(() => {})
+  return next
 }
 
 /** The same name takes the place of the one before. */
-export const save = (...some: Saved[]) => put([...saved().filter(x => !some.some(s => s.name === x.name)), ...some].sort((a, b) => a.name.localeCompare(b.name)))
-export const forget = (name: string) => put(saved().filter(x => x.name !== name))
+export const save = (...some: Saved[]) => put(all => [...all.filter(x => !some.some(s => s.name === x.name)), ...some].sort((a, b) => a.name.localeCompare(b.name)))
+export const forget = (name: string) => put(all => all.filter(x => x.name !== name))

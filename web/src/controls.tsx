@@ -4,8 +4,8 @@ import type { Change } from './ask.tsx'
 import { valueOf, type Field } from './fields.ts'
 import { isNumber } from './panels.ts'
 import { Popover } from './pickers.tsx'
-import { beginning, quoted } from './suggest.ts'
-import { CONTROLS, type Filter, type View } from './view.ts'
+import { looking } from './suggest.ts'
+import { CONTROLS, end, larger, type End, type Filter, type View } from './view.ts'
 
 type Value = string | number | boolean
 type Props = { view: View; change: Change; fields: Field[]; time: Field | null }
@@ -46,7 +46,7 @@ function Control({ name, view, change, fields, time }: Props & { name: string })
       {close => <div class="control">
         {!field ? <p class="soft small">These indices have no such field.</p>
           // (several values of a number come from a link, or from a dashboard of Kibana)
-          : isNumber(field) && now?.op !== 'one_of' ? <Between key={JSON.stringify(now)} now={now?.op === 'between' ? now : now?.op === 'is' ? { from: Number(now.value), to: Number(now.value) } : undefined} onSet={(from, to) => { set(from === null && to === null ? null : { op: 'between', field: at, from, to, ...(now?.op === 'between' && now.below && to === now.to && { below: true }) }); close() }} />
+          : isNumber(field) && now?.op !== 'one_of' ? <Between key={JSON.stringify(now)} now={now?.op === 'between' ? now : now?.op === 'is' ? { from: end(String(now.value)), to: end(String(now.value)) } : undefined} onSet={(from, to) => { set(from === null && to === null ? null : { op: 'between', field: at, from, to, ...(now?.op === 'between' && now.below && to === now.to && { below: true }) }); close() }} />
           : <Options view={view} field={field} time={time} now={now} onSet={set} />}
         <p class="row small">{now && <button class="link" onClick={() => set(null)}>Any value</button>}<span class="space" /><button class="link" onClick={remove}>Remove this field</button></p>
       </div>}
@@ -66,8 +66,7 @@ function Options({ view, field, time, now, onSet }: { view: View; field: Field; 
     const timer = setTimeout(() => {
       // what there is under all the other filters
       const filters = JSON.parse(others) as Filter[]
-      // (the digits of a number are not looked for by their beginning)
-      const find = !text.trim() || field.type === 'boolean' ? '' : isNumber(field) ? `${at}:${quoted(text.trim())}` : beginning(at, text.trim())
+      const find = looking(field, text)
       api.values(view.db, scope({ ...view, filters, also: find ? [find] : [] }, time, Date.now()), at, stop.signal, 50).then(t => { setTop(t); setError('') }, e => stop.signal.aborted || setError((e as Error).message))
     }, text ? 150 : 0)
     return () => { clearTimeout(timer); stop.abort() }
@@ -76,9 +75,10 @@ function Options({ view, field, time, now, onSet }: { view: View; field: Field; 
     const next = chosen.includes(v) ? chosen.filter(x => x !== v) : [...chosen, v]
     onSet(!next.length ? null : next.length === 1 ? { op: 'is', field: at, value: next[0]! } : { op: 'one_of', field: at, values: next })
   }
+  const written = text.trim().toLowerCase()
   const found = (top?.aggregations?.values?.buckets ?? []).map(b => ({
     value: valueOf(field, b), name: String(b.key_as_string ?? b.key), n: b.doc_count,
-  }))
+  })).filter(f => looking(field, text) || f.name.toLowerCase().startsWith(written))
   // (what was chosen stays in the list, also when nothing of it is left)
   const gone = text ? [] : chosen.filter(v => !found.some(f => f.value === v)).map(v => ({ value: v, name: String(v), n: 0 }))
   return (
@@ -92,14 +92,13 @@ function Options({ view, field, time, now, onSet }: { view: View; field: Field; 
   )
 }
 
-function Between({ now, onSet }: { now: { from: number | null; to: number | null } | undefined; onSet: (from: number | null, to: number | null) => void }) {
+function Between({ now, onSet }: { now: { from: End; to: End } | undefined; onSet: (from: End, to: End) => void }) {
   const [from, setFrom] = useState(now?.from ?? null)
   const [to, setTo] = useState(now?.to ?? null)
-  const read = (text: string) => (text.trim() === '' || Number.isNaN(Number(text)) ? null : Number(text))
-  const wrong = from !== null && to !== null && from > to
+  const wrong = larger(from, to)
   return (
     <form onSubmit={e => { e.preventDefault(); if (!wrong) onSet(from, to) }}>
-      <div class="row"><input type="number" step="any" aria-label="From" placeholder="from" value={from ?? ''} onInput={e => setFrom(read(e.currentTarget.value))} /><span class="soft">to</span><input type="number" step="any" aria-label="To" placeholder="to" value={to ?? ''} onInput={e => setTo(read(e.currentTarget.value))} /></div>
+      <div class="row"><input type="number" step="any" aria-label="From" placeholder="from" value={from ?? ''} onInput={e => setFrom(end(e.currentTarget.value))} /><span class="soft">to</span><input type="number" step="any" aria-label="To" placeholder="to" value={to ?? ''} onInput={e => setTo(end(e.currentTarget.value))} /></div>
       <button class="primary" disabled={wrong}>{wrong ? 'The first is larger' : 'Show'}</button>
     </form>
   )

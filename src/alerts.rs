@@ -117,6 +117,21 @@ impl Alert {
         self.request().map(drop)
     }
 
+    /// Whether both measure the same. The limit, how often it is asked and who is told make no difference.
+    fn measures_as(&self, other: &Self) -> bool {
+        let same = |a: &Self| Self {
+            name: String::new(),
+            on: true,
+            limit: 0.0,
+            every_ms: 0,
+            last_ms: 0,
+            send: Vec::new(),
+            view: String::new(),
+            ..a.clone()
+        };
+        same(self) == same(other)
+    }
+
     /// What happens between two checks that is not seen. Nothing when they follow each other closely enough.
     pub fn gap(&self) -> Option<String> {
         (self.every_ms > self.last_ms).then(|| {
@@ -142,6 +157,20 @@ impl Alert {
             None => chart.scope.dressed(chart.body()?)?,
         };
         Ok((query::counts(&chart.scope)?, body))
+    }
+
+    /// Which values an answer does not show. Those above a limit are the largest of all; of any others the database gives only
+    /// those with the most documents.
+    fn leaves_out(&self, answer: &Value) -> String {
+        let largest = self.above && !matches!(self.metric, Metric::Formula { .. });
+        let rest = answer["aggregations"]["split"]["sum_other_doc_count"].as_u64();
+        match &self.by {
+            Some(by) if !largest && rest.is_some_and(|n| n > 0) => format!(
+                "{by} has more than {0} values, and only the {0} with the most documents are watched",
+                query::GROUPS
+            ),
+            _ => String::new(),
+        }
     }
 
     fn over(&self, v: Option<f64>) -> bool {
@@ -226,6 +255,8 @@ struct Status {
     log: VecDeque<Entry>,
     /// What is wrong with the alert itself: it would be quiet for ever.
     warning: String,
+    /// What is not looked at: it may ring, and not for everything.
+    partly: String,
     /// The values that are over the limit, the worst first.
     groups: Vec<Group>,
     /// Checks that failed in a row.
@@ -318,6 +349,26 @@ impl Status {
         if self.state != to {
             (self.state, self.since) = (to, now());
         }
+    }
+
+    /// The alert was changed. When it measures the `same` all the same, people hear when that is over. Else it begins anew, and
+    /// who was told that it rings is told so.
+    fn changed(self, a: &Alert, same: bool) -> (Self, Option<Notice>) {
+        let mut new = Self {
+            log: self.log,
+            ..Default::default()
+        };
+        if same {
+            (new.told, new.empty) = (self.told, self.empty);
+            new.groups = if self.told { self.groups } else { Vec::new() };
+            return (new, None);
+        }
+        let news = self.told.then(|| {
+            let text = "it was ringing, and measures something else from now on".to_string();
+            new.note(text.clone());
+            Notice::new(format!("Changed: {}", a.name), text)
+        });
+        (new, news)
     }
 
     /// Takes in what a check found, and gives what people are to be told.
@@ -415,6 +466,8 @@ impl Status {
                 value,
             };
             self.groups = over.into_iter().map(group).collect();
+        } else {
+            self.groups.clear();
         }
         self.turn(if rings { State_::Ringing } else { State_::Quiet });
         // (while one rings already, people hear of each other one that comes or goes)
@@ -452,6 +505,21 @@ impl Status {
         }
         was_silent.then(|| Notice::new(format!("Checked again: {}", a.name), said))
     }
+}
+
+/// Whether a time zone is one. Only told: this computer may know fewer of them than the database, or none.
+fn unknown(zone: &str) -> Option<String> {
+    use jiff::tz::TimeZone;
+    let offset = zone.strip_prefix(['+', '-']).is_some_and(|rest| {
+        let plain = |c: char| c.is_ascii_digit() || c == ':';
+        !rest.is_empty() && rest.chars().all(plain)
+    });
+    let known = || TimeZone::get(zone).is_ok() || TimeZone::get("Europe/Berlin").is_err();
+    (!zone.is_empty() && !offset && !known()).then(|| {
+        format!(
+            "there may be no time zone {zone:?}, and then it cannot be checked. Write it as Europe/Berlin or +02:00"
+        )
+    })
 }
 
 /// A text on one line, and not too long for a message.
@@ -541,6 +609,7 @@ pub struct Alerts {
     dirty: AtomicBool,
     /// What people have to know about files that could not be read.
     pub lost: Option<String>,
+    pub trouble: keep::Trouble,
     /// The address of the page, for a link in a message.
     pub url: Option<String>,
     kept: Mutex<Kept>,
@@ -561,16 +630,18 @@ impl Alerts {
         url: Option<String>,
         memory: Option<PathBuf>,
     ) -> Result<Self, String> {
-        for (a, gap) in alerts.iter().filter_map(|a| Some((a, a.gap()?))) {
-            eprintln!("ryvista: the alert {:?}: {gap}", a.name);
+        for a in &alerts {
+            for said in a.gap().into_iter().chain(unknown(&a.zone)) {
+                eprintln!("ryvista: the alert {:?}: {said}", a.name);
+            }
         }
         Self::of(Kept { alerts, targets }, url, memory)
     }
 
     fn of(kept: Kept, url: Option<String>, memory: Option<PathBuf>) -> Result<Self, String> {
-        let known: Vec<Memory> = match &memory {
-            Some(path) if !kept.alerts.is_empty() => keep::read(path)?.0,
-            _ => Vec::new(),
+        let (known, lost): (Vec<Memory>, _) = match &memory {
+            Some(path) if !kept.alerts.is_empty() => keep::read(path)?,
+            _ => Default::default(),
         };
         // (one that was changed in the meantime begins anew)
         let known = known.into_iter().filter(|m| kept.alerts.contains(&m.alert));
@@ -581,14 +652,19 @@ impl Alerts {
             letters.restore(&name, std::mem::take(&mut m.letters));
             now.insert(name, Watch::new(m.status()));
         }
-        Ok(Self {
+        let all = Self {
+            dirty: AtomicBool::new(!kept.alerts.is_empty()),
             kept: Mutex::new(kept),
             letters,
             now: Mutex::new(now),
             url,
             memory,
+            lost,
             ..Default::default()
-        })
+        };
+        // (told at the start, and not when there is something to write down)
+        all.save()?;
+        Ok(all)
     }
 
     /// Writes down what people were told, when something is new.
@@ -602,7 +678,10 @@ impl Alerts {
             let one = |a: &Alert| Some(Memory::of(a, &now.get(&a.name)?.status, self.letters.of(&a.name)));
             kept.alerts.iter().filter_map(one).collect()
         };
-        keep::write(path, &all).inspect_err(|_| self.dirty.store(true, Ordering::Relaxed))
+        keep::write(path, &all).map_err(|e| {
+            self.dirty.store(true, Ordering::Relaxed);
+            format!("What the alerts have told cannot be written down, and is told once more after a new start. {e}")
+        })
     }
 
     /// There is something new to write down.
@@ -617,7 +696,7 @@ impl Alerts {
         let all = Self::of(kept, None, Some(path.with_file_name("alerts-told.json")))?;
         Ok(Self {
             path: Some(path),
-            lost,
+            lost: lost.or(all.lost),
             ..all
         })
     }
@@ -779,8 +858,8 @@ pub async fn run(app: Arc<App>) {
         let saved = app.clone();
         // (a disk may be far away, and slow)
         let saved = tokio::task::spawn_blocking(move || saved.alerts.save()).await;
-        if let Ok(Err(e)) = saved {
-            eprintln!("ryvista: {e}");
+        if let Ok(r) = saved {
+            app.alerts.trouble.of(&r);
         }
         let (due, wait) = app.alerts.due();
         for (a, turn) in due {
@@ -827,6 +906,10 @@ async fn one(app: &Arc<App>, a: &Alert, turn: u64) {
         let every = LOOKED[usize::from(!w.status.warning.is_empty())];
         w.status.looked.is_some_and(|at| at.elapsed() < every)
     };
+    let (found, partly) = match found {
+        Ok((found, partly)) => (Ok(found), partly),
+        Err(e) => (Err(e), String::new()),
+    };
     // (what does not exist has no documents, and that looks as if all was well)
     let warning = match &found {
         Ok(_) if !looked => wrong(app, a).await,
@@ -850,6 +933,24 @@ async fn one(app: &Arc<App>, a: &Alert, turn: u64) {
                     eprintln!("ryvista: the alert {:?}: {warning}", a.name);
                 }
                 w.status.warning = warning;
+            }
+            if found.is_ok() {
+                if w.status.partly != partly && !partly.is_empty() {
+                    w.status.note(partly.clone());
+                    eprintln!("ryvista: the alert {:?}: {partly}", a.name);
+                }
+                w.status.partly = partly;
+            }
+            // (on a server nobody may be looking at the page)
+            if let Err(e) = &found
+                && w.status.failed == 0
+                && app.own.is_none()
+            {
+                eprintln!(
+                    "ryvista: the alert {:?} could not be checked: {}",
+                    a.name,
+                    short(e, ERROR)
+                );
             }
             let before = w.status.mark();
             let link = (app.alerts.url.as_ref())
@@ -899,8 +1000,9 @@ async fn wrong(app: &App, a: &Alert) -> Option<String> {
     })
 }
 
-/// The number of an alert now. None when there was nothing to measure. `before`: the values that were over the limit.
-async fn value(app: &App, a: &Alert, mut before: Vec<String>) -> Result<Found, String> {
+/// The number of an alert now, and what it leaves out. None when there was nothing to measure. `before`: the values that were
+/// over the limit.
+async fn value(app: &App, a: &Alert, mut before: Vec<String>) -> Result<(Found, String), String> {
     let text = |e: Error| match e.status {
         StatusCode::UNAUTHORIZED if app.own.is_some() => format!("sign in to {} first", a.db),
         StatusCode::UNAUTHORIZED => format!("{} needs a user in the config file", a.db),
@@ -922,6 +1024,7 @@ async fn value(app: &App, a: &Alert, mut before: Vec<String>) -> Result<Found, S
     if a.by.is_some() {
         let mut found = query::grouped(&a.metric, &v)?;
         let more = found.len() >= query::GROUPS;
+        let partly = a.leaves_out(&v);
         // those that were over the limit may still be, and not be among the first any longer
         let known: HashSet<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
         before.retain(|name| !known.contains(name.as_str()));
@@ -929,10 +1032,11 @@ async fn value(app: &App, a: &Alert, mut before: Vec<String>) -> Result<Found, S
             let v = ask(query::these_groups(body, &before)).await?;
             found.extend(query::grouped(&a.metric, &v)?);
         }
-        return Ok(Found::Each { found, more });
+        return Ok((Found::Each { found, more }, partly));
     }
     let docs = v["hits"]["total"]["value"].as_f64().unwrap_or(0.0);
-    a.metric.value(&v["aggregations"], docs).map(Found::One)
+    let one = a.metric.value(&v["aggregations"], docs)?;
+    Ok((Found::One(one), String::new()))
 }
 
 pub fn now() -> i64 {
@@ -1016,9 +1120,13 @@ fn place<T>(all: &mut Vec<T>, name: fn(&T) -> &str, old: Option<&str>, new: T) -
 
 pub async fn put(State(app): Shared, Body(p): Body<Put<Alert>>) -> Reply {
     p.new.check()?;
-    let name = p.new.name.clone();
+    let (name, new) = (p.new.name.clone(), p.new.clone());
     let old = p.old.as_deref();
-    app.alerts.change(|k| place(&mut k.alerts, |a| &a.name, old, p.new))?;
+    let mut same = false;
+    app.alerts.change(|k| {
+        same = (k.alerts.iter()).any(|a| Some(a.name.as_str()) == old && a.measures_as(&p.new));
+        place(&mut k.alerts, |a| &a.name, old, p.new)
+    })?;
     let mut now = app.alerts.now.lock().unwrap();
     // (what was found belongs to the alert as it was. What happened stays, and who was told that it rings hears when it is over)
     let was = now.remove(old.unwrap_or(&name)).map(|w| w.status);
@@ -1028,15 +1136,18 @@ pub async fn put(State(app): Shared, Body(p): Body<Put<Alert>>) -> Reply {
     }
     // (a new one has nothing to do with one that had its name)
     let was = was.filter(|_| old.is_some()).unwrap_or_default();
-    let status = Status {
-        log: was.log,
-        told: was.told,
-        empty: was.empty,
-        groups: if was.told { was.groups } else { Vec::new() },
-        ..Default::default()
-    };
+    let (status, news) = was.changed(&new, same);
     now.insert(name, Watch::new(status));
     drop(now);
+    if let Some(n) = news {
+        let targets = {
+            let kept = app.alerts.kept.lock().unwrap();
+            let wanted = kept.targets.iter().filter(|t| new.send.contains(&t.name));
+            wanted.cloned().collect::<Vec<_>>()
+        };
+        let letters = targets.iter().flat_map(|t| app.alerts.letters.tell(t, &new.name, &n));
+        post::send_all(&app, letters.collect());
+    }
     app.alerts.new_to_keep();
     Ok(Json(json!({})))
 }
@@ -1096,8 +1207,12 @@ pub async fn try_target(State(app): Shared, Body(p): Body<Put<Target>>) -> Reply
     let notice = Notice::new("Ryvista".into(), "This is a test: messages arrive here.".into());
     let mut wrong = Vec::new();
     for to in target.boxes() {
-        if let Err(e) = send::send(&target, &to, &notice).await {
-            wrong.push(if to.is_empty() { e } else { format!("{to}: {e}") });
+        if let Err(e) = send::send(&target, &to, &notice, "test").await {
+            wrong.push(if to.is_empty() {
+                e.text
+            } else {
+                format!("{to}: {}", e.text)
+            });
         }
     }
     if !wrong.is_empty() {
@@ -1143,6 +1258,68 @@ mod tests {
         assert_eq!(take(Ok(Some(3.0))).unwrap().0, "Checked again: Errors");
         assert_eq!(s.state, State_::Quiet);
         assert!(s.log.len() > 4 && s.log[0].text.starts_with("Checked again"));
+    }
+
+    /// Who changes what is measured is told of the first number over the new limit, and nothing is left of the old values.
+    #[test]
+    fn a_changed_alert_begins_anew() {
+        let (mut a, mut s) = (alert(true, 100.0), Status::default());
+        a.by = Some("service".into());
+        let each = |n: &str| {
+            let found = vec![(n.to_string(), Some(132.0))];
+            Ok(Found::Each { found, more: false })
+        };
+        assert!(s.take(&a, each("pay")).is_some());
+        let mut b = a.clone();
+        (b.name, b.limit, b.send) = ("Other".into(), 120.0, vec!["bot".into()]);
+        assert!(a.measures_as(&b));
+        let (mut same, news) = s.clone().changed(&b, true);
+        assert!(news.is_none() && same.groups.len() == 1);
+        assert!(same.take(&b, each("pay")).is_none());
+        for change in [
+            (|a| a.index = "x".into()) as fn(&mut Alert),
+            |a| a.by = Some("host".into()),
+            |a| a.by = None,
+            |a| a.above = false,
+            |a| a.query = "x".into(),
+            |a| a.db = "x".into(),
+        ] {
+            let mut b = a.clone();
+            change(&mut b);
+            assert!(!a.measures_as(&b));
+        }
+        let (mut other, news) = s.clone().changed(&b, false);
+        assert_eq!(news.unwrap().title, "Changed: Other");
+        assert!(other.groups.is_empty() && other.log.len() == 2);
+        assert!(other.take(&b, each("host")).unwrap().text.starts_with("host: 132"));
+        assert!(Status::default().changed(&b, false).1.is_none());
+        // and where there are no values there is no list of them
+        s.take(&a, Ok(Found::One(Some(3.0))));
+        assert!(s.groups.is_empty());
+    }
+
+    #[test]
+    fn what_is_left_out_is_told() {
+        let answer = |rest: u64| json!({"aggregations": {"split": {"buckets": [], "sum_other_doc_count": rest}}});
+        let mut a = alert(false, 17.0);
+        assert_eq!(a.leaves_out(&answer(5)), "");
+        a.by = Some("ip".into());
+        assert!(a.leaves_out(&answer(5)).contains("ip has more than 100 values"));
+        assert_eq!(a.leaves_out(&answer(0)), "");
+        a.above = true;
+        assert_eq!(a.leaves_out(&answer(5)), "");
+        a.metric = Metric::Formula {
+            field: "count() * 2".into(),
+        };
+        assert!(a.leaves_out(&answer(5)).contains("only the 100"));
+    }
+
+    #[test]
+    fn time_zones_that_may_not_be_there() {
+        for zone in ["", "Europe/Berlin", "UTC", "+02:00", "-0330"] {
+            assert_eq!(unknown(zone), None);
+        }
+        assert!(unknown("Europe/Nowhere").unwrap().contains("Nowhere"));
     }
 
     #[test]

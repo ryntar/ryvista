@@ -35,6 +35,14 @@ export function MapView(p: Props) {
     see.observe(box.current!)
     return () => see.disconnect()
   }, [])
+  // (the circle that was pressed is gone with the next answer: without this a keyboard would begin at the top of the page again)
+  const pressed = useRef(false)
+  useEffect(() => {
+    if (!pressed.current || !got) return
+    pressed.current = false
+    const at = document.activeElement
+    if (!at || at === document.body || box.current!.contains(at)) (box.current!.querySelector<SVGElement>('.spot') ?? box.current!).focus()
+  }, [got])
   // (asked for again with each answer, as long as they have not come)
   useEffect(() => { if (!drawn) outlines().then(w => { setDrawn(w); setBare('') }, () => setBare('The outlines of the countries did not come')) }, [got])
   const tall = width ? Math.min(p.tall, Math.max(240, width * 0.9)) : p.tall
@@ -106,7 +114,7 @@ export function MapView(p: Props) {
   const hover = over === null ? null : all[over]
   const words = (c: (typeof all)[number]) => `${number.format(c.docs)} ${c.docs === 1 ? 'document' : 'documents'}${count ? '' : `, ${p.name}: ${c.n === null ? 'nothing to measure' : p.date ? moment(c.n, 1000) : short(c.n)}`}`
   return (
-    <div class="map" ref={box} style={{ height: `${tall}px` }}>
+    <div class="map" ref={box} tabindex={-1} style={{ height: `${tall}px` }}>
       {shown && width > 0 && <svg width={width} height={tall} role="group" aria-label={`Map of ${p.field}`}
         onPointerDown={e => { if (e.button === 0) drag.current = { x: e.clientX, y: e.clientY, look: shown, moved: false } }}
         onPointerMove={e => {
@@ -128,7 +136,7 @@ export function MapView(p: Props) {
           return <circle key={c.key} class="spot" cx={x} cy={y} r={r} fill-opacity={strong} tabindex={i === here ? 0 : -1} role="button" aria-label={`${words(c)}. Look nearer`} onClick={nearer}
             onKeyDown={e => {
               const by = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]
-              if (e.key === 'Enter' || e.key === ' ') nearer()
+              if (e.key === 'Enter' || e.key === ' ') { pressed.current = true; nearer() }
               else if (by) e.currentTarget.parentElement!.querySelectorAll<SVGElement>('.spot')[(i + by + all.length) % all.length]!.focus()
               else return
               e.preventDefault()

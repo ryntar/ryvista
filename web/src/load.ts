@@ -260,8 +260,10 @@ export function dateOf(text: string): string | null {
     const at = new Date(Date.UTC(2000, 0, 1))
     at.setUTCFullYear(y, mo - 1, d)
     at.setUTCHours(h, mi, s, ms)
-    if (at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d || h > 23 || mi > 59) return null
+    if (at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d || h > 23 || mi > 59 || s > 60) return null
     const off = /^([+-])(\d\d):?(\d\d)?$/.exec(zone)
+    // (no clock is further from UTC)
+    if (off && (Number(off[2]) > 18 || Number(off[3] ?? 0) > 59)) return null
     const shift = off ? (off[1] === '-' ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3] ?? 0)) * 60_000 : 0
     return new Date(at.getTime() - shift).toISOString().replace('Z', `${rest}Z`)
   }
@@ -287,7 +289,7 @@ export function dateOf(text: string): string | null {
 }
 
 /** (`10:11:12` and the number of a network card look nearly like an address) */
-function isIp(s: string): boolean {
+export function isIp(s: string): boolean {
   if (/^(\d{1,3}\.){3}\d{1,3}$/.test(s)) return s.split('.').every(p => Number(p) < 256)
   if (!/^[\da-f.]*:[\da-f:.]*$/i.test(s)) return false
   try { return !!new URL(`http://[${s}]`) } catch { return false }

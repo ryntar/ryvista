@@ -107,12 +107,16 @@ export function tidy(p: Panel): Panel {
   }
 }
 
-/** What is still missing, or nothing. */
-export function missing(p: Panel): string {
-  if (p.kind === 'text') return p.text.trim() ? '' : 'Write the text'
+/** What is still missing, or nothing. `time`: whether the documents have one. */
+export function missing(p: Panel, time = true): string {
+  if (p.kind === 'text') {
+    if (p.text.length > WORDS) return `The text is too long: ${p.text.length.toLocaleString('en')} of ${WORDS.toLocaleString('en')} letters`
+    return p.text.trim() ? '' : 'Write the text'
+  }
   if (p.op !== 'count' && !p.field) return p.op === 'formula' ? 'Write the formula' : 'Choose the field to measure'
   if (p.kind === 'map' && !p.by) return 'Choose the field with the places'
   if (['top', 'pie', 'heat', 'table'].includes(p.kind) && !p.by) return 'Choose the field whose values are shown'
+  if (!time && (overTime(p) || (p.kind === 'heat' && !p.and))) return 'These documents have no time'
   return ''
 }
 
@@ -182,6 +186,21 @@ export function ticks(least: number, most: number): number[] {
   for (let i = Math.floor(least / by); i * by < most + by * 0.999; i++) out.push(Number((i * by).toPrecision(12)))
   return out
 }
+
+/** The parts of a bar that are there: which one, from, to, and whether it is the outermost. What is below zero goes down from there. */
+export function pile(values: (number | null)[]): { at: number; from: number; to: number; last: boolean }[] {
+  const side = (sign: 1 | -1) => {
+    const out: { at: number; from: number; to: number; last: boolean }[] = []
+    let sum = 0
+    values.forEach((v, at) => { if (v !== null && v * sign > 0) out.push({ at, from: sum, to: (sum += v), last: false }) })
+    if (out.length) out[out.length - 1]!.last = true
+    return out
+  }
+  return [...side(1), ...side(-1)]
+}
+
+/** The ends of the scale of a heat map. Numbers begin at 0, and moments at the first one: between 1970 and now all of them would look alike. */
+export const scaleOf = (all: number[], date: boolean): [number, number] => [Math.min(...(date ? [] : [0]), ...all), Math.max(...all)]
 
 /** 1234 as 1,234 and 12345678 as 12.3M. */
 export function short(n: number): string {
